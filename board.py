@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import datetime as _dt
 import fnmatch
 import functools
@@ -19,11 +20,13 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat as _stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import uuid
@@ -1509,7 +1512,14 @@ class StepStream(_JsonParser):
             if isinstance(body.get('usage'), dict):
                 out.append(('usage', '', self._usage(body['usage'], 'call')))
         elif name == 'result':
-            if body.get('status') == 'SUCCESS':
+            denied = body.get('denied_actions')
+            if isinstance(denied, list) and denied:
+                names = '、'.join(str(item.get('display_name') or item.get('action') or '')
+                                 for item in denied if isinstance(item, dict))
+                out.append(('error', _KIT_KERNEL['step_denial_error'].format(names=names), {'terminal': True}))
+                if body.get('response'):
+                    out.append(('final', body['response'], {}))
+            elif body.get('status') == 'SUCCESS':
                 out.append(('final', body.get('response') or '', {}))
             else:
                 out.append(('error', str(body.get('error') or body.get('status') or name), {'terminal': True}))
@@ -1541,18 +1551,19 @@ def make_parser(ad):
 
 # ----------------------------------------------------------------------------------------------------------------------
 # reply markers: "[name] body" lines -> entries.  The names and what each becomes are data (defaults.markers or
-# session.markers): {"name": {"kind"?: str, "to"?: [...], "propose"?: bool}}.  Fenced/indented code is skipped.
+# session.markers). Fenced/indented code is skipped except for act blocks collected from the final reply.
 
 _FENCE_RX = re.compile(r'^\s{0,3}(`{3,}|~{3,})')
 _PROPOSE_RX = re.compile(r'^(.*?)\s*=>\s*@([A-Za-z0-9_-]+)\s*[:：]?\s*(.*)$', re.S)
 
 
-def marker_specs(sess=None) -> dict:
+def marker_specs(sess=None, *, include_acts=False) -> dict:
     m = (sess or {}).get('markers')
     if not isinstance(m, dict):
         m = dflt('markers', fallback={}) or {}
-    return {str(k).lower(): (v if isinstance(v, dict) else {}) for k, v in m.items() if v is not None
-            and not str(k).startswith('_')}
+    specs = {str(k).lower(): (v if isinstance(v, dict) else {}) for k, v in m.items() if v is not None
+             and not str(k).startswith('_')}
+    return specs if include_acts else {n: spec for n, spec in specs.items() if spec.get('act') is not True}
 
 
 class MarkerScanner:
@@ -1560,31 +1571,50 @@ class MarkerScanner:
     continuous text (deltas or lines) — fence state and the unfinished last line carry over; flush() at the end."""
 
     def __init__(self, names):
+        self.acts = {n for n, spec in names.items() if spec.get('act') is True} if isinstance(names, dict) else set()
         names = sorted({str(n).lower() for n in names}, key=len, reverse=True)
         self.rx = re.compile(r'^\s{0,3}(?:[-*+>]\s+)?\[(' + '|'.join(re.escape(n) for n in names) + r')\]\s*(.*)$',
                              re.I) if names else None
         self.fence, self.buf = None, ''
 
-    def _lines(self, lines, fence):
+    def _lines(self, lines, fence, collect_acts=False):
         out = []
+        act, source = None, []
         for line in lines:
             m = _FENCE_RX.match(line)
             if m:
                 tok = m.group(1)
+                info = line[m.end():].strip()
                 if fence is None:
                     fence = tok
-                elif tok[0] == fence[0] and len(tok) >= len(fence):
+                    if collect_acts and info in self.acts:
+                        act, source = info, [line]
+                    continue
+                if tok[0] == fence[0] and len(tok) >= len(fence) and not info:
                     fence = None
-                continue
+                    if act is not None:
+                        rows = iter(source[1:])
+                        command = next((row for row in rows if row.strip()), '')
+                        text = textwrap.dedent('\n'.join(rows)).strip('\n')
+                        out.append((act, ('\n'.join([*source, line]), command, text)))
+                        act = None
+                    continue
+            if act is not None:
+                source.append(line)
             if fence is not None or line.startswith(('    ', '\t')) or self.rx is None:
                 continue
             m = self.rx.match(line)
-            if m and m.group(2).strip():
-                out.append((m.group(1).lower(), m.group(2).strip()))
+            if m:
+                name, body = m.group(1).lower(), m.group(2).strip()
+                if name in self.acts:
+                    if collect_acts and body:
+                        out.append((name, (line, body, '')))
+                elif body:
+                    out.append((name, body))
         return out, fence
 
-    def block(self, text):
-        return self._lines((text or '').splitlines(), None)[0]
+    def block(self, text, collect_acts=False):
+        return self._lines((text or '').splitlines(), None, collect_acts)[0]
 
     def stream(self, text):
         self.buf += text or ''
@@ -1670,8 +1700,14 @@ def seat_txn(sid, seat_id=None):
         _save_seats(d, seats)
 
 
+_ACT_CALLER = contextvars.ContextVar('act_caller', default=None)
+
+
 def turn_context(sid):
     """(seat id, turn dict) when the caller runs inside one of this session's seat turns, else (None, None)."""
+    act = _ACT_CALLER.get()
+    if act:
+        return (act[1]['seat'], act[1]) if act[0] == sid else (None, None)
     seat, tid = os.environ.get('HARNESS_BOARD_SEAT'), os.environ.get('HARNESS_BOARD_TURN')
     if not seat or os.environ.get('HARNESS_BOARD_SESSION') != sid:
         return None, None
@@ -1744,8 +1780,11 @@ def patch_seat(sid, seat_id, patch: dict) -> dict:
         if 'harness' in changed:
             ad = get_adapter(changes['harness'])
             access = ad.get('access') or {}
-            if access and changes.get('access', seat.get('access')) not in access:
-                changes['access'] = next(k for k in (ad.get('default_access'), 'write', *sorted(access)) if k in access)
+            if access and 'access' not in changes and seat.get('access') not in access:
+                prefer = dflt('lead_seat', 'access_prefer', []) if load_session(sid).get('lead') == seat_id else []
+                # lead: its wish list first; everyone: the adapter's default, then a writer, then any offered level
+                changes['access'] = next(k for k in (*prefer, ad.get('default_access'), 'write', *sorted(access))
+                                         if k in access)
             seat['forked_from'] = None
             seat.setdefault('metrics', {})['compacted'] = False
         if changed.intersection(('harness', 'cwd', 'worktree')):
@@ -2006,7 +2045,7 @@ def _mount_text(path, sess):
     return None
 
 
-FRESH_VARS = ('convention', 'seats', 'mounts', 'pins', 'discussion', 'pending')
+FRESH_VARS = ('convention', 'seats', 'access_note', 'mounts', 'pins', 'discussion', 'pending')
 RESUME_VARS = ('pin_changes', 'new')
 
 
@@ -2049,7 +2088,10 @@ def build_prompt(sid, seat, mode, rows=None, seats=None) -> tuple:
         recent = int((sess.get('prompt') or {}).get('recent') or 0)
         disc = [e for e in rel if e['seq'] not in pend_seqs and e.get('kind') != 'pin']
         disc = disc[-recent:] if recent else disc
+        ad = load_adapters().get(seat.get('harness')) or {}
+        access_meta = (ad.get('access_meta') or {}).get(seat.get('access')) or {}
         v = {'me': me, 'convention': kit_text('convention.md').strip(), 'seats': roster(seats, F),
+             'access_note': access_meta.get('prompt'),
              'mounts': '\n\n'.join(mounts), 'pins': '\n'.join(render_entry(e, cwd, F) for e in pins),
              'discussion': '\n\n'.join(render_entry(e, cwd, F) for e in disc),
              'pending': '\n\n'.join(render_entry(e, cwd, F) for e in pending)}
@@ -2901,13 +2943,15 @@ def get_state(sid, reclaim=True) -> dict:
 
     def pick(pred):
         return [with_state(e, st, pst) for e in rows if pred(e)]
+    specs = marker_specs(sess, include_acts=True)
     return {'session': sess, 'seq': rows[-1]['seq'] if rows else 0, 'last_ts': rows[-1]['ts'] if rows else None,
             'seats': [seat_view(d, s, adapters) for s in load_seats(d)],
             'pins': pick(lambda e: e.get('kind') == 'pin'), 'asks': pick(lambda e: e.get('kind') == 'ask'),
             'worklog': pick(lambda e: e.get('kind') == 'worklog'), 'proposals': pick(has_propose),
             'notes': pick(lambda e: e.get('kind') == 'note'), 'turns': list_turns(d),
             'steps_head': steps_head(d), 'lenses_rev': lenses_scan(sid)[0],
-            'markers': sorted(marker_specs(sess))}
+            'markers': sorted(n for n, spec in specs.items() if spec.get('act') is not True),
+            'act_markers': sorted(n for n, spec in specs.items() if spec.get('act') is True)}
 
 
 def save_state(sid) -> None:
@@ -3036,6 +3080,9 @@ def post_entry(sid, body: dict) -> dict:
 
 def _caller(sid) -> str:
     """Who is acting: a seat when called from inside one of this session's turns, else the human."""
+    act = _ACT_CALLER.get()
+    if act:
+        return act[1]['seat'] if act[0] == sid else HUMAN
     if os.environ.get('HARNESS_BOARD_SEAT') and os.environ.get('HARNESS_BOARD_SESSION') == sid:
         return os.environ['HARNESS_BOARD_SEAT']
     return HUMAN
@@ -4078,7 +4125,7 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
     update_turn(td, mode=mode, argv=argv, cwd=cwd, images=images, lease_after={'handle': new_handle or handle},
                 lease_before=seat.get('lease') if mode == 'resume' else t.get('lease_before'))
     parser = make_parser(ad)
-    specs = marker_specs(load_session(sid))
+    specs = marker_specs(load_session(sid), include_acts=True)
     scanner = MarkerScanner(specs)
     reply_to = list(t.get('reply_to') or [t.get('trigger_from') or HUMAN])
     st = {'final': None, 'texts': [], 'errors': [], 'terminal_error': False, 'usage': None, 'call': None,
@@ -4220,13 +4267,21 @@ def _close_turn(sid, td, seat_id, status, rc, reply, usage, signals, error, live
                              'data': {'turn': t['id'], 'usage': usage, 'signals': signals,
                                       **({'status': status, 'exit_code': rc} if status != 'done' else {}),
                                       **({'error': error} if error else {})}})
-    specs = marker_specs(sess)
+    specs = marker_specs(sess, include_acts=True)
     left = dict(marks or {})
-    for name, body in extract_markers(reply or '', specs):
+    acts = []
+    for name, body in MarkerScanner(specs).block(reply, collect_acts=True):
+        if specs[name].get('act') is True:
+            acts.append(body)
+            continue
         if left.get((name, body)):
             left[(name, body)] -= 1
             continue
         append_entry(sid, marker_entry(name, body, seat_id, to, msg['seq'], specs))
+    if acts:
+        failures = _run_reply_acts(sid, sess, t, msg['seq'], acts)
+        if failures:
+            signals.append(f'act_failed:{failures}')
     t = update_turn(td, status=status, ended=now_iso(), exit_code=rc, usage=usage, reply_seq=msg['seq'],
                     signals=signals, waiting_on=None)
     next_tid = None
@@ -4394,21 +4449,21 @@ def out(obj) -> None:
     sys.stdout.flush()
 
 
-def _json_arg(s):
+def _json_arg(s, cwd=None):
     if not s:
         return None
     if s.startswith('@'):
-        return json.loads(Path(s[1:]).read_text(encoding='utf-8-sig'))
+        return json.loads((Path(cwd or '.') / s[1:]).read_text(encoding='utf-8-sig'))
     return json.loads(s)
 
 
 SEAT_CLI_FIELDS = ('harness', 'model', 'effort', 'cwd', 'access', 'scope', 'label')
 
 
-def build_parser():
-    ap = argparse.ArgumentParser(prog='board.py', description='harness-board kernel CLI (outputs JSON)')
+def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
+    ap = parser_class(prog='board.py', description='harness-board kernel CLI (outputs JSON)')
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument('-s', '--session')
+    common.add_argument('-s', '--session', type=session_type)
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('init', parents=[common])
     p.add_argument('--title', default='')
@@ -4418,7 +4473,7 @@ def build_parser():
     sub.add_parser('state', parents=[common])
     p = sub.add_parser('post', parents=[common])
     p.add_argument('--kind', default='msg')
-    p.add_argument('--text', default='')
+    p.add_argument('--text', default=argparse.SUPPRESS)
     p.add_argument('--to', nargs='*')
     p.add_argument('--re', type=int)
     p.add_argument('--refs', help='JSON list or @file')
@@ -4427,7 +4482,7 @@ def build_parser():
     p = sub.add_parser('mark', parents=[common])
     p.add_argument('--re', type=int, required=True)
     p.add_argument('--op', required=True)
-    p.add_argument('--text', default='')
+    p.add_argument('--text', default=argparse.SUPPRESS)
     p.add_argument('--run', action='store_true')
     p = sub.add_parser('seat', parents=[common])
     p.add_argument('id', nargs='?')
@@ -4446,7 +4501,7 @@ def build_parser():
     p.add_argument('--json', help='JSON object or @file merged into the new seat')
     p = sub.add_parser('run', parents=[common])
     p.add_argument('--seat', required=True)
-    p.add_argument('--text')
+    p.add_argument('--text', default=argparse.SUPPRESS)
     p.add_argument('--re', type=int)
     p.add_argument('--refs', help='JSON list or @file')
     p.add_argument('--model')
@@ -4496,11 +4551,16 @@ def build_parser():
     return ap
 
 
-def main(argv=None) -> int:
-    with contextlib.suppress(Exception):
-        sys.stdout.reconfigure(encoding='utf-8')
-    a = build_parser().parse_args(argv)
-    try:
+def _cli_seat_patch(a, cwd):
+    body = {k: getattr(a, k) for k in SEAT_CLI_FIELDS if getattr(a, k) is not None}
+    body.update(_json_arg(a.json, cwd) or {})
+    if cwd and body.get('cwd'):
+        body['cwd'] = os.path.join(cwd, body['cwd'])
+    return body
+
+
+def _execute_cli(a, emit=out, sid=None, cwd=None):
+    if sid is None:
         if a.cmd == 'serve':
             import hub_server
             return hub_server.serve(a.port)
@@ -4511,84 +4571,155 @@ def main(argv=None) -> int:
             inline_baseline(a.sid, a.n)
             return 0
         if a.cmd == 'init':
-            out({'ok': True, 'session': create_session(a.title, a.cwd, a.roots, inline='detach')})
+            emit({'ok': True, 'session': create_session(a.title, a.cwd, a.roots, inline='detach')})
             return 0
         if a.cmd == 'sessions':
-            out({'ok': True, 'sessions': list_sessions()})
+            emit({'ok': True, 'sessions': list_sessions()})
             return 0
         if a.cmd == 'hub':
-            out({'ok': True, **(set_hub_dir(a.hub_dir, a.migrate) if a.hub_dir else hub_info())})
+            emit({'ok': True, **(set_hub_dir(a.hub_dir, a.migrate) if a.hub_dir else hub_info())})
             return 0
         sid = session_ref(a.session)
-        if a.cmd == 'state':
-            out(get_state(sid))
-        elif a.cmd == 'post':
-            body = {'kind': a.kind, 'text': a.text, 'to': a.to, 're': a.re, 'refs': _json_arg(a.refs),
-                    'data': _json_arg(a.data)}
-            if a.from_:
-                body['from'] = a.from_
-            out({'ok': True, 'entry': post_entry(sid, body)})
-        elif a.cmd == 'mark':
-            out({'ok': True, **mark(sid, {'re': a.re, 'op': a.op, 'text': a.text, 'run': a.run})})
-        elif a.cmd == 'fork' or (a.cmd == 'seat' and a.id == 'fork' and a.src):  # the latter: legacy spelling
-            body = {k: getattr(a, k) for k in SEAT_CLI_FIELDS if getattr(a, k) is not None}
-            body.update(_json_arg(a.json) or {})
-            body['id'] = a.new_id
-            out({'ok': True, 'seat': fork_seat(sid, a.src, body)})
-        elif a.cmd == 'seat':
-            if not a.id:
-                out({'ok': True, 'seats': get_state(sid)['seats']})
-            elif a.clear_queue:
-                out({'ok': True, **clear_queue(sid, a.id)})
-            elif a.delete:
-                out({'ok': True, **delete_seat(sid, a.id)})
+    if a.cmd == 'state':
+        emit(get_state(sid))
+    elif a.cmd == 'post':
+        body = {'kind': a.kind, 'text': getattr(a, 'text', ''), 'to': a.to, 're': a.re, 'refs': _json_arg(a.refs, cwd),
+                'data': _json_arg(a.data, cwd)}
+        if a.from_:
+            body['from'] = a.from_
+        emit({'ok': True, 'entry': post_entry(sid, body)})
+    elif a.cmd == 'mark':
+        emit({'ok': True, **mark(sid, {'re': a.re, 'op': a.op, 'text': getattr(a, 'text', ''), 'run': a.run})})
+    elif a.cmd == 'fork' or (a.cmd == 'seat' and a.id == 'fork' and a.src):  # the latter: legacy spelling
+        body = _cli_seat_patch(a, cwd)
+        body['id'] = a.new_id
+        emit({'ok': True, 'seat': fork_seat(sid, a.src, body)})
+    elif a.cmd == 'seat':
+        if not a.id:
+            emit({'ok': True, 'seats': get_state(sid)['seats']})
+        elif a.clear_queue:
+            emit({'ok': True, **clear_queue(sid, a.id)})
+        elif a.delete:
+            emit({'ok': True, **delete_seat(sid, a.id)})
+        else:
+            patch = _cli_seat_patch(a, cwd)
+            exists = any(s.get('id') == a.id for s in load_seats(sdir(sid)))
+            seat = patch_seat(sid, a.id, patch) if exists else add_seat(sid, {'id': a.id, **patch})
+            emit({'ok': True, 'seat': seat})
+    elif a.cmd == 'run':
+        detach = bool(a.detach or (os.environ.get('HARNESS_BOARD_TURN') and not a.wait))
+        t = start_turn(sid, a.seat, text=getattr(a, 'text', None), model=a.model, effort=a.effort, fresh=a.fresh,
+                       detach=detach, timeout=a.timeout, refs=_json_arg(a.refs, cwd), re_=a.re)
+        if t.get('queued'):
+            emit({'ok': True, **t, 'turn': None})
+            return 0
+        emit({'ok': t.get('status') in ('running', 'queued', 'done'), 'turn': t})
+        return 0 if t.get('status') in ('running', 'queued', 'done') else 1
+    elif a.cmd == 'stop':
+        emit({'ok': True, **stop(sid, a.seat, a.turn)})
+    elif a.cmd == 'release':
+        emit({'ok': True, 'seat': release(sid, a.seat, a.reason)})
+    elif a.cmd == 'step':
+        emit({'ok': True, 'step': manual_step(sid, a.label)})
+    elif a.cmd == 'restore':
+        emit({'ok': True, **restore(sid, a.n, a.paths)})
+    elif a.cmd == 'preview':
+        r = preview(sid, a.seat, a.text, a.fresh)
+        if not a.show:
+            r.pop('prompt', None)
+        emit(r)
+    elif a.cmd == 'topology':
+        emit({'ok': True, **topology(sid)})
+    elif a.cmd == 'archive':
+        emit({'ok': True, 'session': archive_session(sid, a.stop)})
+    elif a.cmd == 'unarchive':
+        emit({'ok': True, 'session': unarchive_session(sid)})
+    elif a.cmd == 'delete':
+        emit({'ok': True, **delete_session(sid, a.confirm)})
+    elif a.cmd == 'upload':
+        emit({'ok': True, **upload(sid, a.name or os.path.basename(a.file), (Path(cwd or '.') / a.file).read_bytes())})
+    elif a.cmd == 'watch':
+        after = a.after if a.after is not None else (load_entries(sdir(sid)) or [{'seq': 0}])[-1]['seq']
+        while True:
+            for e in get_log(sid, after):
+                sys.stdout.write(json.dumps(e, ensure_ascii=False) + '\n')
+                after = e['seq']
+            sys.stdout.flush()
+            time.sleep(0.5)
+    return 0
+
+
+class _ActParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise BoardError(message)
+
+    def print_help(self, file=None):
+        self.error(self.format_usage().strip())
+
+
+def _run_reply_acts(sid, sess, turn, reply_seq, acts):
+    policy = sess.get('act')
+    if not isinstance(policy, dict):
+        policy = dflt('act', fallback={}) or {}
+    seat = turn['seat']
+    allowed = seat in {sess.get('lead') if s == '$lead' else s for s in policy.get('seats') or []}
+    commands, denied = set(policy.get('commands') or []), set(policy.get('deny_flags') or [])
+
+    def same_session(ref):
+        if ref != sid:
+            raise argparse.ArgumentTypeError(f'session must be {sid!r}')
+        return ref
+
+    def execute(command, text):
+        argv = shlex.split(command)
+        if not argv:
+            raise BoardError('no command given')
+        if argv[0] not in commands:
+            raise BoardError(f'command {argv[0]!r} is not allowed')
+        for arg in argv[1:]:
+            flag = arg.partition('=')[0]
+            if flag in denied or (flag.startswith('--') and len(flag) > 2 and any(d.startswith(flag) for d in denied)):
+                raise BoardError(f'flag {flag!r} is not allowed')
+        a = parser.parse_args(argv)
+        if not hasattr(a, 'session') or a.cmd == 'watch':
+            raise BoardError(f'command {a.cmd!r} cannot run at turn close')
+        if text and not hasattr(a, 'text'):
+            # Pass the extra text through the same argument validation as an explicit --text.
+            a = parser.parse_args([*argv, '--text=' + text])
+        if a.cmd == 'run':
+            a.detach = True
+        results = []
+        if _execute_cli(a, results.append, sid=sid, cwd=turn.get('cwd') or sess.get('cwd')):
+            result = results[-1]
+            raise BoardError(result.get('error') or (result.get('turn') or {}).get('status') or 'command failed')
+
+    failures = 0
+    parser = build_parser(_ActParser, same_session) if allowed else None
+    token = _ACT_CALLER.set((sid, turn))
+    try:
+        for source, command, text in acts:
+            if allowed:
+                try:
+                    execute(command, text)
+                    continue
+                except Exception as ex:
+                    note = f'没执行：{source} —— {ex}'
             else:
-                patch = {k: getattr(a, k) for k in SEAT_CLI_FIELDS if getattr(a, k) is not None}
-                patch.update(_json_arg(a.json) or {})
-                exists = any(s.get('id') == a.id for s in load_seats(sdir(sid)))
-                seat = patch_seat(sid, a.id, patch) if exists else add_seat(sid, {'id': a.id, **patch})
-                out({'ok': True, 'seat': seat})
-        elif a.cmd == 'run':
-            detach = bool(a.detach or (os.environ.get('HARNESS_BOARD_TURN') and not a.wait))
-            t = start_turn(sid, a.seat, text=a.text, model=a.model, effort=a.effort, fresh=a.fresh,
-                           detach=detach, timeout=a.timeout, refs=_json_arg(a.refs), re_=a.re)
-            if t.get('queued'):
-                out({'ok': True, **t, 'turn': None})
-                return 0
-            out({'ok': t.get('status') in ('running', 'queued', 'done'), 'turn': t})
-            return 0 if t.get('status') in ('running', 'queued', 'done') else 1
-        elif a.cmd == 'stop':
-            out({'ok': True, **stop(sid, a.seat, a.turn)})
-        elif a.cmd == 'release':
-            out({'ok': True, 'seat': release(sid, a.seat, a.reason)})
-        elif a.cmd == 'step':
-            out({'ok': True, 'step': manual_step(sid, a.label)})
-        elif a.cmd == 'restore':
-            out({'ok': True, **restore(sid, a.n, a.paths)})
-        elif a.cmd == 'preview':
-            r = preview(sid, a.seat, a.text, a.fresh)
-            if not a.show:
-                r.pop('prompt', None)
-            out(r)
-        elif a.cmd == 'topology':
-            out({'ok': True, **topology(sid)})
-        elif a.cmd == 'archive':
-            out({'ok': True, 'session': archive_session(sid, a.stop)})
-        elif a.cmd == 'unarchive':
-            out({'ok': True, 'session': unarchive_session(sid)})
-        elif a.cmd == 'delete':
-            out({'ok': True, **delete_session(sid, a.confirm)})
-        elif a.cmd == 'upload':
-            out({'ok': True, **upload(sid, a.name or os.path.basename(a.file), Path(a.file).read_bytes())})
-        elif a.cmd == 'watch':
-            after = a.after if a.after is not None else (load_entries(sdir(sid)) or [{'seq': 0}])[-1]['seq']
-            while True:
-                for e in get_log(sid, after):
-                    sys.stdout.write(json.dumps(e, ensure_ascii=False) + '\n')
-                    after = e['seq']
-                sys.stdout.flush()
-                time.sleep(0.5)
-        return 0
+                note = f'没执行（只有主控可以直接派活）：{source}'
+            failures += 1
+            append_entry(sid, {'kind': 'msg', 'from': policy.get('sender'), 'to': [seat, HUMAN],
+                               're': reply_seq, 'text': note})
+    finally:
+        _ACT_CALLER.reset(token)
+    return failures
+
+
+def main(argv=None) -> int:
+    with contextlib.suppress(Exception):
+        sys.stdout.reconfigure(encoding='utf-8')
+    a = build_parser().parse_args(argv)
+    try:
+        return _execute_cli(a)
     except BoardError as ex:
         out({'ok': False, 'error': str(ex), 'status': ex.status, **ex.extra})
         return 2

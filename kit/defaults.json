@@ -41,6 +41,14 @@
     "worklog": {"kind": "worklog"},
     "ask": {"kind": "ask"},
     "pin": {"kind": "pin", "to": ["*"]},
-    "propose": {"propose": true}
+    "propose": {"propose": true},
+    "hb": {"act": true}
+  },
+  "act": {
+    "_doc": "Reply acts ([hb] lines / ```hb blocks, ARCHITECTURE 8.14): seats = who may act ($lead = session.lead); commands = allowed CLI subcommands; deny_flags = rejected flags (--from would let a seat speak as someone else; mark is left out so only the person accepts pins); sender = who posts the failure notes.",
+    "seats": ["$lead"],
+    "commands": ["seat", "fork", "run", "post", "stop"],
+    "deny_flags": ["--delete", "--from"],
+    "sender": "黑板"
   }
 }

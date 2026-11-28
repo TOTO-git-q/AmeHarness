@@ -1,6 +1,7 @@
 {
   "_kernel": {
     "default_hub": ".gemini/harness_hub",
+    "step_denial_error": "被拒绝的操作：{names}（agy 后台模式不能弹授权，这一轮没有输出）",
     "stream_parsers": {
       "claude-stream": "MessageStream",
       "codex-jsonl": "ThreadJsonl",
@@ -63,7 +64,7 @@
     },
     "access_meta": {
       "read": {"label": "只读审阅", "desc": "仅浏览代码与文件，不改工程，不占写锁", "lock": "shared"},
-      "coord": {"label": "主控编排", "desc": "只读源码 + 可调用黑板 CLI 派活，不占写锁", "lock": "shared"},
+      "coord": {"label": "主控编排", "desc": "只读源码 + 可调用黑板 CLI 派活，不占写锁", "lock": "shared", "prompt": "hb 命令可以在你的 shell 里直接跑；也可以写成回复里单独一行的 `[hb] …` 或一个 ```hb 代码块，黑板会在这一轮结束后替你执行，效果相同。"},
       "write": {"label": "读写施工", "desc": "可读写工程文件与运行命令（自动占写锁）"},
       "full": {"label": "完全放权", "desc": "跳过工具权限确认（自动占写锁）"}
     },
@@ -87,6 +88,7 @@
                "--skip-git-repo-check", "--json", "{access_args}", "{extra_args}", "-"],
     "access": {
       "read": {"vars": {"sandbox": "read-only"}, "lock": "shared"},
+      "coord": {"vars": {"sandbox": "read-only"}, "lock": "shared"},
       "write": {"vars": {"sandbox": "workspace-write"}},
       "full": {"vars": {"sandbox": "danger-full-access"}}
     },
@@ -113,6 +115,7 @@
     },
     "access_meta": {
       "read": {"label": "只读审阅", "desc": "read-only 沙盒，仅查代码不改文件，不占写锁", "lock": "shared"},
+      "coord": {"label": "协调", "desc": "只读沙盒；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "你的沙盒是只读的，hb 命令写不进黑板。建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
       "write": {"label": "读写施工", "desc": "workspace-write 沙盒，可修改工作区与输出目录"},
       "full": {"label": "完全放权", "desc": "danger-full-access 无沙盒限制"}
     },
@@ -134,6 +137,7 @@
                "--conversation", "{handle}", "{access_args}", "{extra_args}", "-p", ""],
     "access": {
       "read": {"args": ["--mode", "plan"], "lock": "shared"},
+      "coord": {"args": ["--mode", "plan"], "lock": "shared"},
       "write": {"args": ["--mode", "accept-edits"]},
       "full": {"args": ["--dangerously-skip-permissions"]}
     },
@@ -155,6 +159,7 @@
     },
     "access_meta": {
       "read": {"label": "只读审阅", "desc": "plan 模式，仅规划与阅读，不占写锁", "lock": "shared"},
+      "coord": {"label": "协调", "desc": "只读工程文件；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "这个席位跑不了任何命令：一跑命令，整轮就作废、没有输出。读文件用你的读文件工具；建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
       "write": {"label": "读写施工", "desc": "accept-edits 模式，可读写工作区文件"},
       "full": {"label": "完全放权", "desc": "跳过所有工具权限确认"}
     },

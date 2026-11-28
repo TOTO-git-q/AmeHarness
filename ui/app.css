@@ -252,6 +252,7 @@ body.offline #board { filter: grayscale(.6); }
 .bb-head .av { box-shadow: none; }
 .bb-seq, .bb-link { flex: none; padding: 0 3px; border: 0; background: none; cursor: pointer; font: 12px/18px var(--hb-mono); color: var(--ngo-ink-purple); }
 .bb-seq:hover, .bb-link:hover { color: var(--ngo-on-dark); background: var(--ngo-ink-purple); }
+.b-empty { align-self: flex-start; color: var(--ngo-muted); }
 .bb-name { min-width: 0; max-width: 96px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ngo-ink-purple); }
 .bb-arrow { flex: none; color: var(--ngo-muted); }
 .bb-head .to-tag { max-width: 96px; height: 16px; padding: 0 4px; white-space: nowrap; overflow: hidden; }

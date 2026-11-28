@@ -6,7 +6,7 @@
 // The same column has a second reading of the same log, one click away: 黑板 = the whole board as it really is, every
 // entry in seq order (who -> whom, delegations and reports between seats, decisions with their state and keys, pins,
 // asks). 沟通 is the filtered view (what concerns `you`); 黑板 is the log itself minus the bookkeeping `mark` entries.
-import { h, fill, HUMAN, seatColor, splitMarkers, fmtTime, icon, rafThrottle, basename } from './util.js';
+import { h, fill, HUMAN, seatColor, fmtTime, icon, rafThrottle, basename } from './util.js';
 import { avatar, meters, typing, envelopes, seatTip, kv, asksForYou } from './seatviz.js';
 import { modelDisplay, modelName, modelOf, effortsOf, effortOfModel, openModelPickerPopover, labelFollowsModel } from './modelpicker.js';
 import { renderMarkdown } from './md.js';
@@ -28,6 +28,16 @@ export function initChat(root, store, ui) {
   tip(chatTab, () => h('div.tip-text', '只看和你有关的对话'));
   tip(boardTab, () => kv([['条目', boardItems().length], ['未决决策', (store.state?.worklog || []).filter((w) => w.state === 'open').length], ['待答提问', (store.state?.asks || []).filter((a) => a.state === 'open').length]], '黑板本体：整块日志，按 #seq 顺序'));
   const scroll = h('div.chat-scroll');
+  // a reply's link to a local file opens it on the stage; a relative path is read against the session's folder
+  scroll.addEventListener('click', (ev) => {
+    const a = ev.target.closest?.('a.md-file');
+    if (!a) return;
+    ev.preventDefault();
+    let path = a.dataset.path || '';
+    const base = store.session.cwd || '';
+    if (base && !/^([A-Za-z]:[\\/]|[\\/])/.test(path)) path = base.replace(/[\\/]+$/, '') + '/' + path.replace(/^\.[\\/]/, '');
+    ui.openRef({ path });
+  });
   const flow = h('div.chat-flow');
   const liveBox = h('div.chat-live');
   const toBottom = h('button.to-bottom', { hidden: true, onclick: () => stick(true) }, h('img', { src: '/ui/ngo/img/JINE_button_tobottom.png', width: 30, height: 30, alt: '' }));
@@ -156,9 +166,14 @@ export function initChat(root, store, ui) {
     return store.entries.find((x) => x.re === p.re && x.from === p.from && !isProposal(x) && visible(x))?.seq ?? p.re;
   }
   const proposalsFor = (seq) => (store.state?.proposals || []).filter((p) => (p.propose_state || p.state) === 'open' && (p.to || []).includes(HUMAN) && proposalHost(p) === seq);
-  const markersOf = (seq) => store.entries.filter((e) => e.re === seq && STATEFUL.has(e.kind) && e.kind !== 'mark');
+  const markersOf = (reply) => store.entries.filter((e) => STATEFUL.has(e.kind) && e.kind !== 'mark' &&
+    (e.re === reply.seq || (reply.data?.turn && e.data?.live && e.data.turn === reply.data.turn)));
   const failedOf = (e) => !!e.data?.error || FAILED.has(e.data?.status);
   const looksMd = (s) => /```|^\s{0,3}(#{1,3}\s|[-*+]\s|\d+[.)]\s|>|\|)|\*\*|`[^`]+`/m.test(s);
+  const shown = (e) => e.data?.turn || store.seat(e.from) ? store.shown(e.text, e.from) : String(e.text ?? '');
+  const replyToYou = (e) => e.kind === 'msg' && e.from !== HUMAN && e.data?.turn && !e.data.live && (e.to || []).includes(HUMAN);
+  const emptyReply = (e, text = shown(e)) => replyToYou(e) && !text.trim() && !(e.refs || []).some(Boolean) &&
+    !failedOf(e) && !markersOf(e).length && !proposalsFor(e.seq).length;
 
   /** A failed / timed-out / stopped turn says so: what happened, its exit code, the error, and a way to its stderr. */
   function errBar(e) {
@@ -172,9 +187,11 @@ export function initChat(root, store, ui) {
 
   function bubble(e) {
     const me = e.from === HUMAN;
-    // a person's words are shown exactly as written; only a seat's reply loses the marker lines that became entries
-    const { body, markers } = me ? { body: String(e.text ?? ''), markers: [] } : splitMarkers(e.text, store.markerNames);
-    const text = body || (markers.length ? '' : String(e.text ?? '')) || '';
+    const text = shown(e);
+    if (emptyReply(e, text)) {
+      return h('button.bb-link.b-empty', { type: 'button', dataset: { seq: e.seq },
+        onclick: () => ui.inspectTurn(e.data.turn, 'prompt') }, '这一轮没有输出');
+    }
     const refs = (e.refs || []).filter(Boolean);
     const kids = [];
     if (!me && e.kind === 'ask') kids.push(h('span.q-mark', '?'));
@@ -218,14 +235,12 @@ export function initChat(root, store, ui) {
   }
   function avatarFor(id, name) {
     const a = avatar(id, name || store.label(id), { size: 28 });
-    seatTip(a, store, id);
-    a.onclick = () => toggleSeat(id, a);
+    if (store.seat(id)) { seatTip(a, store, id); a.onclick = () => toggleSeat(id, a); }
     return a;
   }
 
-  // an empty reply (signal no_reply) has nothing to show in the conversation; its turn stays in the seat window —
-  // but a turn that failed, timed out or was stopped is always shown, never dropped silently
-  const hasContent = (e) => failedOf(e) || (e.text && e.text.trim()) || (e.refs || []).length || markersOf(e.seq).length || proposalsFor(e.seq).length;
+  const hasContent = (e) => replyToYou(e) || failedOf(e) || (e.text && e.text.trim()) ||
+    (e.refs || []).length || markersOf(e).length || proposalsFor(e.seq).length;
   /* ---------------------------------------------------------------- 黑板: the log itself, in seq order */
   const boardItems = () => store.entries.filter((e) => e.kind !== 'mark');
   // state names of §2's reductions, as words (anything else is shown as it comes)
@@ -239,7 +254,7 @@ export function initChat(root, store, ui) {
     const kind = e.kind || 'msg';
     const st = states.get(e.seq) ?? e.state ?? null;
     const to = e.to || [];
-    const text = store.shown(e.text, e.from) || e.text || '';
+    const text = shown(e) || e.text || '';
     const seqBtn = h('button.bb-seq', '#' + e.seq);
     seqBtn.onclick = () => ui.inspectJSON?.(`黑板 › #${e.seq}`, e);
     tip(seqBtn, () => kv([['seq', e.seq], ['ts', fmtTime(e.ts)], ['kind', kind], e.re != null ? ['re', '#' + e.re] : null, e.data?.turn ? ['turn', e.data.turn] : null, (e.data?.signals || []).length ? ['signals', e.data.signals.join(' ')] : null]), { delay: 300 });
@@ -314,7 +329,7 @@ export function initChat(root, store, ui) {
       const items = store.entries.filter((e) => visible(e) && hasContent(e));
       const active = recipient() || '';
       // the view's name is part of the signature: switching back from 黑板 always repaints, even with no messages
-      const want = 'chat|' + items.map((e) => e.seq).join(',') + '|' + propSig() + '|' + active + '|' + (items.length ? '' : modelSig(active));
+      const want = 'chat|' + items.map((e) => e.seq + (replyToYou(e) && emptyReply(e) ? '-' : '')).join(',') + '|' + propSig() + '|' + active + '|' + (items.length ? '' : modelSig(active));
       if (flow.dataset.sig === want) return;
       const was = S.atBottom;
       fill(flow, items.length ? items.map(bubble) : emptyChat());

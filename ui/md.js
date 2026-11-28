@@ -33,10 +33,25 @@ const INLINE = [
   { re: /\*\*([^*\n](?:[^\n]*?[^*\n])?)\*\*/, make: (m) => h('strong', inline(m[1])) },
   { re: /__([^_\n](?:[^\n]*?[^_\n])?)__/, make: (m) => h('strong', inline(m[1])) },
   { re: /(^|[^*\w])\*([^*\s](?:[^*\n]*?[^*\s])?)\*(?!\*)/, lead: true, make: (m) => h('em', inline(m[2])) },
-  { re: /\[([^\]\n]+)\]\(([^)\s]+)\)/, make: (m) => (SAFE_URL.test(m[2]) ? link(m[2], inline(m[1])) : m[0]) },
+  { re: /\[([^\]\n]+)\]\(([^)\s]+)\)/, make: (m) => (SAFE_URL.test(m[2]) ? link(m[2], inline(m[1]))
+    : localPath(m[2]) ? fileLink(localPath(m[2]), inline(m[1])) : m[0]) },
   { re: /https?:\/\/[^\s<>"'`)\]]+[^\s<>"'`)\].,;:!?。，；：！？]/, make: (m) => link(m[0], m[0]) },
 ];
 function link(href, kids) { return h('a.md-a', { href, target: '_blank', rel: 'noopener noreferrer' }, kids); }
+/** A link target that names a file on this machine (file:///E:/a.py, /E:/a.py, E:\a.py, or a relative path) -> the
+ *  path, without a #fragment or ?query; anything with another scheme (mailto:, javascript:, …) -> null. */
+export function localPath(target) {
+  let s = String(target || '').trim();
+  if (!s || s.startsWith('#')) return null;
+  s = s.replace(/^file:\/\/\/?/i, '');
+  if (/^\/[A-Za-z]:[\\/]/.test(s)) s = s.slice(1);
+  if (/^[A-Za-z][A-Za-z0-9+.-]+:/.test(s) && !/^[A-Za-z]:[\\/]/.test(s)) return null;
+  s = s.replace(/[?#].*$/, '');
+  try { s = decodeURIComponent(s); } catch { /* keep as written */ }
+  return s || null;
+}
+// opened on the stage by the host (chat.js listens for clicks on .md-file), never by the browser
+function fileLink(path, kids) { return h('a.md-a.md-file', { href: '#', dataset: { path } }, kids); }
 
 /** Inline Markdown -> an array of nodes / strings (strings become text nodes in h()). */
 export function inline(text) {

@@ -175,6 +175,7 @@ def main():
             emit({'event': 'step_update', 'step_update': {'step_index': 2, 'state': 'ACTIVE',
                                                           'step_type': 'agent_response', 'text_delta': reply}})
         emit({'event': 'result', 'result': {'conversation_id': handle, 'status': 'SUCCESS', 'response': reply,
+                                            'denied_actions': directive.get('denied_actions', []),
                                             'usage': {'input_tokens': u['input'], 'output_tokens': u['output'],
                                                       'cache_read_tokens': u['cache_read']}}})
     elif not chunks:

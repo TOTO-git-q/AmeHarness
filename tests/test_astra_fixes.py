@@ -505,8 +505,11 @@ def test_shared_lock_profiles_cannot_write_workspace_files():
     assert {'Read', 'Bash', 'PowerShell'} <= set(tools) and not {'Write', 'Edit'} & set(tools)
     assert B.needs_ws_lock(ads['claude'], {'access': 'coord'}) is False
     assert B.needs_ws_lock(ads['claude'], {'access': 'write'}) is True
-    for other in ('codex', 'agy'):   # no profile there can be both lock-free and able to call the CLI
-        assert 'coord' not in ads[other]['access']
+    # codex / agy cannot run the CLI from a lock-free profile, so their coord is read-only and the lead dispatches by
+    # writing reply acts (ARCHITECTURE 8.14); the prompt note tells it so
+    for other in ('codex', 'agy'):
+        assert B.needs_ws_lock(ads[other], {'access': 'coord'}) is False
+        assert '[hb]' in ads[other]['access_meta']['coord']['prompt']
 
 
 def test_lead_preset_comes_from_kit_data(hub):

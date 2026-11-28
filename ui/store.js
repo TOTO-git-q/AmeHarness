@@ -35,10 +35,38 @@ export class Store extends Bus {
   turnById(tid) { return (this.state?.turns || []).find((t) => t.id === tid) || null; }
   topoSeat(id) { return this.topology.seats.find((s) => s.id === id) || null; }
   /** The reply markers this kernel extracts into entries of their own (data: defaults / session), for display. */
-  get markerNames() { return this.state?.markers || []; }
+  get markerNames() { return [...(this.state?.markers || []), ...(this.state?.act_markers || [])]; }
   /** What a bubble shows: a person's words exactly as written; a seat's text without the marker lines that became
    *  separate entries. */
-  shown(text, from) { return from === HUMAN ? String(text ?? '') : splitMarkers(text, this.markerNames).body; }
+  shown(text, from) {
+    const source = String(text ?? '');
+    if (from === HUMAN) return source;
+    const names = this.markerNames, acts = this.state?.act_markers || [];
+    if (!acts.length) return splitMarkers(source, names).body;
+    const body = [];
+    let fence = null, actStart = -1;
+    for (const line of source.split(/\r?\n/)) {
+      const match = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (match) {
+        const [, token, tail] = match;
+        const info = tail.trim();
+        if (!fence) {
+          fence = token;
+          if (acts.includes(info)) actStart = body.length;
+        } else if (token[0] === fence[0] && token.length >= fence.length && !info) {
+          fence = null;
+          if (actStart >= 0) {
+            body.length = actStart;
+            actStart = -1;
+            continue;
+          }
+        }
+      }
+      if (!fence && /^[ \t]{0,3}(?:[-*+>]\s+)?\[/.test(line) && splitMarkers(line, names).markers.length) continue;
+      body.push(line);
+    }
+    return body.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
 
   /** A parked relay stops being parked once its receiver has run again after it ("continue" was pressed, or someone
    *  else woke it). The topology keeps `held` on the edge's latest reply, so the view settles it against the turns. */

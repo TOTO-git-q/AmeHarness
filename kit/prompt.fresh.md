@@ -8,6 +8,10 @@
 
 {{seats}}
 
+{{#access_note}}
+{{access_note}}
+{{/access_note}}
+
 {{#discussion}}
 ## 相关讨论
 
