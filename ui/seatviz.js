@@ -1,6 +1,6 @@
 // Graphical seat language shared by the chat head (tree root), topology nodes and windows.
-// Load = a cell gauge; cache = a thermometer (hot = full pink, cooling = lower and paler, cold = an empty ice tube,
-// no lease = a dashed empty tube); running = bouncing avatar + typing dots; queue = stacked envelopes.
+// Load = a cell gauge; cache = the pixel clock (hot = full colour, cooling = paler, cold = grey, no lease = nothing);
+// running = bouncing avatar + typing dots; queue = stacked envelopes.
 // Exact numbers only ever go into the hover bubble and the second / third level.
 import { h, seatColor, glyph, fmtNum, fmtDur, fmtTime, clamp, icon, HUMAN } from './util.js';
 import { tip } from './tip.js';
@@ -39,11 +39,11 @@ export function cells(frac, n = CELLS) {
   return h('span.cells', Array.from({ length: n }, (_, i) => h(`i${i < k ? '.on' : ''}${i < k && frac > 0.8 ? '.hi' : ''}`)));
 }
 
-/** Cache as a thermometer: the column's height is the warmth left, its colour the temperature. */
+/** Cache warmth as the pixel clock the seat window's 缓存 row also uses: full colour while hot, paler as it cools,
+ *  grey once cold, nothing when the seat holds no lease. The exact time left is in the hover bubble. */
 export function thermo(temp, big = false) {
-  if (temp.bucket === 'none') return h(`span.thermo.none${big ? '.big' : ''}`);
-  const lvl = temp.bucket === 4 ? 0.12 : Math.max(0.2, temp.warm ?? (1 - temp.bucket / 4));
-  return h(`span.thermo${big ? '.big' : ''}`, { style: { '--lvl': lvl, '--tc': `var(${TEMP_VARS[temp.bucket]})` } }, h('i'));
+  if (temp.bucket === 'none') return null;
+  return h(`span.cache-clock.b${temp.bucket}`, icon('clock', big ? 32 : 16));
 }
 export const swatch = thermo;
 

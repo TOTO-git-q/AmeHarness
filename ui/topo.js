@@ -1,6 +1,6 @@
 // 编排拓扑: an indented tree of seats (sub-sessions) under the tree root (the chat head). Cards carry only the name;
 // everything else is drawn: running = bouncing avatar + dots, queue = envelopes, waiting on a lock = hourglass,
-// asks for you = yellow "!", leases = a stack of old cards behind, load = a cell gauge, cache = a thermometer.
+// asks for you = yellow "!", leases = a stack of old cards behind, load = a cell gauge, cache = the pixel clock.
 // Under each node only its newest undecided decision is open; the other undecided ones are dots (hover = the sentence,
 // click = open them all); pinned and vetoed ones take no room here at all (they live in the ledger / the pins).
 // Connectors/pulses are drawn by wires.js from the DOM rects this module lays out.

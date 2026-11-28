@@ -86,7 +86,8 @@ function statusPanel(store, ui, id) {
     barGraph(turns.map((x) => (x.usage ? turnLoad(x) : null)), { tips: (k) => turnTip(k, (x) => [['tokens', fmtNum(turnLoad(x))]])(), onClick: inspect, hot: running }));
   const left = T.left ?? null;
   const cacheVal = T.bucket === 'none' ? '—' : left != null ? fmtDur(left) : s.cache === 'hot' ? '热' : '冷';
-  const countdown = T.bucket === 'none' ? null : h('div.st-count', thermo(T), h('div.ngo-progress.st-bar', h('i', { style: { width: Math.round((T.warm || 0) * 100) + '%', background: `var(${tempVar(T.bucket)})` } })));
+  // the row's own clock icon already says "cache"; the bar alone shows how much warmth is left
+  const countdown = T.bucket === 'none' ? null : h('div.st-count', h('div.ngo-progress.st-bar', h('i', { style: { width: Math.round((T.warm || 0) * 100) + '%', background: `var(${tempVar(T.bucket)})` } })));
   const cacheRow = statusRow(icon('clock', 32), '缓存 · 距变冷', cacheVal, T.ttl ? ' / ' + fmtDur(T.ttl) : null,
     barGraph(turns.map((x) => turnHit(x)), { max: 1, tips: (k) => turnTip(k, (x) => [['命中', turnHit(x) == null ? '—' : (turnHit(x) * 100).toFixed(1) + '%']])(), onClick: inspect, hot: running }), countdown);
   const q = t.queue || [];
@@ -164,7 +165,7 @@ function shiftsTab(page, store, ui, id) {
   const byLease = leaseTurns(store, id, leases);
   const placed = new Set(byLease.flat().map((x) => x.id));
   const pending = turns.filter((x) => !placed.has(x.id) && (x.status === 'queued' || x.status === 'running'));
-  if (!leases.length && !pending.length) { fill(page, h('div.w-empty', h('span.thermo.none.big'))); return; }
+  if (!leases.length && !pending.length) { fill(page, h('div.w-empty')); return; }
   const cell = (tt, cls = '') => {
     const c = h(`button.sh-cell${cls}${tt.status === 'running' ? '.running' : ''}${tt.status === 'queued' ? '.queued' : ''}`, { style: { '--seat': seatColor(id) } });
     tip(c, () => kv([['turn', tt.id], ['status', tt.status], ['mode', tt.mode], ['started', fmtTime(tt.started)], tt.waiting_on ? ['waiting_on', JSON.stringify(tt.waiting_on)] : null]));
