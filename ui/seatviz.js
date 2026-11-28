@@ -1,5 +1,5 @@
 // Graphical seat language shared by the chat head (tree root), topology nodes and windows.
-// Load = a cell gauge; cache = the pixel clock (hot = full colour, cooling = paler, cold = grey, no lease = nothing);
+// Load = a cell gauge; cache = a flame while warm, a snowflake once cold (paler in between; no lease = nothing);
 // running = bouncing avatar + typing dots; queue = stacked envelopes.
 // Exact numbers only ever go into the hover bubble and the second / third level.
 import { h, seatColor, glyph, fmtNum, fmtDur, fmtTime, clamp, icon, HUMAN } from './util.js';
@@ -39,11 +39,13 @@ export function cells(frac, n = CELLS) {
   return h('span.cells', Array.from({ length: n }, (_, i) => h(`i${i < k ? '.on' : ''}${i < k && frac > 0.8 ? '.hi' : ''}`)));
 }
 
-/** Cache warmth as the pixel clock the seat window's 缓存 row also uses: full colour while hot, paler as it cools,
- *  grey once cold, nothing when the seat holds no lease. The exact time left is in the hover bubble. */
+/** Cache warmth: a flame while the cache is warm (paler in its last half before cooling), a snowflake once it is
+ *  about to go or has gone cold, nothing when the seat holds no lease. The exact time left is in the hover bubble. */
 export function thermo(temp, big = false) {
   if (temp.bucket === 'none') return null;
-  return h(`span.cache-clock.b${temp.bucket}`, icon('clock', big ? 32 : 16));
+  const name = temp.bucket >= 3 ? 'snowflake' : 'flame';
+  // drawn on a 32px grid; at half size the snowflake breaks up, so it is shown at its own size (2x where big)
+  return h(`span.cache-ico.b${temp.bucket}`, icon(name, big ? 64 : 32));
 }
 export const swatch = thermo;
 

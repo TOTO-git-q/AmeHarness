@@ -113,11 +113,9 @@ body.offline #board { filter: grayscale(.6); }
 .cells i { display: block; width: 4px; height: 10px; background: var(--ngo-line-soft); }
 .cells i.on { background: var(--ngo-stat-blue); }
 .cells i.on.hi { background: var(--ngo-amber); }
-/* cache = the pixel clock: full colour while hot, paler while it cools, grey once cold (no lease = no clock) */
-.cache-clock { flex: none; display: inline-flex; }
-.cache-clock.b2 .px-ico { opacity: .75; }
-.cache-clock.b3 .px-ico { opacity: .55; }
-.cache-clock.b4 .px-ico { filter: grayscale(1); opacity: .5; }
+/* cache = a flame while warm, a snowflake once cold; paler on the way between (no lease = nothing) */
+.cache-ico { flex: none; display: inline-flex; }
+.cache-ico.b2 .px-ico, .cache-ico.b3 .px-ico { opacity: .6; }
 .meters { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 .typing { display: inline-flex; align-items: center; gap: 2px; height: 10px; }
 .typing i { width: 4px; height: 4px; background: var(--ngo-ink-purple); animation: ngo-typing 1.1s infinite steps(3, end); }
