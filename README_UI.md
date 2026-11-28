@@ -1,5 +1,7 @@
 # harness-board · 工作台与 Electron 壳（ui/ · app/ · demo/）
 
+> 这份说明写于第二阶段，之后作者又定了一批界面规矩（共识和决策合进一个便签窗、没有单独的决策账本、开局只有主控、舞台默认收起、不写说明文字等），见 [PRODUCT_RULES.md](PRODUCT_RULES.md)；冲突处以那一页为准。
+
 第二阶段重做的工作台：一张从左到右读的流向图 —— **沟通 → 编排拓扑 → 舞台**，三块之间用真实连线接起来。
 纯静态（原生 ES modules + CSS，无框架、无构建、无 CDN）；所有内核调用收口在 `ui/api.js`，只走 ARCHITECTURE.md §4 / §8。
 视觉基因来自 `ui/ngo/`（ngo-style-kit 拷贝，只读）；工作台自己的样式全在 `ui/app.css`，只用 `ngo.css` 的变量。

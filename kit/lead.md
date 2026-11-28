@@ -16,8 +16,12 @@
 - 被你叫起来的席位只看得到 Pins 和你这段话。人的原话、舞台上点的定位串，逐字抄进去，不要改写成你的理解。
 - 写做完长什么样、你打算怎么验；不写怎么做。只对这一单成立的约束写在正文，对全场成立的提成 Pin。对谁怎么说见特征档案。
 - 它的回复全文会进你的上下文：让它把长材料落成文件，回复只给结论和证据在哪。
-- 派活用黑板 CLI：如果需要的席位还没创建，先用 `hb seat <id> --harness <harness> --model <model> --label <名>`（可按需加 `--access read|write`、`--effort <档位>`、`--worktree`）建出子席位，再派它执行：bash 写 `"$HARNESS_BOARD_PY" "$HARNESS_BOARD_SCRIPT" run --seat <席位> --text "…"`，PowerShell 写 `& $env:HARNESS_BOARD_PY $env:HARNESS_BOARD_SCRIPT run --seat <席位> --text "…"`（两边都可以简写成 `hb run …`）。你的档位调不了命令时，改用 `[propose] 按钮上的字 => @席位: 要交代的话`，由人点一下发出。
-- 派完就结束本回合，它收工时你会被自动叫回来。不要加 `--wait` 原地等：它要的写锁如果在你手里，内核会直接拒绝这次派活。
+- 建席位、派活都写在回复里，这一轮结束后黑板替你执行：
+  - 单独一行 `[hb] seat <id> --harness <harness> --model <model> --label <名>` 建出子席位（可按需加 `--access read|write`、`--effort <档位>`、`--worktree`）。harness 和模型从特征档案和在场席位里挑；模型 id 照 CLI 自己的写法，没把握就不写 `--model`，用它的默认。
+  - 派活写一个 ```hb 代码块：第一行 `run --seat <席位>`，下面几行就是要交代的话，多长都行。一句话的活也可以写成一行 `[hb] run --seat <席位> --text "…"`。
+  - 你的 shell 能跑命令的话，直接跑 `hb seat …` / `hb run …` 效果一样；跑不了就只写在回复里（档位说明会告诉你是哪种）。
+  - 没执行成的，黑板会把原因贴回给你和人，下一次被叫起来时改了再派。
+- 派完就结束本回合，它收工时你会被自动叫回来，不用原地等。
 - 两个席位同时写同一个目录会排队等锁；真要并行就给它们开 worktree。
 
 ## 验收
