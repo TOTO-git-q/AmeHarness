@@ -17,8 +17,12 @@ const http = require('node:http');
 const { spawn, spawnSync } = require('node:child_process');
 
 const ROOT = path.resolve(__dirname, '..');
-const TMP = path.join(ROOT, '.tmp', 'B');
-const PY = process.env.HB_PYTHON || 'python';
+const TMP = path.join(os.tmpdir(), 'harness-board');
+const bundledPython = path.join(ROOT, 'runtime', 'python', 'python.exe');
+const PY = process.env.HB_PYTHON || (fs.existsSync(bundledPython) ? bundledPython : 'python');
+if (app.isPackaged && !process.env.HARNESS_HUB_LOCATION) {
+  process.env.HARNESS_HUB_LOCATION = path.join(app.getPath('appData'), 'harness-board', 'hub_location.json');
+}
 const TITLE_H = 32;
 
 /* ---------------------------------------------------------------- argv */
@@ -58,8 +62,15 @@ if (HEADLESS) {
 // A profile directory named by the caller (--user-data-dir) is the caller's: used, never removed. Only the scratch
 // profile a headless run makes for itself is cleaned up afterwards.
 const ownProfile = HEADLESS && !args.userData;
-const userData = args.userData || (HEADLESS ? fs.mkdtempSync(path.join(TMP, 'profile-shot-')) : path.join(TMP, 'profile-ui'));
+// The interactive profile (window layout, panel widths) must survive temp cleanup: the packaged app keeps it under
+// %APPDATA%\harness-board, a source checkout under the temp folder as before.
+const uiProfile = app.isPackaged ? path.join(app.getPath('appData'), 'harness-board', 'profile-ui') : path.join(TMP, 'profile-ui');
+const userData = args.userData || (HEADLESS ? fs.mkdtempSync(path.join(TMP, 'profile-shot-')) : uiProfile);
 app.setPath('userData', userData);
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+  return;
+}
 app.commandLine.appendSwitch('user-data-dir', userData);
 if (HEADLESS) {
   app.commandLine.appendSwitch('force-device-scale-factor', '1');
@@ -81,7 +92,8 @@ function killOwned() { while (owned.length) { const rec = owned.pop(); if (rec.c
 function hubDir(env = process.env) {
   if (env.HARNESS_HUB_DIR) return env.HARNESS_HUB_DIR;
   try {
-    const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'hub_location.json'), 'utf8'));
+    const config = env.HARNESS_HUB_LOCATION || path.join(ROOT, 'hub_location.json');
+    const cfg = JSON.parse(fs.readFileSync(path.resolve(ROOT, config), 'utf8'));
     // same rule as the kernel: a configured path on a volume this machine does not have falls back to the default
     if (cfg && cfg.hub_dir && fs.existsSync(path.parse(path.resolve(String(cfg.hub_dir))).root)) return cfg.hub_dir;
   } catch {}
@@ -179,13 +191,14 @@ function makeWindow({ width, height, show }) {
   const win = new BrowserWindow({
     width, height, useContentSize: true, show,
     backgroundColor: '#fff8ff',
-    title: 'harness-board',
+    title: 'Harness',
     // Our title bar is the only window chrome; Windows draws the caption buttons over it. Offscreen runs have no
     // caption at all (nothing native is captured), and a hidden window with a custom hit-test would swallow input.
     ...(HEADLESS ? { frame: false } : { titleBarStyle: 'hidden', titleBarOverlay: { color: '#f0d1f1', symbolColor: '#4d23cf', height: TITLE_H } }),
     autoHideMenuBar: true,
     webPreferences: { backgroundThrottling: false, contextIsolation: true, nodeIntegration: false, spellcheck: false, preload: path.join(__dirname, 'preload.js'), additionalArguments: SHELL_FLAGS },
   });
+  win.on('page-title-updated', (e) => e.preventDefault());
   win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
   return win;
 }
@@ -436,6 +449,12 @@ async function headless() {
 }
 
 /* ---------------------------------------------------------------- lifecycle */
+app.on('second-instance', () => {
+  const [win] = BrowserWindow.getAllWindows();
+  if (!win) return;
+  if (win.isMinimized()) win.restore();
+  win.focus();
+});
 app.on('window-all-closed', () => { if (!HEADLESS) app.quit(); });
 app.on('will-quit', killOwned);
 process.on('exit', killOwned);

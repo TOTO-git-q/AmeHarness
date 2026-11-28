@@ -68,7 +68,7 @@ export function accessOf(ad) {
  */
 export function createModelPicker({ adapters = {}, harness = '', model = '', effort = '', onChange = null, compact = false, lockHarness = false } = {}) {
   const ads = adapters || {};
-  const V = { harness: harness || Object.keys(ads)[0] || '', model: model || '', effort: effort || '' };
+  const V = { harness: harness || Object.keys(ads).find((k) => ads[k]?.available !== false) || '', model: model || '', effort: effort || '' };
   const vendorsEl = h('div.mp-vendors', { role: 'listbox' });
   const searchIn = h('input.ngo-input.mp-search', { spellcheck: false, placeholder: '搜索或输入模型 ID…' });
   const listEl = h('div.mp-list', { role: 'listbox' });
@@ -104,10 +104,11 @@ export function createModelPicker({ adapters = {}, harness = '', model = '', eff
       const ad = ads[k] || {};
       const main = ad.vendor || k;
       const sub = ad.label && ad.label !== main ? ad.label : (main !== k ? k : '');
-      const b = h('button.mp-vendor', { type: 'button', role: 'option', 'aria-selected': String(k === V.harness), dataset: { harness: k } },
-        h('span.mp-v-name', main), sub ? h('span.mp-v-sub', sub) : null);
+      const disabled = ad.available === false;
+      const b = h('button.mp-vendor', { type: 'button', role: 'option', disabled, 'aria-selected': String(k === V.harness), dataset: { harness: k } },
+        h('span.mp-v-name', disabled ? main + '（未安装）' : main), sub ? h('span.mp-v-sub', sub) : null);
       b.onclick = () => {
-        if (k === V.harness) return;
+        if (disabled || k === V.harness) return;
         V.harness = k;
         searchIn.value = '';
         const cat = catalogOf(ads[k]);

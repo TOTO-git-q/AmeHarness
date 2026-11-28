@@ -58,7 +58,8 @@ class BoardError(Exception):
 # small utilities
 
 def hub_config_path() -> Path:
-    return ROOT / 'hub_location.json'
+    config = os.environ.get('HARNESS_HUB_LOCATION')
+    return Path(config) if config else ROOT / 'hub_location.json'
 
 
 def default_hub() -> Path:
@@ -633,6 +634,10 @@ def run_git(args, cwd, env=None, *, timeout=60, input=None):
     try:
         return subprocess.run(argv, cwd=str(cwd), env=env, input=input, capture_output=True,
                               creationflags=_NO_WINDOW, timeout=timeout)
+    except FileNotFoundError:
+        # no git on this machine: every caller already treats a failed git call as "not a git folder", which
+        # falls back to plain file snapshots
+        return subprocess.CompletedProcess(argv, 127, b'', b'git: command not found\n')
     except subprocess.TimeoutExpired as ex:
         return subprocess.CompletedProcess(argv, 124, ex.stdout or b'',
                                            (ex.stderr or b'') + f'\n{ex}\n'.encode('utf-8'))
@@ -1226,6 +1231,11 @@ def adapters_public(refresh: bool = False) -> dict:
     out = {}
     for k, v in load_adapters().items():
         entry = {**{f: v.get(f) for f in fields if v.get(f) is not None}, 'access': sorted((v.get('access') or {}))}
+        # whether this machine has the CLI at all (the picker greys out the missing ones); its path stays private
+        try:
+            entry['available'] = bool(resolve_exe(k, v))
+        except BoardError:
+            entry['available'] = False
         if isinstance(v.get('model_discovery'), dict):
             found = discover_models(k, v, refresh=refresh)
             if found:

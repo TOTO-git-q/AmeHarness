@@ -7,12 +7,14 @@
 
 | 想做什么 | 命令 |
 |---|---|
-| 打开工作台（真实数据，`~/.gemini/harness_hub`） | 双击 `start.vbs`，或 `.\start.ps1 [-Session <sid>] [-Theme light]` |
+| 打开工作台（便携版） | 解压后双击 `Harness.exe`。所用 CLI 须已安装并登录。数据目录默认为 `<home>/.gemini/harness_hub`，可在应用内修改。 |
 | 先看演示（独立的 `.demo_hub`，首次自动播种编排总台） | `.\start.ps1 -Demo [-Scene docx]` |
 | 只起内核，用浏览器看 | `python board.py serve`，打开它打印的 URL |
 | 命令行操作黑板 | `python board.py init|post|mark|seat|run|stop|release|step|restore|preview|watch …`（见 [README_KERNEL.md](README_KERNEL.md)） |
 
 演示会话由脚本演员 `demo/actor.py` 驱动（不调用模型），但走的是真实内核管线：真实回合、真实文件改动、真实快照与插件渲染。
+
+打包：`python tools/build_release.py`
 
 ## 目录
 
