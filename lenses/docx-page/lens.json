@@ -1,0 +1,15 @@
+{
+  "id": "docx-page",
+  "name": "Word 文档",
+  "icon": "icon.png",
+  "version": "1.0.0",
+  "entry": "view.html",
+  "priority": 60,
+  "match": {
+    "ext": [".docx"],
+    "glob": [],
+    "url": [],
+    "mime": ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"]
+  },
+  "capabilities": ["diff", "annotate"]
+}

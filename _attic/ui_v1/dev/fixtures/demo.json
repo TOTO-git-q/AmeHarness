@@ -1,0 +1,115 @@
+{
+  "_comment": "Offline demo for the workbench (ui/api.js ?fixture=demo). Shapes follow ARCHITECTURE.md §2/§4. Timestamps '@-3m' are relative to page load. Files live in files/ngo/s<n>/ (built by build_files.mjs).",
+  "session": {
+    "id": "s-ngo-dialog",
+    "title": "NGO_Dialog · 复古系统弹窗",
+    "cwd": "D:/work/ngo-dialog",
+    "roots": ["D:/work/ngo-dialog"],
+    "lead": "mira",
+    "created": "@-53m",
+    "trust": ["you"],
+    "probe": { "ignore": ["node_modules/**", ".git/**"], "max_file_bytes": 52428800, "baseline_budget_bytes": 209715200 },
+    "targets": [{ "url": "http://127.0.0.1:5173/", "name": "本地预览服务" }]
+  },
+  "lenses": ["fallback", "desktop-web", "docx-page", "xlsx-grid", "pptx-deck", "three-stage", "media-diff"],
+  "fsDirs": { "D:/work/ngo-dialog/": { "dir": "files/ngo/s{n}/", "steps": [0, 1, 2, 3, 4, 5, 6, 7, 8] } },
+  "seats": [
+    {
+      "id": "mira", "label": "mira", "harness": "claude", "model": "claude-opus-5-5", "effort": "high",
+      "cwd": "D:/work/ngo-dialog", "access": "write", "add_dirs": [], "mounts": ["kit/harnesses.md"], "scope": "all",
+      "extra_args": [], "env": {}, "lease_policy": null, "_cache_ttl_sec": 300,
+      "lease": { "handle": "9f1c2a7e-5b0d-4c1e-a3f2-7d18c0e6b912", "born": "@-52m", "turns": 7, "cursor": 24 },
+      "metrics": { "ctx_tokens": 61240, "input": 2210, "cache_read": 58800, "cache_write": 230, "output": 640, "last_active": "@-42s", "compacted": false },
+      "past_leases": []
+    },
+    {
+      "id": "sol", "label": "sol", "harness": "codex", "model": "gpt-6.2-sol", "effort": "high",
+      "cwd": "D:/work/ngo-dialog", "access": "write", "add_dirs": [], "mounts": [], "scope": "addressed",
+      "extra_args": [], "env": {}, "lease_policy": null, "_cache_ttl_sec": 600,
+      "lease": { "handle": "thread_7Hq2xKc4", "born": "@-50m", "turns": 5, "cursor": 26 },
+      "metrics": { "ctx_tokens": 84210, "input": 4098, "cache_read": 80112, "cache_write": 0, "output": 1200, "last_active": "@-8s", "compacted": false },
+      "past_leases": []
+    },
+    {
+      "id": "astra", "label": "astra", "harness": "agy", "model": "gemini-3.8-pro", "effort": "medium",
+      "cwd": "D:/work/ngo-dialog", "access": "read", "add_dirs": [], "mounts": ["kit/harnesses.md"], "scope": "addressed",
+      "extra_args": [], "env": {}, "lease_policy": { "max_idle_sec": 3600 }, "_cache_ttl_sec": 300,
+      "lease": { "handle": "conv-41b0e2", "born": "@-35m", "turns": 3, "cursor": 17 },
+      "metrics": { "ctx_tokens": 39550, "input": 6100, "cache_read": 30020, "cache_write": 0, "output": 820, "last_active": "@-14m3s", "compacted": false },
+      "past_leases": []
+    },
+    {
+      "id": "nova", "label": "nova", "harness": "claude", "model": "claude-sonnet-5-5", "effort": "low",
+      "cwd": "D:/work/ngo-dialog", "access": "write", "add_dirs": [], "mounts": [], "scope": "addressed",
+      "extra_args": [], "env": {}, "lease_policy": null, "_cache_ttl_sec": 300,
+      "lease": null,
+      "metrics": { "ctx_tokens": 0, "input": 1900, "cache_read": 0, "cache_write": 9800, "output": 410, "last_active": "@-11m", "compacted": false },
+      "past_leases": [{ "handle": "b2d0c9aa-11f3-4f0e-9e63-0c4b5f7f2a10", "born": "@-14m", "ended": "@-11m", "turns": 1, "reason": "manual" }]
+    }
+  ],
+  "turns": [
+    { "id": "t-8", "seat": "sol", "harness": "codex", "model": "gpt-6.2-sol", "effort": "high", "trigger": 26, "lease_before": "thread_7Hq2xKc4", "lease_after": null, "pid": 41236, "started": "@-1m", "ended": null, "status": "running", "exit_code": null, "usage": null, "reply_seq": null, "steps": [8], "signals": [] }
+  ],
+  "live": {
+    "t-8": [
+      { "ev": "start" },
+      { "ev": "thinking", "text": "批注 1 要分段块，批注 2 要求块宽和斜面的 1px 对齐。现有 stripe 是 9px+2px，15 块正好铺满 165px 内宽……超时行为 ask #20 还没回，先只提示不自动切。" },
+      { "ev": "tool", "text": "Read", "data": { "name": "Read", "input": "index.html" } },
+      { "ev": "tool_end", "data": { "name": "Read", "ok": true } },
+      { "ev": "tool", "text": "Edit", "data": { "name": "Edit", "input": "app.js  render() → 15 segments" } },
+      { "ev": "tool_end", "data": { "name": "Edit", "ok": true } },
+      { "ev": "file", "data": { "path": "D:/work/ngo-dialog/app.js" } },
+      { "ev": "tool", "text": "Edit", "data": { "name": "Edit", "input": "style.css  .meter-fill stripe" } },
+      { "ev": "text", "text": "分段进度条改成 15 块，每 2 秒灭一块；块宽 9px + 2px 间隙，与按钮斜面的 1px 网格对齐。" }
+    ]
+  },
+  "steps": [
+    { "n": 0, "ts": "@-53m", "turn": null, "seat": "you", "cause": "manual", "label": "基线", "files": [{ "path": "D:/work/ngo-dialog/NOTES.md", "change": "A", "sha": "0a1f", "size": 359 }] },
+    { "n": 1, "ts": "@-47m", "turn": "t-2", "seat": "sol", "cause": "tool", "label": "窗口骨架", "files": [{ "path": "D:/work/ngo-dialog/index.html", "change": "A", "sha": "1b2c", "size": 670 }, { "path": "D:/work/ngo-dialog/style.css", "change": "A", "sha": "1c3d", "size": 460 }] },
+    { "n": 2, "ts": "@-45m", "turn": "t-2", "seat": "sol", "cause": "turn_end", "label": "按钮与 Esc 关闭", "files": [{ "path": "D:/work/ngo-dialog/app.js", "change": "A", "sha": "2d4e", "size": 494 }] },
+    { "n": 3, "ts": "@-34m", "turn": "t-4", "seat": "astra", "cause": "tool", "label": "像素斜面与标题栏", "files": [{ "path": "D:/work/ngo-dialog/index.html", "change": "M", "sha": "3e5f", "size": 1049 }, { "path": "D:/work/ngo-dialog/style.css", "change": "M", "sha": "3f60", "size": 2003 }] },
+    { "n": 4, "ts": "@-33m", "turn": "t-4", "seat": "astra", "cause": "turn_end", "label": "像素字体", "files": [{ "path": "D:/work/ngo-dialog/style.css", "change": "M", "sha": "4a71", "size": 2072 }] },
+    { "n": 5, "ts": "@-30m", "turn": null, "seat": "you", "cause": "restore", "label": "回退 style.css 到第 3 步", "files": [{ "path": "D:/work/ngo-dialog/style.css", "change": "M", "sha": "3f60", "size": 2003 }] },
+    { "n": 6, "ts": "@-17m", "turn": "t-6", "seat": "sol", "cause": "turn_end", "label": "倒计时进度条", "files": [{ "path": "D:/work/ngo-dialog/index.html", "change": "M", "sha": "6b82", "size": 1547 }, { "path": "D:/work/ngo-dialog/app.js", "change": "M", "sha": "6c93", "size": 1143 }] },
+    { "n": 7, "ts": "@-12m", "turn": "t-7", "seat": "nova", "cause": "turn_end", "label": "减弱动效 · 焦点态", "files": [{ "path": "D:/work/ngo-dialog/style.css", "change": "M", "sha": "7da4", "size": 3329 }, { "path": "D:/work/ngo-dialog/NOTES.md", "change": "M", "sha": "7eb5", "size": 715 }] },
+    { "n": 8, "ts": "@-40s", "turn": "t-8", "seat": "sol", "cause": "tool", "label": "分段进度条", "files": [{ "path": "D:/work/ngo-dialog/app.js", "change": "M", "sha": "8fc6", "size": 1667 }] }
+  ],
+  "log": [
+    { "seq": 1, "ts": "@-52m", "from": "you", "to": ["mira"], "re": null, "kind": "msg", "text": "做个复古桌面弹窗：提醒今天直播压力偏高、问要不要切休息日程。Sol 施工，Astra 管视觉，Nova 看无障碍。像素风，别给我整现代毛玻璃。", "refs": [], "data": {} },
+    { "seq": 2, "ts": "@-51m", "from": "mira", "to": ["you"], "re": 1, "kind": "msg", "text": "收到，拆成三块：\n1. sol：`index.html / style.css / app.js` 骨架与按钮逻辑；\n2. astra：像素斜面、标题栏；\n3. nova：键盘焦点与减弱动效。\n风格约束我先钉上，舞台会跟着最新一步走。", "refs": [], "data": { "turn": "t-1", "usage": { "input": 5120, "cache_read": 0, "cache_write": 14200, "output": 380 }, "signals": [] } },
+    { "seq": 3, "ts": "@-51m", "from": "you", "to": ["*"], "re": null, "kind": "pin", "text": "像素风复古窗口：1px 斜面、无圆角、无模糊阴影，不要现代毛玻璃", "refs": [], "data": {} },
+    { "seq": 4, "ts": "@-50m", "from": "mira", "to": ["sol"], "re": 1, "kind": "msg", "text": "先搭骨架：三文件纯静态，弹窗 420px 居中，两个按钮「稍后 / 确定切换」。", "refs": [], "data": { "turn": "t-1" } },
+    { "seq": 5, "ts": "@-44m", "from": "sol", "to": ["mira"], "re": 4, "kind": "msg", "text": "骨架和按钮逻辑已就位（index.html / style.css / app.js）。", "refs": [], "data": { "turn": "t-2", "usage": { "input": 3820, "cache_read": 0, "cache_write": 12040, "output": 910 }, "signals": ["files_changed:3"] } },
+    { "seq": 6, "ts": "@-44m", "from": "sol", "to": ["mira"], "re": 5, "kind": "worklog", "text": "关闭键没指定，我把 `Esc` 绑成「稍后」", "refs": [], "data": { "turn": "t-2" } },
+    { "seq": 7, "ts": "@-44m", "from": "sol", "to": ["mira"], "re": 5, "kind": "worklog", "text": "弹窗宽度固定 420px，按 1x 像素网格对齐，不随窗口缩放", "refs": [], "data": { "turn": "t-2" } },
+    { "seq": 8, "ts": "@-40m", "from": "you", "to": ["sol"], "re": 7, "kind": "mark", "text": "", "refs": [], "data": { "op": "pin" } },
+    { "seq": 9, "ts": "@-40m", "from": "you", "to": ["*"], "re": 7, "kind": "pin", "text": "弹窗宽度固定 420px，按 1x 像素网格对齐，不随窗口缩放", "refs": [], "data": { "source": 7 } },
+    { "seq": 10, "ts": "@-33m", "from": "astra", "to": ["mira"], "re": null, "kind": "msg", "text": "标题栏和斜面按钮做好了。字体换成像素字体 Fusion Pixel，回落到雅黑。", "refs": [], "data": { "turn": "t-4", "usage": { "input": 6100, "cache_read": 0, "cache_write": 30020, "output": 820 }, "signals": ["files_changed:2"] } },
+    { "seq": 11, "ts": "@-33m", "from": "astra", "to": ["mira"], "re": 10, "kind": "worklog", "text": "引入外部像素字体 Fusion Pixel（`@import` 一份字体 CSS）", "refs": [], "data": { "turn": "t-4" } },
+    { "seq": 12, "ts": "@-30m", "from": "you", "to": ["astra"], "re": 11, "kind": "mark", "text": "别引外部字体文件，系统字体就够，离线也要能看", "refs": [], "data": { "op": "veto" } },
+    { "seq": 13, "ts": "@-30m", "from": "you", "to": ["astra"], "re": 11, "kind": "msg", "text": "否决 #11：别引外部字体文件，系统字体就够，离线也要能看。请重做。", "refs": [], "data": {} },
+    { "seq": 14, "ts": "@-29m", "from": "astra", "to": ["you"], "re": 13, "kind": "msg", "text": "明白，字体改动已撤（你已把 style.css 回退到第 3 步）。另外建议所有按钮都加可见的键盘焦点态。", "refs": [], "data": { "turn": "t-5", "usage": { "input": 1420, "cache_read": 30020, "cache_write": 0, "output": 260 }, "signals": [] } },
+    { "seq": 15, "ts": "@-29m", "from": "astra", "to": ["*"], "re": 14, "kind": "pin", "text": "所有按钮必须有可见的键盘焦点态", "refs": [], "data": { "turn": "t-5" } },
+    { "seq": 16, "ts": "@-26m", "from": "astra", "to": ["you"], "re": 14, "kind": "ask", "text": "标题栏保留蓝色渐变，还是改纯色？", "refs": [], "data": { "turn": "t-5" } },
+    { "seq": 17, "ts": "@-25m", "from": "you", "to": ["astra"], "re": 16, "kind": "msg", "text": "保留渐变，深蓝到浅蓝。", "refs": [], "data": {} },
+    { "seq": 18, "ts": "@-20m", "from": "you", "to": ["sol"], "re": null, "kind": "msg", "text": "加一个 30 秒倒计时进度条。", "refs": [], "data": {} },
+    { "seq": 19, "ts": "@-16m", "from": "sol", "to": ["you"], "re": 18, "kind": "msg", "text": "倒计时和进度条加好了（第 6 步）。到 0 时目前是自动切换——但这等于在用户没看到时替他做决定，所以单独问一下。", "refs": [], "data": { "turn": "t-6", "usage": { "input": 2980, "cache_read": 76410, "cache_write": 0, "output": 1040 }, "signals": ["files_changed:2"] } },
+    { "seq": 20, "ts": "@-16m", "from": "sol", "to": ["you"], "re": 19, "kind": "ask", "text": "倒计时到 0 时：自动切到休息日程，还是只提示、等人点？", "refs": [], "data": { "turn": "t-6" } },
+    { "seq": 21, "ts": "@-12m", "from": "nova", "to": ["mira"], "re": null, "kind": "msg", "text": "加了 `prefers-reduced-motion` 和按钮焦点样式，NOTES.md 里补了无障碍说明。", "refs": [], "data": { "turn": "t-7", "usage": { "input": 1900, "cache_read": 0, "cache_write": 9800, "output": 410 }, "signals": ["files_changed:2", "no_reply"] } },
+    { "seq": 22, "ts": "@-12m", "from": "nova", "to": ["mira"], "re": 21, "kind": "worklog", "text": "reduced-motion 下只关掉进度条过渡，不隐藏进度条本身", "refs": [], "data": { "turn": "t-7" } },
+    { "seq": 23, "ts": "@-12m", "from": "nova", "to": ["mira"], "re": 21, "kind": "worklog", "text": "焦点态用 1px 黑色点线内描边（inset 5px），与斜面风格一致", "refs": [], "data": { "turn": "t-7" } },
+    { "seq": 24, "ts": "@-10m", "from": "mira", "to": ["you"], "re": 21, "kind": "msg", "text": "nova 的焦点态改完了，建议让 astra 只读复核一遍视觉一致性；nova 的租约我已释放，下次会带全量黑板重起。", "refs": [], "data": { "turn": "t-3", "signals": [], "propose": { "label": "让 astra 只读复核焦点态", "action": { "method": "POST", "path": "/seats/astra/run", "body": { "text": "请只读复核 style.css 的焦点态与斜面风格是否一致，不要改文件，结论写 worklog。" } } } } },
+    { "seq": 25, "ts": "@-7m", "from": "you", "to": ["sol"], "re": null, "kind": "note", "text": "1. index.html @ L23-L25（第 6 步）：进度条做成分段块，别用连续条\n2. style.css @ L55-L58（第 7 步）：分段宽度要和按钮斜面的 1px 网格对齐", "refs": [
+      { "path": "D:/work/ngo-dialog/index.html", "step": 6, "lens": "fallback", "locator": "L23-L25", "anchor": { "line": 23, "end": 25 }, "excerpt": "<div class=\"meter\" role=\"progressbar\" …>", "note": "进度条做成分段块，别用连续条" },
+      { "path": "D:/work/ngo-dialog/style.css", "step": 7, "lens": "fallback", "locator": "L55-L58", "anchor": { "line": 55, "end": 58 }, "excerpt": ".meter-fill {", "note": "分段宽度要和按钮斜面的 1px 网格对齐" }
+    ], "data": {} },
+    { "seq": 26, "ts": "@-6m", "from": "you", "to": ["sol"], "re": 25, "kind": "msg", "text": "按批注改成分段进度条。超时行为先别定，等我回 ask。", "refs": [], "data": {} },
+    { "seq": 27, "ts": "@-3m", "from": "nova", "to": ["*"], "re": null, "kind": "a11y-report", "text": "对比度检查：标题栏白字 / #1d3f8f = 9.8:1，按钮黑字 / #c9c3b6 = 11.2:1，全部 ≥ AA。", "refs": [{ "path": "D:/work/ngo-dialog/style.css", "step": 7, "lens": "fallback", "locator": "L28-L33", "anchor": { "line": 28, "end": 33 }, "excerpt": ".dlg-bar {" }], "data": {} }
+  ],
+  "kit": {
+    "harnesses.md": "# 全员 Harness 特征档案\n\n> 演示数据（fixture）。真实内核下这里读写 kit/harnesses.md。\n\n## claude\n- 长上下文稳，擅长读整仓后动手；续租约缓存命中高。\n- 坑：嵌套会话要清 `CLAUDECODE`。\n\n## codex\n- 施工快，工具调用密；`exec resume` 不认 `-s/-C/--add-dir`。\n\n## agy\n- 视觉/多模态判断好；`--conversation <id>` 续跑。\n"
+  },
+  "simulate": {
+    "reply": "收到。先确认 Pins 里的像素约束，再看批注定位。\n\n已按要求调整，改动见舞台最新一步。\n[worklog] 分段块数取 15，与 30 秒倒计时每 2 秒一格对齐"
+  }
+}

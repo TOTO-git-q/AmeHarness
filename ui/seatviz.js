@@ -1,0 +1,122 @@
+// Graphical seat language shared by the chat head (tree root), topology nodes and windows.
+// Load = a cell gauge; cache = a thermometer (hot = full pink, cooling = lower and paler, cold = an empty ice tube,
+// no lease = a dashed empty tube); running = bouncing avatar + typing dots; queue = stacked envelopes.
+// Exact numbers only ever go into the hover bubble and the second / third level.
+import { h, seatColor, glyph, fmtNum, fmtDur, fmtTime, clamp, icon, HUMAN } from './util.js';
+import { tip } from './tip.js';
+
+export const CELLS = 8;
+
+/** 0..1 context load: ctx_tokens against the adapter's ctx_window or the seat's lease_policy cap; else a log scale. */
+export function loadFrac(seat, adapters) {
+  const ctx = Number(seat?.metrics?.ctx_tokens || 0);
+  const cap = capOf(seat, adapters);
+  if (!ctx) return { frac: 0, ctx, cap, scale: cap ? 'cap' : 'none' };
+  if (cap > 0) return { frac: clamp(ctx / cap, 0, 1), ctx, cap, scale: 'cap' };
+  return { frac: clamp(Math.log10(Math.max(ctx, 1000) / 1000) / 3, 0.04, 1), ctx, cap: null, scale: 'log' };
+}
+export function capOf(seat, adapters) { return Number(seat?.lease_policy?.max_ctx_tokens || adapters?.[seat?.harness]?.ctx_window || 0) || null; }
+
+/** Cache temperature: bucket 0 (hot) .. 4 (cold), 'none' without a lease; `warm` = 1..0 share of the TTL left. */
+export function cacheTemp(seat, adapters) {
+  if (!seat || seat.cache === 'none' || !(seat.lease && seat.lease.handle)) return { bucket: 'none', warm: 0 };
+  const ttl = Number(adapters?.[seat.harness]?.cache_ttl_sec || 0);
+  const idle = seat.idle_sec;
+  if (seat.cache === 'cold') return { bucket: 4, idle, ttl, warm: 0 };
+  if (!ttl || idle == null) return { bucket: seat.cache === 'hot' ? 0 : 4, idle, ttl, warm: seat.cache === 'hot' ? 1 : 0 };
+  const warm = clamp(1 - idle / ttl, 0, 1);
+  return { bucket: clamp(Math.floor((idle / ttl) * 4), 0, 3), idle, ttl, warm, left: Math.max(0, ttl - idle) };
+}
+const TEMP_VARS = ['--ngo-pink', '--ngo-rose', '--ngo-orchid', '--ngo-graph-track', '--ngo-ice'];
+export const tempVar = (b) => (b === 'none' ? '--ngo-body' : TEMP_VARS[b]);
+
+export function avatar(id, label, { size = 32, running = false, cls = '' } = {}) {
+  return h(`div.av${running ? '.bounce' : ''}${cls ? '.' + cls : ''}`, { style: { '--seat': seatColor(id), width: size + 'px', height: size + 'px', 'font-size': (size >= 32 ? 16 : 12) + 'px' } }, glyph(label || id));
+}
+
+export function cells(frac, n = CELLS) {
+  const k = frac > 0 ? Math.max(1, Math.round(frac * n)) : 0;
+  return h('span.cells', Array.from({ length: n }, (_, i) => h(`i${i < k ? '.on' : ''}${i < k && frac > 0.8 ? '.hi' : ''}`)));
+}
+
+/** Cache as a thermometer: the column's height is the warmth left, its colour the temperature. */
+export function thermo(temp, big = false) {
+  if (temp.bucket === 'none') return h(`span.thermo.none${big ? '.big' : ''}`);
+  const lvl = temp.bucket === 4 ? 0.12 : Math.max(0.2, temp.warm ?? (1 - temp.bucket / 4));
+  return h(`span.thermo${big ? '.big' : ''}`, { style: { '--lvl': lvl, '--tc': `var(${TEMP_VARS[temp.bucket]})` } }, h('i'));
+}
+export const swatch = thermo;
+
+export function typing() { return h('span.typing', h('i'), h('i'), h('i')); }
+
+export function envelopes(n) {
+  if (!n) return null;
+  const k = Math.min(n, 4);
+  return h('span.envs', { style: { width: 16 + (k - 1) * 5 + 'px' } }, Array.from({ length: k }, (_, i) => h('span.env', { style: { left: i * 5 + 'px', top: -i * 2 + 'px' } })));
+}
+
+/** The meters strip (load gauge + cache thermometer) with an exact-numbers hover bubble. */
+export function meters(seat, adapters) {
+  const L = loadFrac(seat, adapters);
+  const T = cacheTemp(seat, adapters);
+  const el = h('span.meters', cells(L.frac), thermo(T));
+  tip(el, () => {
+    const m = seat.metrics || {};
+    return kv([
+      ['上下文', fmtNum(L.ctx) + (L.cap ? ` / ${fmtNum(L.cap)}` : L.scale === 'log' ? '（对数刻度）' : '')],
+      ['缓存', `${seat.cache || '—'}${T.ttl ? ` · 距变冷 ${fmtDur(T.left ?? 0)} / ${fmtDur(T.ttl)}` : ''}`],
+      ['命中', seat.cache_hit != null ? (seat.cache_hit * 100).toFixed(1) + '%' : '—'],
+      ['input / cache_read / cache_write / output', [m.input, m.cache_read, m.cache_write, m.output].map(fmtNum).join(' / ')],
+      ['last_active', fmtTime(m.last_active)],
+    ]);
+  });
+  return el;
+}
+
+export function kv(rows, title) {
+  return h('div.kv', title ? h('div.kv-title', title) : null, h('table', rows.filter(Boolean).map(([k, v]) => h('tr', h('th', k), h('td', v == null ? '—' : v)))));
+}
+
+export function seatTip(el, store, id) {
+  tip(el, () => {
+    const s = store.seat(id);
+    if (!s) return null;
+    return kv([
+      ['id', s.id], ['harness', s.harness], ['model', s.model], ['effort', s.effort], ['access', s.access], ['scope', s.scope],
+      ['lease', s.lease?.handle ? `${String(s.lease.handle).slice(0, 12)}… · turns ${s.lease.turns ?? 0}` : '—'],
+    ], s.label || s.id);
+  });
+}
+
+export const IC = (n, s) => icon(n, s);
+
+/** Open asks this seat is waiting on *you* for (the yellow "!"); asks to other seats are their business. */
+export function asksForYou(store, id) {
+  return (store.state?.asks || []).filter((a) => a.from === id && a.state === 'open' && (a.to || []).includes(HUMAN));
+}
+
+/* ---------------------------------------------------------------- TaskManager rows (second level only) */
+/** Prompt-side tokens a turn carried (its context load) and the share of them served from cache. */
+export function turnLoad(t) { const u = t?.usage || {}; return Number(u.input || 0) + Number(u.cache_read || 0) + Number(u.cache_write || 0); }
+export function turnHit(t) { const tot = turnLoad(t); return tot ? Number(t.usage?.cache_read || 0) / tot : null; }
+
+/** A stepped bar history (one bar per turn), newest on the right; `hot` marks bars (e.g. the running turn). */
+export function barGraph(vals, { max = null, slots = null, tips = null, onClick = null, hot = null } = {}) {
+  slots = slots || Math.min(20, Math.max(8, vals.length));
+  const v = vals.slice(-slots);
+  const top = max || Math.max(1, ...v.map((x) => x || 0)) * 1.08;
+  const pad = Math.max(0, slots - v.length);
+  return h('div.st-graph', { style: { '--slots': slots } },
+    Array.from({ length: pad }, () => h('i.empty')),
+    v.map((x, i) => {
+      const k = vals.length - v.length + i;
+      const b = h(`i${x == null ? '.none' : ''}${hot && hot(k) ? '.hot' : ''}`, { style: { height: x == null ? '2px' : Math.max(2, Math.round((x / top) * 100)) + '%' } });
+      if (tips) tip(b, () => tips(k));
+      if (onClick) { b.classList.add('click'); b.onclick = () => onClick(k); }
+      return b;
+    }));
+}
+/** `.ngo-status-row`: small picture · label over a big value with a grey denominator · the graph. */
+export function statusRow(pic, label, value, small, graph, extra = null) {
+  return h('div.ngo-status-row.st-row', pic, h('div.st-lv', h('div.ngo-status-label', label), h('div.ngo-status-val', value, small != null ? h('small', small) : null), extra), graph || h('span'));
+}

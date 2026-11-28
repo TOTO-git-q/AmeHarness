@@ -1,0 +1,15 @@
+{
+  "id": "desktop-web",
+  "name": "网页 / 应用模拟器",
+  "icon": "icon.png",
+  "version": "1.0.0",
+  "entry": "view.html",
+  "priority": 60,
+  "match": {
+    "ext": [".html", ".htm"],
+    "glob": [],
+    "url": ["http://*", "https://*"],
+    "mime": ["text/html"]
+  },
+  "capabilities": ["diff", "annotate", "live"]
+}

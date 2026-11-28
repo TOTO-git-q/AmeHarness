@@ -1,0 +1,65 @@
+/* shared lens chrome (same block in every built-in lens) */
+.lt-root{position:absolute;inset:0;display:flex;flex-direction:column}
+.lt-bar{display:flex;align-items:center;gap:6px;height:36px;padding:0 8px;background:var(--hb-surface);border-bottom:1px solid var(--hb-border);white-space:nowrap;overflow:hidden;flex:none}
+.lt-btn{font:inherit;color:var(--hb-text);background:var(--hb-surface-2);border:1px solid var(--hb-border);border-radius:var(--hb-radius);height:24px;padding:0 8px;cursor:pointer}
+.lt-btn:hover:not(:disabled){border-color:var(--hb-accent)} .lt-btn.on{background:var(--hb-accent);border-color:var(--hb-accent);color:#fff} .lt-btn:disabled{opacity:.45;cursor:default}
+.lt-seg{display:inline-flex}.lt-seg .lt-btn{border-radius:0;margin-left:-1px}.lt-seg .lt-btn:first-child{border-radius:var(--hb-radius) 0 0 var(--hb-radius);margin-left:0}.lt-seg .lt-btn:last-child{border-radius:0 var(--hb-radius) var(--hb-radius) 0}
+.lt-sep{width:1px;height:18px;background:var(--hb-border);flex:none}
+.lt-title{font-weight:600;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.lt-muted{color:var(--hb-muted)} .lt-grow{flex:1}
+.lt-chg{display:inline-flex;gap:8px;font-weight:600}.lt-chg .a{color:var(--hb-added)}.lt-chg .c{color:var(--hb-changed)}.lt-chg .r{color:var(--hb-removed)}
+.lt-msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--hb-muted);text-align:center;padding:24px;white-space:pre-line;z-index:20;background:var(--hb-bg)}
+.lt-msg[hidden]{display:none}
+[data-nochg] .chg-only{display:none!important}
+#zoom-pct{min-width:40px;text-align:right}
+
+.dp-body{position:relative;flex:1;min-height:0;display:flex}
+.dp-outline{width:230px;flex:none;overflow:auto;background:var(--hb-surface);border-right:1px solid var(--hb-border);padding:0 0 12px}
+.lt-root:not([data-outline]) .dp-outline{display:none}
+.dp-outline-h{position:sticky;top:0;padding:8px 12px;color:var(--hb-muted);background:var(--hb-surface);border-bottom:1px solid var(--hb-border)}
+#outline-list div{padding:4px 12px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-left:3px solid transparent}
+#outline-list div:hover{background:var(--hb-surface-2)}
+#outline-list div.cur{border-left-color:var(--hb-accent);background:var(--hb-surface-2)}
+#outline-list .l0{font-weight:700}
+#outline-list .l1{font-weight:600}
+#outline-list .l2{padding-left:24px}
+#outline-list .l3{padding-left:36px}
+#outline-list .l4,#outline-list .l5,#outline-list .l6{padding-left:48px;color:var(--hb-muted)}
+#outline-list i{display:inline-block;width:7px;height:7px;border-radius:50%;margin-left:6px;vertical-align:middle}
+#outline-list i.c{background:var(--hb-changed)} #outline-list i.a{background:var(--hb-added)} #outline-list i.r{background:var(--hb-removed)}
+
+.dp-scroll{position:relative;flex:1;min-width:0;overflow:auto;background:var(--hb-bg)}
+.dp-content{position:relative;min-width:min-content}
+.dp-pins{position:absolute;left:0;top:0;width:0;height:0;z-index:30}
+.dp-pins .hb-pin{position:absolute}
+.dp-hidden{position:absolute;left:-30000px;top:0;width:1200px;visibility:hidden;pointer-events:none}
+
+/* paper */
+.dp-content .docx-wrapper{background:transparent!important;padding:24px 24px 4px!important;align-items:center}
+.dp-content .docx-wrapper>section.docx{box-shadow:0 2px 14px rgba(0,0,0,.38)!important;margin-bottom:22px!important;flex:none}
+:root[data-theme="light"] .dp-content .docx-wrapper>section.docx{box-shadow:0 1px 8px rgba(0,0,0,.18)!important}
+.dp-content section.docx{cursor:text}
+:root[data-annotate] .dp-content section.docx{cursor:crosshair}
+.dp-pageno{position:absolute;right:10px;bottom:6px;font:10px var(--hb-font);color:#9aa0aa;pointer-events:none;z-index:2}
+.dp-content [data-hb-loc]:hover{outline:1px dashed rgba(110,168,254,.55);outline-offset:1px}
+.dp-content .dp-sel{outline:2px solid var(--hb-accent)!important;outline-offset:1px}
+
+/* diff marks (true page colours stay; tints are translucent so they read on white paper) */
+.docx .hb-add{background:rgba(47,191,113,.16)!important;box-shadow:-6px 0 0 #2fbf71}
+.docx .hb-chg{background:rgba(242,185,59,.16)!important;box-shadow:-6px 0 0 #e0a22a}
+.docx tr.hb-add>td{background:rgba(47,191,113,.18)!important}
+.docx tr.hb-add>td:first-child{box-shadow:inset 4px 0 0 #2fbf71}
+.docx td.hb-chg{background:rgba(242,185,59,.26)!important;box-shadow:none}
+.docx tr.hb-chg>td:first-child{box-shadow:inset 4px 0 0 #e0a22a}
+.docx ins.hb-wins{text-decoration:none;background:rgba(47,191,113,.38);border-radius:2px}
+.docx del.hb-wdel{color:#c0392b;background:rgba(239,100,97,.14);text-decoration:line-through;border-radius:2px}
+.docx del.hb-wdel span{color:inherit!important}
+.hb-delmark{margin:2px 0;font:11px/1.6 var(--hb-font)!important;color:#b03a35;cursor:pointer;user-select:none;border-left:4px solid #ef6461;background:rgba(239,100,97,.08);padding:1px 8px;border-radius:0 3px 3px 0}
+.hb-delmark>b{font-weight:600}
+.hb-delmark .dp-delbody{display:none;margin:4px 0 2px;padding:4px 6px;background:#fff;border:1px dashed #ef9a98;color:#555;cursor:auto;opacity:.85}
+.hb-delmark.open .dp-delbody{display:block}
+.hb-delmark .dp-delbody *{text-decoration:line-through;text-decoration-color:rgba(192,57,43,.6)}
+.docx tr.hb-delrow>td{padding:0!important;border:none!important}
+.docx tr.hb-delrow .hb-delmark{margin:0}
+.dp-navcur{animation:dp-nav 1.6s ease-out}
+@keyframes dp-nav{0%,55%{outline:3px solid var(--hb-accent);outline-offset:2px}100%{outline:3px solid transparent;outline-offset:2px}}

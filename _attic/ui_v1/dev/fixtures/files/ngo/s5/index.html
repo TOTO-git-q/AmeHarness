@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>NGO_Dialog</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="desk">
+    <section class="dlg" role="dialog" aria-labelledby="dlg-title">
+      <header class="dlg-bar">
+        <span class="dlg-icon" aria-hidden="true"></span>
+        <span class="dlg-title" id="dlg-title">NGO_Dialog.exe — 系统提示</span>
+        <span class="dlg-btns">
+          <button class="bar-btn" aria-label="最小化">_</button>
+          <button class="bar-btn" aria-label="关闭" id="close">×</button>
+        </span>
+      </header>
+      <div class="dlg-body">
+        <div class="glyph" aria-hidden="true">!</div>
+        <p>检测到今日直播压力值偏高，<br>是否切换到休息日程？</p>
+      </div>
+      <footer class="dlg-actions">
+        <button id="later">稍后(L)</button>
+        <button id="ok" class="default">确定切换(Y)</button>
+      </footer>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

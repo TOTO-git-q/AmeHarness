@@ -1,0 +1,15 @@
+{
+  "id": "xlsx-grid",
+  "name": "Excel 表格",
+  "icon": "icon.png",
+  "version": "1.0.0",
+  "entry": "view.html",
+  "priority": 60,
+  "match": {
+    "ext": [".xlsx", ".xlsm", ".csv", ".tsv"],
+    "glob": [],
+    "url": [],
+    "mime": ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "text/csv"]
+  },
+  "capabilities": ["diff", "annotate"]
+}

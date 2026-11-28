@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>NGO_Dialog</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="desk">
+    <section class="dlg" role="dialog" aria-labelledby="dlg-title" aria-describedby="dlg-msg">
+      <header class="dlg-bar">
+        <span class="dlg-icon" aria-hidden="true"></span>
+        <span class="dlg-title" id="dlg-title">NGO_Dialog.exe — 系统提示</span>
+        <span class="dlg-btns">
+          <button class="bar-btn" aria-label="最小化">_</button>
+          <button class="bar-btn" aria-label="关闭" id="close">×</button>
+        </span>
+      </header>
+      <div class="dlg-body">
+        <div class="glyph" aria-hidden="true">!</div>
+        <div>
+          <p id="dlg-msg">检测到今日直播压力值偏高，<br>是否切换到休息日程？</p>
+          <div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="30" aria-valuenow="30">
+            <div class="meter-fill" id="fill"></div>
+          </div>
+          <p class="hint"><span id="secs">30</span> 秒后自动切换</p>
+        </div>
+      </div>
+      <footer class="dlg-actions">
+        <button id="later">稍后(L)</button>
+        <button id="ok" class="default">确定切换(Y)</button>
+      </footer>
+    </section>
+  </main>
+  <footer class="taskbar">
+    <button class="start">开始</button>
+    <span class="task active">NGO_Dialog</span>
+    <span class="clock" id="clock">20:08</span>
+  </footer>
+  <script src="app.js"></script>
+</body>
+</html>

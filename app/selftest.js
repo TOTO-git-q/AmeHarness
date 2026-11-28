@@ -1,0 +1,154 @@
+// Key interactions, end to end, with real mouse/keyboard events against a real kernel (scene `selftest`):
+//   electron . -- --selftest [--size 1680x1000]
+// 1. say -> the reply streams in a live bubble -> a decision badge pops before the turn ends -> pin it -> sticky
+// 2. say again while busy -> envelope on the node -> after the turn the queue drains on its own
+// 3. fork -> a side branch appears in the topology
+// 4. drop a new lens folder into HUB/lenses -> the stage switches to it without a reload
+// 5. archive -> the session moves to the archive drawer and the main view goes read-only -> take it out again
+// 6. destroy needs the exact session name
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function typeInto(c, sel, text) {
+  await c.clickSel(sel);
+  await c.js(`(() => { const i = document.querySelector(${JSON.stringify(sel)}); i.focus(); i.value = ''; })()`);
+  await c.type(text);
+}
+
+async function run(c) {
+  const t0 = Date.now();
+  const S = (code) => c.js(`(() => { const s = window.__HB.store; ${code} })()`);
+
+  /* 0 ------------------------------------------------------------------ everyday keys before anything was said */
+  const drives = require('./drives.js');
+  const empty0 = await c.js(`document.querySelectorAll('.chat-flow .jrow').length`);
+  await drives.workbenchChecks(c, empty0 ? '0 (with messages)' : '0 (empty chat)');
+  if (!empty0) c.check('0 empty chat shows the welcome card', await c.js(`!!document.querySelector('.chat-flow .chat-empty .ce-head')`));
+
+  /* 1 ------------------------------------------------------------------ live bubble, live badge, pin -> sticky */
+  await typeInto(c, '.comp-input', 'selftest one');
+  await c.key('Enter');
+  c.check('1 live bubble streams', await c.waitFor(`document.querySelector('.chat-live .jrow.live .bubble')`, 10000));
+  const badge = await c.waitFor(`(() => { const b = [...document.querySelectorAll('.badge')].find((x) => x.textContent.includes('自测')); if (!b) return null;
+    const running = [...window.__HB.store.live.values()].some((L) => L.status === 'running'); return { seq: b.dataset.seq, running }; })()`, 12000);
+  c.check('1 decision badge appears mid-turn', badge && badge.running, badge);
+
+  /* 2 ------------------------------------------------------------------ busy -> envelope -> auto drain */
+  await typeInto(c, '.comp-input', 'selftest two');
+  await c.key('Enter');
+  const env = await c.waitFor(`document.querySelector('.root-node .envs .env') ? true : null`, 6000);
+  c.check('2 envelope on the busy node', env);
+  if (badge) {
+    await c.clickSel(`.badge[data-seq="${badge.seq}"] .bk-pin`);
+    const st = await c.waitFor(`(() => { const p = (window.__HB.store.state.pins || []).find((x) => x.state === 'active' && x.text.includes('自测')); const cnt = Number.parseInt(document.querySelector('.tb-ledger .tb-count')?.textContent || '0', 10); return p && cnt >= 1 ? true : null; })()`, 8000);
+    c.check('1 pinned decision becomes an active pin', st);
+  }
+  const drained = await c.waitFor(`(() => { const s = window.__HB.store; const ts = (s.state.turns || []).filter((t) => t.seat === s.root);
+    return ts.length >= 2 && ts.some((t) => (t.drained || []).length || t.status === 'running' || t.status === 'done') && !document.querySelector('.root-node .envs .env') ? ts.length : null; })()`, 20000);
+  c.check('2 queue drained into the next turn', drained, drained);
+  await c.waitFor(`!(window.__HB.store.state.turns || []).some((t) => t.status === 'running' || t.status === 'queued') || null`, 20000);
+
+  /* 3 ------------------------------------------------------------------ fork -> side branch */
+  const worker = await S(`return s.topology.seats.find((x) => x.id !== s.root)?.id || null;`);
+  if (worker) {
+    await c.clickSel(`.node[data-seat="${worker}"]`, 0.4, 0.5);
+    await c.waitFor(`document.querySelector('.hb-win[data-win="seat:${worker}"]')`);
+    const idx = await c.js(`[...document.querySelectorAll('.hb-win[data-win="seat:${worker}"] .win-tabs .ngo-tab')].findIndex((b) => b.textContent === '操作')`);
+    await c.clickSel(`.hb-win[data-win="seat:${worker}"] .win-tabs .ngo-tab:nth-child(${idx + 1})`);
+    await sleep(200);
+    const btn = await c.js(`(() => { const b = [...document.querySelectorAll('.hb-win[data-win="seat:${worker}"] .ops .ngo-btn')].find((x) => x.textContent.includes('分叉')); if (!b) return null; b.dataset.t = 'fork'; b.scrollIntoView({ block: 'center' }); return true; })()`);
+    await sleep(150);
+    if (btn) await c.clickSel(`.hb-win[data-win="seat:${worker}"] .ngo-btn[data-t="fork"]`);
+    const fork = await c.waitFor(`document.querySelector('.node[data-via="fork"]') ? document.querySelector('.node[data-via="fork"]').dataset.seat : null`, 10000);
+    c.check('3 fork shows as a side branch', fork, fork);
+    await c.key('Escape');
+  } else c.check('3 fork shows as a side branch', false, 'no worker seat');
+
+  /* 4 ------------------------------------------------------------------ hot-load a lens dropped into HUB/lenses */
+  const dir = path.join(c.hub, 'lenses', 'zz-selftest');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'lens.json'), JSON.stringify({ id: 'zz-selftest', name: 'selftest lens', icon: '★', version: '0.0.1', entry: 'view.html', priority: 99, match: { ext: ['.html'], glob: [], url: [], mime: [] }, capabilities: [] }));
+  fs.writeFileSync(path.join(dir, 'view.html'), '<!doctype html><link rel="stylesheet" href="../_sdk/lens.css"><script src="../_sdk/lens.js"></script><div id="o" style="padding:40px;font:24px sans-serif">zz</div><script>HBLens.onLoad((m) => { document.getElementById("o").textContent = "zz " + m.target.name; return { ok: 1 }; });</script>');
+  const hot = await c.waitFor(`(() => { const f = window.__HB.ui.stage.frames()[0]; return f && f.lensId === 'zz-selftest' && f.ready && !f.pendingRender ? true : null; })()`, 15000);
+  c.check('4 new lens folder hot-loads onto the stage', hot);
+  fs.rmSync(dir, { recursive: true, force: true });
+  await c.waitFor(`(() => { const f = window.__HB.ui.stage.frames()[0]; return f && f.lensId !== 'zz-selftest' ? true : null; })()`, 15000);
+
+  /* 4b ----------------------------------------------------------------- a session-private lens (HUB/sessions/<sid>/lenses) */
+  const sid0 = await S('return s.sid;');
+  const pdir = path.join(c.hub, 'sessions', sid0, 'lenses', 'zz-private');
+  fs.mkdirSync(pdir, { recursive: true });
+  fs.writeFileSync(path.join(pdir, 'lens.json'), JSON.stringify({ id: 'zz-private', name: 'private lens', icon: '◆', version: '0.0.1', entry: 'view.html', priority: 98, match: { ext: ['.html'], glob: [], url: [], mime: [] }, capabilities: [] }));
+  fs.writeFileSync(path.join(pdir, 'view.html'), '<!doctype html><link rel="stylesheet" href="../_sdk/lens.css"><script src="../_sdk/lens.js"></script><div class="lt-bar"><span class="lt-title" id="t">—</span><button class="lt-btn">ok</button></div><div id="o" style="padding:40px;font:24px sans-serif">private</div><script>HBLens.onLoad((m) => { document.getElementById("t").textContent = m.target.name; return { ok: 1 }; });</script>');
+  const priv = await c.waitFor(`(() => { const f = window.__HB.ui.stage.frames()[0]; return f && f.lensId === 'zz-private' && f.ready && !f.pendingRender ? true : null; })()`, 15000);
+  c.check('4b session-private lens hot-loads without a reload', priv);
+  c.check('4b the SDK put it in compact chrome', priv && await c.js(`(() => { const d = window.__HB.ui.stage.frames()[0].el.contentDocument; return d.documentElement.getAttribute('data-chrome') === 'compact' && getComputedStyle(d.getElementById('t')).display === 'none' && d.querySelector('.lt-bar').title.includes('.html'); })()`));
+  fs.rmSync(pdir, { recursive: true, force: true });
+  await c.waitFor(`(() => { const f = window.__HB.ui.stage.frames()[0]; return f && f.lensId !== 'zz-private' ? true : null; })()`, 15000);
+
+  /* 4c ----------------------------------------------------------------- relay over max_hops parks on its line; "continue" */
+  await c.js(`window.__HB.store.api.patchSession({ auto: { relay: true, max_hops: 1 } })`);
+  await typeInto(c, '.comp-input', 'selftest relay');
+  await c.key('Enter');
+  const parked = await c.waitFor(`(() => { const s = window.__HB.store; const e = s.topology.edges.find((x) => x.kind === 'reply' && x.held); const k = document.querySelector('.held-key'); return e && k ? { edge: e.from + '>' + e.to, key: k.dataset.from + '>' + k.dataset.to } : null; })()`, 25000);
+  c.check('4c relay_paused:max_hops -> a stopped block on that line', parked && parked.edge === parked.key, parked);
+  const sig = await S(`return (s.state.turns || []).flatMap((t) => t.signals || []).filter((x) => String(x).startsWith('relay_paused')).join(',');`);
+  c.check('4c the kernel signalled relay_paused', /relay_paused/.test(sig || ''), sig);
+  if (parked) {
+    const before = await S(`return (s.state.turns || []).filter((t) => t.seat === s.root).length;`);
+    await c.clickSel('.held-key');
+    const resumed = await c.waitFor(`(() => { const s = window.__HB.store; return (s.state.turns || []).filter((t) => t.seat === s.root).length > ${before} && !document.querySelector('.held-key') ? true : null; })()`, 15000);
+    c.check('4c continue runs the receiver and the block leaves the line', resumed);
+  }
+  await c.js(`window.__HB.store.api.patchSession({ auto: { relay: true, max_hops: 8 } })`);
+  await c.waitFor(`!(window.__HB.store.state.turns || []).some((t) => t.status === 'running' || t.status === 'queued') || null`, 20000);
+
+  /* 4d ----------------------------------------------------------------- a step whose bytes were never kept */
+  const c0 = await c.rect('.tl-cell[data-n="0"]');
+  if (c0) {
+    await c.clickSel('.tl-cell[data-n="0"]');
+    const gap = await c.waitFor(`!document.querySelector('.no-snap').hidden || null`, 8000);
+    const why = await c.js(`(async () => { const s = window.__HB.store; const p = window.__HB.ui.stage.S.target.path; const r = await s.api.resolve(p, 0); return { stored: r.stored, exists: r.exists }; })()`);
+    c.check('4d reviewing an unkept step shows the empty-page picture, not an error', gap && !(await c.js(`document.querySelector('.stage-err')`)), why);
+    await c.clickSel('.tl-live');
+    c.check('4d back to live hides it', await c.waitFor(`document.querySelector('.no-snap').hidden || null`, 8000));
+  } else c.check('4d step 0 on the timeline', false, 'no step 0 cell');
+
+  /* 4e ----------------------------------------------------------------- the same keys with a full conversation */
+  c.check('4e conversation has messages', await c.js(`document.querySelectorAll('.chat-flow .jrow').length > 0`));
+  await drives.workbenchChecks(c, '4e');
+
+  /* 5 ------------------------------------------------------------------ archive -> read-only -> take out */
+  const sid = await S('return s.sid;');
+  await c.clickSel('.tb-session');
+  await c.waitFor(`document.querySelector('.cab-card.current .archive-btn')`);
+  await sleep(250);
+  await c.js(`document.querySelector('.cab-card.current .archive-btn')?.scrollIntoView({ block: 'center' })`);
+  await sleep(100);
+  await c.clickSel('.cab-card.current .archive-btn');
+  const archived = await c.waitFor(`document.body.classList.contains('archived') && document.querySelector('.cab-card.drawer[data-sid="${sid}"]') ? true : null`, 10000);
+  c.check('5 archive: moved to the drawer, main view read-only', archived && await c.js(`document.querySelector('.comp-input').disabled`));
+  await c.clickSel(`.cab-card.drawer[data-sid="${sid}"] .ngo-btn`);
+  const back = await c.waitFor(`!document.body.classList.contains('archived') && document.querySelector('.cab-card.active[data-sid="${sid}"]') ? true : null`, 10000);
+  c.check('5 take out: active again', back);
+
+  /* 6 ------------------------------------------------------------------ destroy needs the exact name */
+  const other = await c.js(`(() => { const r = [...document.querySelectorAll('.dz-row')].findIndex((b) => !b.textContent.includes(window.__HB.store.session.title)); return r; })()`);
+  if (other >= 0) {
+    await c.clickSel(`.dz-row:nth-child(${other + 1})`);
+    await c.waitFor(`document.querySelector('.hb-win[data-win="destroy"] .dd-in')`);
+    const name = await c.js(`document.querySelector('.hb-win[data-win="destroy"] .dd-name').textContent`);
+    await typeInto(c, '.hb-win[data-win="destroy"] .dd-in', name.slice(0, -1) + '×');
+    c.check('6 wrong name keeps the red key locked', await c.js(`document.querySelector('.hb-win[data-win="destroy"] .danger-solid').disabled`));
+    await typeInto(c, '.hb-win[data-win="destroy"] .dd-in', name);
+    c.check('6 exact name unlocks it', await c.js(`!document.querySelector('.hb-win[data-win="destroy"] .danger-solid').disabled`));
+    await c.clickSel('.hb-win[data-win="destroy"] .danger-solid');
+    const gone = await c.waitFor(`(async () => { const r = await fetch('/api/sessions'); const j = await r.json(); return j.sessions.some((x) => x.title === ${JSON.stringify(name)}) ? null : true; })()`, 10000);
+    c.check('6 destroyed', gone);
+  } else c.check('6 destroy dialog', false, 'no second session');
+  c.check('elapsed', true, Math.round((Date.now() - t0) / 1000) + 's');
+  return c.done();
+}
+module.exports = { run };

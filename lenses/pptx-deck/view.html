@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PPT 幻灯片</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../_sdk/lens.css">
+<link rel="stylesheet" href="view.css">
+<script src="../_sdk/lens.js"></script>
+<script src="../_vendor/jszip/jszip.min.js"></script>
+<script src="pptx.js"></script>
+<script src="render.js"></script>
+</head>
+<body>
+<div class="pd-app">
+  <div class="lt-bar">
+    <span class="lt-title" id="file">📽️ —</span>
+    <span class="lt-muted" id="step"></span>
+    <span class="lt-sep"></span>
+    <span class="lt-chg" id="chg" title="相对上一版本：新增 / 修改 / 删除"></span>
+    <button class="lt-btn" id="chg-prev" title="上一处变动" disabled>◀ 上一处</button>
+    <button class="lt-btn" id="chg-next" title="下一处变动" disabled>下一处 ▶</button>
+    <button class="lt-btn on" id="chg-show" title="显示 / 隐藏变动高亮">高亮</button>
+    <span class="lt-grow"></span>
+    <button class="lt-btn" id="pg-prev" title="上一页（↑ / PgUp）">▲</button>
+    <span id="pg" class="pd-pg lt-info">– / –</span>
+    <button class="lt-btn" id="pg-next" title="下一页（↓ / PgDn）">▼</button>
+    <span class="lt-sep"></span>
+    <span class="lt-seg"><button class="lt-btn on" id="fit-fit" title="适应舞台">适应</button><button class="lt-btn" id="fit-100" title="实际大小">100%</button></span>
+    <span class="lt-muted pd-zoom" id="zoom"></span>
+    <button class="lt-btn on" id="notes-btn" title="显示 / 隐藏备注栏">备注</button>
+  </div>
+  <div class="pd-body">
+    <div class="pd-rail" id="rail"></div>
+    <div class="pd-center">
+      <div class="pd-main" id="main">
+        <div class="pd-canvas" id="canvas"><div class="pd-overlay" id="overlay"></div></div>
+        <div class="pd-removed" id="removed" hidden></div>
+      </div>
+      <div class="pd-notes" id="notes"><div class="pd-notes-h">备注</div><div class="pd-notes-t" id="notes-t"></div></div>
+    </div>
+  </div>
+  <div class="lt-msg" id="msg">正在载入…</div>
+</div>
+<script src="view.js"></script>
+</body>
+</html>

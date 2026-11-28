@@ -1,0 +1,107 @@
+/* Shared theme tokens for Stage Lenses. The host may override any of these per load via msg.tokens
+ * (applied to :root by lens.js), and switches data-theme between "dark" and "light".
+ * Lenses should colour their chrome with these variables; the artefact itself (a Word page, a slide,
+ * a web page) keeps its own true colours. */
+:root {
+  --hb-bg: #14161b;          /* stage backdrop behind the artefact */
+  --hb-surface: #1c1f26;     /* lens toolbars, side rails */
+  --hb-surface-2: #252932;   /* raised controls, hovered rows */
+  --hb-border: #333945;
+  --hb-text: #e6e8ee;
+  --hb-muted: #8b93a3;
+  --hb-accent: #6ea8fe;      /* selection, active control */
+  --hb-added: #2fbf71;       /* content that is new in this step */
+  --hb-added-bg: rgba(47, 191, 113, 0.22);
+  --hb-changed: #f2b93b;     /* content modified in this step */
+  --hb-changed-bg: rgba(242, 185, 59, 0.28);
+  --hb-removed: #ef6461;
+  --hb-removed-bg: rgba(239, 100, 97, 0.22);
+  --hb-pin: #ff4d5e;         /* annotation pins */
+  --hb-font: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --hb-mono: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+  --hb-radius: 6px;
+}
+/* Light theme = the workbench's NGO palette (the host also sends these values in stage:load.tokens). Square corners,
+ * purple lines; the artefact keeps its own colours. */
+:root[data-theme="light"] {
+  --hb-bg: #efe6ff;          /* stage backdrop: the one tint behind the artefact */
+  --hb-surface: #fff8ff;     /* lens toolbars and rails: the workbench's content surface */
+  --hb-surface-2: #f7e1fb;   /* raised controls */
+  --hb-border: #4d23cf;
+  --hb-text: #2a1f5e;
+  --hb-muted: #6f6290;
+  --hb-accent: #4d23cf;
+  --hb-added: #48b75d;
+  --hb-added-bg: rgba(72, 183, 93, 0.22);
+  --hb-changed: #e0a530;
+  --hb-changed-bg: rgba(224, 165, 48, 0.26);
+  --hb-removed: #e75252;
+  --hb-removed-bg: rgba(231, 82, 82, 0.18);
+  --hb-pin: #e84fa8;
+  --hb-radius: 0px;
+  --hb-bevel-hi: #fdf2fe;    /* Win95-style raised control edges (compact chrome) */
+  --hb-bevel-lo: #815cdd;
+}
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--hb-bg);
+  color: var(--hb-text);
+  font: 12px/1.45 var(--hb-font);
+  overflow: hidden;
+}
+:root[data-annotate] .hb-annotatable,
+:root[data-annotate] body { cursor: crosshair; }
+
+/* Numbered annotation pin; position it absolutely inside a positioned container. */
+.hb-pin {
+  position: absolute;
+  width: 20px; height: 20px; margin: -20px 0 0 -10px;
+  border-radius: 50% 50% 50% 0; transform: rotate(-45deg);
+  background: var(--hb-pin); box-shadow: 0 1px 4px rgba(0, 0, 0, .45);
+  z-index: 50; pointer-events: auto; cursor: pointer;
+}
+.hb-pin > span {
+  display: block; transform: rotate(45deg);
+  color: #fff; font: 700 11px/20px var(--hb-font); text-align: center;
+}
+.hb-pin[data-state="resolved"] { background: var(--hb-muted); }
+@keyframes hb-flash { 0%, 60% { box-shadow: 0 0 0 3px var(--hb-accent); } 100% { box-shadow: 0 0 0 0 transparent; } }
+.hb-flash { animation: hb-flash 1.2s ease-out; }
+
+/* Lens toolbars (.lt-bar inside .lt-root) wrap onto a second row instead of clipping their right end when the
+ * stage column is narrow. Controls keep their size; only the title and spacer give way. */
+.lt-root .lt-bar {
+  flex-wrap: wrap; height: auto; min-height: 36px;
+  padding-top: 5px; padding-bottom: 5px; row-gap: 5px; overflow: visible;
+}
+.lt-root .lt-bar > * { flex-shrink: 0; }
+.lt-root .lt-bar > .lt-title { flex-shrink: 1; }
+.lt-root .lt-bar > .lt-grow { flex: 1 1 0; min-width: 0; }
+
+/* ---- compact chrome (stage:load.chrome = "compact"; lens.js sets <html data-chrome>) --------------------------------
+ * The host already shows the artefact name, the step and the change counts. The shared bar keeps only the lens's own
+ * controls on one thin row: name / step / counts / size and zoom readouts (and anything marked .lt-info) are hidden here
+ * and lens.js folds their live text into the bar's hover tip. Chrome type follows --hb-chrome-font (the host's face);
+ * the artefact's own fonts are untouched. Raised controls use the bevel tokens. */
+:root[data-chrome="compact"] .lt-bar {
+  height: 30px; min-height: 30px; gap: 4px; padding: 0 6px; flex-wrap: nowrap; overflow: hidden;
+  font: 12px/1 var(--hb-chrome-font, var(--hb-font)); border-bottom: 2px solid var(--hb-border);
+}
+:root[data-chrome="compact"] .lt-root .lt-bar { flex-wrap: nowrap; min-height: 30px; padding-top: 0; padding-bottom: 0; }
+:root[data-chrome="compact"] .lt-bar .lt-title,
+:root[data-chrome="compact"] .lt-bar .lt-muted,
+:root[data-chrome="compact"] .lt-bar .lt-chg,
+:root[data-chrome="compact"] .lt-bar .lt-info,
+:root[data-chrome="compact"] .lt-bar .lt-sep { display: none !important; }
+:root[data-chrome="compact"] .lt-btn {
+  font: 12px/1 var(--hb-chrome-font, var(--hb-font)); height: 22px; padding: 0 7px; border-radius: 0; margin-left: 0;
+  border: 2px solid; border-color: var(--hb-bevel-hi, var(--hb-border)) var(--hb-bevel-lo, var(--hb-border)) var(--hb-bevel-lo, var(--hb-border)) var(--hb-bevel-hi, var(--hb-border));
+  background: var(--hb-surface-2); color: var(--hb-accent);
+}
+:root[data-chrome="compact"] .lt-btn:hover:not(:disabled) { outline: 2px dotted var(--hb-accent); outline-offset: -5px; border-color: var(--hb-bevel-hi, var(--hb-border)) var(--hb-bevel-lo, var(--hb-border)) var(--hb-bevel-lo, var(--hb-border)) var(--hb-bevel-hi, var(--hb-border)); }
+:root[data-chrome="compact"] .lt-btn.on { background: var(--hb-accent); color: #fff; border-color: var(--hb-bevel-lo, var(--hb-border)) var(--hb-bevel-hi, var(--hb-border)) var(--hb-bevel-hi, var(--hb-border)) var(--hb-bevel-lo, var(--hb-border)); }
+:root[data-chrome="compact"] .lt-btn:disabled { opacity: .4; }
+:root[data-chrome="compact"] .lt-seg { gap: 0; }
+:root[data-chrome="compact"] .lt-seg .lt-btn { border-radius: 0; margin-left: 0; }
+:root[data-chrome="compact"] .lt-seg .lt-btn + .lt-btn { border-left-width: 0; }
+:root[data-chrome="compact"] .lt-msg { font-family: var(--hb-chrome-font, var(--hb-font)); }

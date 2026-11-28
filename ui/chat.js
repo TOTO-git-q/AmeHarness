@@ -1,0 +1,609 @@
+// 沟通: the human <-> seat conversation. The column head is the card of the seat you are talking to right now — the
+// tree root by default, or any seat you picked (the "发给" chip, a topology card's 对话 key); it carries that seat's
+// model (one click to switch vendor / model / effort), its gauges, and a stop key while it works.
+// Bubbles are JINE style (me right/green, seats left/ice); a seat's reply is read as Markdown (code blocks with a copy
+// key); a failed / timed-out / stopped turn says so in red under its bubble. Open asks to `you` sit in the reply tray.
+// The same column has a second reading of the same log, one click away: 黑板 = the whole board as it really is, every
+// entry in seq order (who -> whom, delegations and reports between seats, decisions with their state and keys, pins,
+// asks). 沟通 is the filtered view (what concerns `you`); 黑板 is the log itself minus the bookkeeping `mark` entries.
+import { h, fill, HUMAN, seatColor, splitMarkers, fmtTime, icon, rafThrottle, basename } from './util.js';
+import { avatar, meters, typing, envelopes, seatTip, kv, asksForYou } from './seatviz.js';
+import { modelDisplay, modelName, modelOf, effortsOf, effortOfModel, openModelPickerPopover, labelFollowsModel } from './modelpicker.js';
+import { renderMarkdown } from './md.js';
+import { tip } from './tip.js';
+import { toast } from './toast.js';
+import { seatNickname, toggleWindow } from './windows.js';
+
+const STATEFUL = new Set(['mark', 'worklog', 'pin', 'ask']); // §2's four kernel kinds; every other kind is a message
+const FAILED = new Set(['failed', 'timeout', 'stopped']);
+const STATUS_WORD = { failed: '执行失败', timeout: '已超时', stopped: '已手动停止' };
+const BUSY = new Set(['running', 'queued']);
+
+export function initChat(root, store, ui) {
+  const head = h('div.root-node#root-node');
+  const boardN = h('small.cm-n');
+  const chatTab = h('button', { 'aria-checked': 'true', dataset: { mode: 'chat' } }, '沟通');
+  const boardTab = h('button', { 'aria-checked': 'false', dataset: { mode: 'board' } }, h('span', '黑板'), boardN, h('i.cm-dot', { hidden: true }));
+  const modeBar = h('div.chat-modebar', h('div.ngo-seg.chat-mode', { role: 'radiogroup' }, chatTab, boardTab));
+  tip(chatTab, () => h('div.tip-text', '只看和你有关的对话'));
+  tip(boardTab, () => kv([['条目', boardItems().length], ['未决决策', (store.state?.worklog || []).filter((w) => w.state === 'open').length], ['待答提问', (store.state?.asks || []).filter((a) => a.state === 'open').length]], '黑板本体：整块日志，按 #seq 顺序'));
+  const scroll = h('div.chat-scroll');
+  const flow = h('div.chat-flow');
+  const liveBox = h('div.chat-live');
+  const toBottom = h('button.to-bottom', { hidden: true, onclick: () => stick(true) }, h('img', { src: '/ui/ngo/img/JINE_button_tobottom.png', width: 30, height: 30, alt: '' }));
+  tip(toBottom, () => h('div.tip-text', '回到最新消息'));
+  scroll.append(flow, liveBox);
+  const tray = h('div.ask-tray');
+  const dirBar = h('div.comp-dir', { hidden: true });
+  const quotes = h('div.quote-chips', { hidden: true });
+  const fileIn = h('input', { type: 'file', multiple: true, hidden: true });
+  const addBtn = h('button.comp-icon-btn.comp-add', { type: 'button' }, h('span.plus'));
+  tip(addBtn, () => h('div.tip-text', '添加文件'));
+  const modelBtn = h('button.comp-pill.comp-model-btn', { type: 'button' });
+  const effortBtn = h('button.comp-pill.comp-effort-btn', { type: 'button', hidden: true });
+  const input = h('textarea.comp-input', { rows: 1, spellcheck: false, placeholder: '发消息…' });
+  const sendBtn = h('button.send-btn', { type: 'button' }, icon('send', 16));
+  const compBox = h('div.comp-box', dirBar, quotes, input,
+    h('div.comp-bar', addBtn, modelBtn, effortBtn, h('span.grow'), sendBtn, fileIn));
+  const comp = h('div.composer', compBox);
+  root.append(head, modeBar, h('div.chat-mid', scroll, toBottom), tray, comp);
+
+  const lastSeq = () => (store.entries.length ? store.entries[store.entries.length - 1].seq : 0);
+  const S = { to: null, refs: [], atBottom: true, mode: 'chat', boardSeen: lastSeq(), boardLimit: 300, open: new Set(), sending: false, states: null, liveRows: new Map() };
+  ui.chat = { addRef, attachFiles, setRecipient, focus: () => input.focus(), get recipient() { return recipient(); }, get activeId() { return recipient(); }, input, refs: () => S.refs, setMode, get mode() { return S.mode; },
+    reveal: (seq) => flashRow(seq), paintHead: () => paintHead() };
+  chatTab.onclick = () => setMode('chat');
+  boardTab.onclick = () => setMode('board');
+  function setMode(m) {
+    S.mode = m === 'board' ? 'board' : 'chat';
+    chatTab.setAttribute('aria-checked', String(S.mode === 'chat'));
+    boardTab.setAttribute('aria-checked', String(S.mode === 'board'));
+    root.dataset.mode = S.mode;
+    if (S.mode === 'board') S.boardSeen = lastSeq();
+    flow.dataset.sig = ''; // never a valid signature of either view: the switch always repaints
+    paintFlow(); paintLive(); paintMode();
+    stick(true);
+  }
+
+  /** The seat this column talks to: the one picked, while it exists; else the tree root. */
+  function recipient() { return S.to && store.seat(S.to) ? S.to : store.root; }
+  function setRecipient(id) {
+    S.to = id && id !== store.root ? id : null;
+    paintComposer(); paintHead(); paintFlow(); paintLive();
+    ui.topo?.markActive?.();
+    ui.wires?.();
+    input.focus();
+  }
+
+  /* ---------------------------------------------------------------- the head: the seat you are talking to */
+  function paintHead() {
+    const id = recipient();
+    const s = id ? store.seat(id) : null;
+    head.classList.toggle('directed', !!s && id !== store.root);
+    if (s && !store.archived && head.dataset.seat === id && head.querySelector('.nick-in')) return;
+    if (!s) { fill(head, h('div.av.ghost'), h('div.rn-main', h('div.skel-line'))); head.dataset.seat = ''; head.dataset.sig = ''; return; }
+    const t = store.topoSeat(id) || {};
+    const running = t.status === 'running';
+    const busy = BUSY.has(t.status) || [...store.live.values()].some((L) => L.seat === id && BUSY.has(L.status));
+    const isRoot = id === store.root;
+    // rebuilt only when something on it changed: a key pressed mid-stream is never swapped out under the pointer
+    const sig = JSON.stringify([id, isRoot, s.label, s.harness, s.model, s.effort, t.status, (t.queue || []).length, busy, asksForYou(store, id).length, store.archived,
+      s.metrics?.ctx_tokens, s.cache, s.idle_sec, s.lease?.handle, Object.keys(store.adapters || {}).length]);
+    if (head.dataset.sig === sig) return;
+    head.dataset.sig = sig;
+    const av = avatar(id, s.label, { size: 28, running });
+    seatTip(av, store, id);
+    const role = h(`span.rn-role${isRoot ? '.root' : ''}`, isRoot ? '主控' : '定向');
+    const back = isRoot ? null : h('button.rn-back', { type: 'button', onclick: (e) => { e.stopPropagation(); setRecipient(null); } }, '↩ 回到主控');
+    const name = h('span.rn-name', s.label || s.id);
+    fill(head,
+      h('div.rn-av', av, asksForYou(store, id).length ? h('span.bang', '!') : null),
+      h('div.rn-main',
+        h('div.rn-row', seatNickname(name, store, s, paintHead), role, back, h('span.rn-meters', meters(s, store.adapters), running ? typing() : null, envelopes((t.queue || []).length)))));
+    head.dataset.seat = id;
+    head.style.setProperty('--seat', seatColor(id));
+  }
+  head.onclick = (e) => {
+    if (e.target.closest('.meters, button, input')) return;
+    toggleSeat(recipient(), head);
+  };
+  function toggleSeat(id, anchor) {
+    if (store.seat(id) && !toggleWindow('seat:' + id, () => ui.openSeat(id, anchor)) && ui.topo?.selected) ui.topo.select(null);
+  }
+  function openPicker(id, anchor) {
+    const s = store.seat(id);
+    if (!s || store.archived) return;
+    openModelPickerPopover(anchor, {
+      adapters: store.adapters, harness: s.harness, model: s.model || '', effort: s.effort || '', title: `切换「${s.label || id}」的模型`,
+      onApply: async (v) => {
+        const nextHarness = v.harness || s.harness;
+        const patch = { model: v.model || null, effort: v.effort || null };
+        const vendorChanged = !!v.harness && v.harness !== s.harness;
+        if (vendorChanged) patch.harness = v.harness;
+        if (labelFollowsModel(store.adapters, s)) {
+          const autoLabel = modelName(store.adapters, nextHarness, v.model) || nextHarness || '';
+          if (autoLabel && autoLabel !== s.label) patch.label = autoLabel;
+        }
+        try { await store.api.patchSeat(id, patch); }
+        catch (e) {
+          toast(e.status === 409 ? `「${s.label || id}」正在运行：先停止它的回合，再更换厂商` : `切换失败：${e.message}`, 'bad', 6000);
+          return false;
+        }
+        const label = modelDisplay(store.adapters, nextHarness, v.model, v.effort);
+        toast(vendorChanged ? `已切换厂商，下回合将开启新租约：${label}` : `已切换为 ${label}`, 'ok', 3600);
+        await store.refreshState();
+        return true;
+      },
+    });
+  }
+
+  /* ---------------------------------------------------------------- message flow */
+  const isProposal = (e) => !!(e.data && e.data.propose);
+  const stateOf = (e) => (S.states || boardStates()).get(e.seq) ?? e.state ?? null;
+  const visible = (e) => {
+    if (isProposal(e)) return false;
+    if (!STATEFUL.has(e.kind)) return e.from === HUMAN || (e.to || []).includes(HUMAN) || (e.to || []).includes('*');
+    // an ask to you stays in the reply tray while open; answered (or dismissed) it joins the conversation
+    if (e.kind === 'ask' && (e.to || []).includes(HUMAN)) { const st = stateOf(e); return !!st && st !== 'open'; }
+    return false;
+  };
+  // a proposal is a one-click button under the reply of the turn that proposed it (its `re` may point at the trigger)
+  function proposalHost(p) {
+    const tid = p.data?.turn;
+    if (tid) { const r = store.entries.find((x) => x.kind !== 'mark' && !isProposal(x) && x.data?.turn === tid && x.from === p.from && visible(x)); if (r) return r.seq; }
+    const re = store.entries.find((x) => x.seq === p.re);
+    if (re && re.from === p.from) return re.seq;
+    return store.entries.find((x) => x.re === p.re && x.from === p.from && !isProposal(x) && visible(x))?.seq ?? p.re;
+  }
+  const proposalsFor = (seq) => (store.state?.proposals || []).filter((p) => (p.propose_state || p.state) === 'open' && (p.to || []).includes(HUMAN) && proposalHost(p) === seq);
+  const markersOf = (seq) => store.entries.filter((e) => e.re === seq && STATEFUL.has(e.kind) && e.kind !== 'mark');
+  const failedOf = (e) => !!e.data?.error || FAILED.has(e.data?.status);
+  const looksMd = (s) => /```|^\s{0,3}(#{1,3}\s|[-*+]\s|\d+[.)]\s|>|\|)|\*\*|`[^`]+`/m.test(s);
+
+  /** A failed / timed-out / stopped turn says so: what happened, its exit code, the error, and a way to its stderr. */
+  function errBar(e) {
+    const d = e.data || {};
+    const label = STATUS_WORD[d.status] || '执行出错';
+    const more = d.turn ? h('button.be-more', { type: 'button', onclick: (ev) => { ev.stopPropagation(); ui.inspectTurn?.(d.turn, 'stderr'); } }, '查看 stderr / 详情 ›') : null;
+    return h(`div.b-err${d.status === 'stopped' ? '.stopped' : ''}`,
+      h('div.be-head', icon('warning', 16), h('b.be-label', label), d.exit_code != null ? h('span.be-code', `退出码 ${d.exit_code}`) : null, h('span.grow'), more),
+      d.error ? h('div.be-text', String(d.error).slice(0, 1200)) : null);
+  }
+
+  function bubble(e) {
+    const me = e.from === HUMAN;
+    // a person's words are shown exactly as written; only a seat's reply loses the marker lines that became entries
+    const { body, markers } = me ? { body: String(e.text ?? ''), markers: [] } : splitMarkers(e.text, store.markerNames);
+    const text = body || (markers.length ? '' : String(e.text ?? '')) || '';
+    const refs = (e.refs || []).filter(Boolean);
+    const kids = [];
+    if (!me && e.kind === 'ask') kids.push(h('span.q-mark', '?'));
+    if (me) kids.push(text);
+    else if (text) kids.push(renderMarkdown(text));
+    let b = null;
+    if (text || refs.length || (!me && e.kind === 'ask')) {
+      b = h(`div.bubble${me ? '.me' : ''}${!me && (text.length > 90 || looksMd(text)) ? '.reading' : ''}`, kids);
+      if (refs.length) b.append(h('div.b-refs', refs.map((r) => refChip(r, false))));
+      tip(b, () => kv([['seq', e.seq], ['from', e.from], ['to', (e.to || []).join(', ')], ['kind', e.kind], ['ts', fmtTime(e.ts)], e.re != null ? ['re', '#' + e.re] : null, e.data?.turn ? ['turn', e.data.turn] : null]), { delay: 900 });
+    }
+    // decisions / asks / pins a reply carried are shown where they belong (topology, tray, pins), not as dots here
+    const extra = [];
+    if (!me && failedOf(e)) extra.push(errBar(e));
+    const props = proposalsFor(e.seq);
+    if (props.length) extra.push(h('div.props', props.map((p) => {
+      const pr = p.data.propose;
+      const btn = h('button.ngo-btn.prop-btn', icon('play', 16), h('span', pr.label || '执行'));
+      tip(btn, () => kv([['method', pr.action?.method || 'POST'], ['path', pr.action?.path || '—'], ['body', JSON.stringify(pr.action?.body || {}).slice(0, 160)]], '一键执行这个提议'));
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try { await store.api.action(pr.action || {}); await store.api.mark({ re: p.seq, op: 'done' }); }
+        catch (err) { toast(err.message, 'bad'); btn.disabled = false; }
+      };
+      return btn;
+    })));
+    const who = me ? '' : whoOf(e.from, e.data?.turn);
+    const row = h(`div.jrow${me ? '.me' : ''}`, { dataset: { seq: e.seq } },
+      me ? null : avatarFor(e.from, who),
+      h('div.jcol', me && (e.to || []).length && !(e.to || []).includes(store.root) ? h('div.to-mini', (e.to || []).map((t) => h('span.to-tag', { style: { '--seat': seatColor(t) } }, '→ ' + store.label(t)))) : null,
+        !me ? h('div.j-who', who) : null, b, extra));
+    return row;
+  }
+  /** Who wrote a reply, as of the turn that wrote it. A seat whose name only mirrors its model is shown under the
+   *  model that actually answered that turn, so switching models later does not rename earlier replies. */
+  function whoOf(id, tid) {
+    const s = store.seat(id);
+    if (!s || !tid || !labelFollowsModel(store.adapters, s)) return store.label(id);
+    const t = store.turnById(tid);
+    return (t?.model && modelName(store.adapters, t.harness, t.model)) || store.label(id);
+  }
+  function avatarFor(id, name) {
+    const a = avatar(id, name || store.label(id), { size: 28 });
+    seatTip(a, store, id);
+    a.onclick = () => toggleSeat(id, a);
+    return a;
+  }
+
+  // an empty reply (signal no_reply) has nothing to show in the conversation; its turn stays in the seat window —
+  // but a turn that failed, timed out or was stopped is always shown, never dropped silently
+  const hasContent = (e) => failedOf(e) || (e.text && e.text.trim()) || (e.refs || []).length || markersOf(e.seq).length || proposalsFor(e.seq).length;
+  /* ---------------------------------------------------------------- 黑板: the log itself, in seq order */
+  const boardItems = () => store.entries.filter((e) => e.kind !== 'mark');
+  // state names of §2's reductions, as words (anything else is shown as it comes)
+  const STATE_WORD = { open: '未决', pinned: '已钉', vetoed: '已否', active: '生效', proposed: '提议', removed: '已摘', resolved: '已决', dismissed: '已撤', done: '已办' };
+  function boardStates() {
+    const m = new Map();
+    for (const k of ['pins', 'asks', 'worklog', 'notes', 'proposals']) for (const x of store.state?.[k] || []) m.set(x.seq, x.propose_state || x.state || m.get(x.seq) || null);
+    return m;
+  }
+  function boardRow(e, states) {
+    const kind = e.kind || 'msg';
+    const st = states.get(e.seq) ?? e.state ?? null;
+    const to = e.to || [];
+    const text = store.shown(e.text, e.from) || e.text || '';
+    const seqBtn = h('button.bb-seq', '#' + e.seq);
+    seqBtn.onclick = () => ui.inspectJSON?.(`黑板 › #${e.seq}`, e);
+    tip(seqBtn, () => kv([['seq', e.seq], ['ts', fmtTime(e.ts)], ['kind', kind], e.re != null ? ['re', '#' + e.re] : null, e.data?.turn ? ['turn', e.data.turn] : null, (e.data?.signals || []).length ? ['signals', e.data.signals.join(' ')] : null]), { delay: 300 });
+    const who = whoOf(e.from, e.data?.turn);
+    const av = avatar(e.from, who, { size: 18 });
+    if (store.seat(e.from)) { seatTip(av, store, e.from); av.onclick = () => toggleSeat(e.from, av); }
+    const liveNow = e.data?.live && store.turnById(e.data.turn)?.status === 'running';
+    const textEl = h(`div.bb-text${S.open.has(e.seq) ? '.full' : ''}`, text);
+    textEl.onclick = () => { if (String(getSelection?.() || '')) return; if (S.open.has(e.seq)) S.open.delete(e.seq); else S.open.add(e.seq); textEl.classList.toggle('full'); };
+    const keys = [];
+    const act = (cls, kids, body, title) => {
+      const b = h(`button.bk.${cls}`, { disabled: store.archived }, kids);
+      tip(b, () => h('div.tip-text', title));
+      b.onclick = async (ev) => { ev.stopPropagation(); b.disabled = true; try { await store.api.mark(body); } catch (err) { toast(err.message, 'bad'); b.disabled = store.archived; } };
+      return b;
+    };
+    if (kind === 'worklog' && st === 'open') keys.push(act('bk-pin', [h('span.mini-sticky.k'), '钉'], { re: e.seq, op: 'pin' }, '钉为共识'), act('bk-veto', [h('span.x'), '否'], { re: e.seq, op: 'veto', run: true }, '推翻重做'));
+    if (kind === 'pin' && st === 'proposed') keys.push(act('bk-pin', [icon('check', 16), '采纳'], { re: e.seq, op: 'accept' }, '接受为共识'), act('bk-veto', [h('span.x'), '否'], { re: e.seq, op: 'veto' }, '不采纳'));
+    const refs = (e.refs || []).filter(Boolean);
+    const reBtn = e.re != null ? h('button.bb-link', '↩ #' + e.re) : null;
+    if (reBtn) reBtn.onclick = () => flashRow(e.re);
+    const turnBtn = e.data?.turn ? h('button.bb-link.bb-turn', e.data.turn) : null;
+    if (turnBtn) { turnBtn.onclick = () => ui.inspectTurn?.(e.data.turn, 'prompt'); tip(turnBtn, () => h('div.tip-text', '打开这个回合的检查器')); }
+    const foot = refs.length || reBtn || turnBtn || keys.length
+      ? h('div.bb-foot', refs.map((r) => refChip(r, false)), reBtn, turnBtn, h('span.grow'), keys.length ? h('span.bb-keys', keys) : null) : null;
+    const failed = failedOf(e);
+    return h(`div.bb-row.k-${kind === 'msg' ? 'msg' : 'other'}${st ? '.s-' + st : ''}${liveNow ? '.livenow' : ''}${e.from === HUMAN ? '.me' : ''}${failed ? '.failed' : ''}`,
+      { dataset: { seq: e.seq, kind, from: e.from }, style: { '--seat': seatColor(e.from) } },
+      h('div.bb-head', seqBtn, av, h('span.bb-name', who),
+        to.length ? h('span.bb-arrow', '→') : null,
+        to.map((t) => h('span.to-tag', { style: { '--seat': t === '*' ? 'var(--ngo-ink-purple)' : seatColor(t) } }, t === '*' ? '全场' : store.label(t))),
+        // kind + state travel together: on a narrow column they wrap as one unit, still right-aligned
+        kind !== 'msg' || st || failed ? h('span.bb-tags', kind !== 'msg' ? h('span.bb-kind', kind) : null, st ? h(`span.bb-state.s-${st}`, STATE_WORD[st] || st) : null,
+          failed ? h('span.bb-state.s-failed', STATUS_WORD[e.data?.status] || '出错') : null) : null),
+      textEl, foot);
+  }
+  function flashRow(seq) {
+    const el = flow.querySelector(`.bb-row[data-seq="${seq}"]`);
+    if (!el) { ui.inspectJSON?.(`黑板 › #${seq}`, store.entries.find((x) => x.seq === seq) || { seq }); return; }
+    S.atBottom = false; toBottom.hidden = false; // a deliberate jump: the view stops following the newest entry
+    el.scrollIntoView({ block: 'center' });
+    el.classList.remove('ngo-shake'); void el.offsetWidth; el.classList.add('ngo-shake');
+  }
+  function paintBoard() {
+    const all = boardItems();
+    const items = all.slice(-S.boardLimit);
+    const states = S.states || boardStates();
+    const want = 'board|' + all.length + '|' + items.map((e) => e.seq + ':' + (states.get(e.seq) ?? '') + (e.data?.live && store.turnById(e.data.turn)?.status === 'running' ? '*' : '')).join(',') + '|' + store.archived;
+    if (flow.dataset.sig === want) return;
+    const was = S.atBottom;
+    const older = all.length - items.length;
+    const more = older > 0 ? h('button.ngo-btn.dashed.bb-more', { onclick: () => { S.boardLimit += 300; flow.dataset.sig = ''; S.atBottom = false; paintBoard(); } }, `更早的 ${older} 条`) : null;
+    fill(flow, more, items.length ? items.map((e) => boardRow(e, states)) : emptyChat());
+    flow.dataset.sig = want;
+    if (was) stick();
+  }
+  /** The switch itself: how many entries the board holds, and a dot when something landed there that the
+   *  conversation view does not show (seat-to-seat traffic, decisions, pins) since the board was last looked at. */
+  function paintMode() {
+    const all = boardItems();
+    boardN.textContent = all.length ? String(all.length) : '';
+    if (S.mode === 'board') S.boardSeen = lastSeq();
+    S.states = boardStates();
+    boardTab.querySelector('.cm-dot').hidden = S.mode === 'board' || !all.some((e) => e.seq > S.boardSeen && !(visible(e) && hasContent(e)));
+    S.states = null;
+  }
+
+  function paintFlow() {
+    S.states = boardStates(); // one reduction per paint, shared by every visibility test below
+    try {
+      if (S.mode === 'board') { paintBoard(); return; }
+      const items = store.entries.filter((e) => visible(e) && hasContent(e));
+      const active = recipient() || '';
+      // the view's name is part of the signature: switching back from 黑板 always repaints, even with no messages
+      const want = 'chat|' + items.map((e) => e.seq).join(',') + '|' + propSig() + '|' + active + '|' + (items.length ? '' : modelSig(active));
+      if (flow.dataset.sig === want) return;
+      const was = S.atBottom;
+      fill(flow, items.length ? items.map(bubble) : emptyChat());
+      flow.dataset.sig = want;
+      if (was) stick();
+    } finally { S.states = null; }
+  }
+  const propSig = () => (store.state?.proposals || []).map((p) => p.seq + (p.propose_state || p.state)).join(',') + '|' + store.entries.filter((e) => e.kind === 'worklog' || e.kind === 'pin').map((e) => e.seq).join(',');
+  const modelSig = (id) => { const s = store.seat(id); return s ? [s.label, s.harness, s.model, s.effort, s.access, s.cwd].join('/') : ''; };
+  function emptyChat() {
+    const id = recipient();
+    const s = id ? store.seat(id) : null;
+    if (!s) return h('div.chat-empty');
+    return h('div.chat-empty', { style: { '--seat': seatColor(id) } },
+      h('div.ce-head', avatar(id, s.label, { size: 40 }),
+        h('div.ce-name', '开始协作')));
+  }
+
+  /* ---------------------------------------------------------------- live turn bubbles (turns that answer me) */
+  // Rows are kept per turn and updated in place, so the stop key under a streaming reply stays clickable and a
+  // selection inside the text survives the next chunk.
+  function liveRow(L) {
+    let R = S.liveRows.get(L.id);
+    if (R) return R;
+    const textHost = h('div.live-text');
+    const errHost = h('div.live-err', { hidden: true });
+    const strip = h('div.work-strip');
+    const stop = h('button.live-stop', { type: 'button' }, h('i.sq'), '停止');
+    stop.onclick = (e) => { e.stopPropagation(); stop.disabled = true; ui.stopTurn(L.seat, L.id); };
+    tip(stop, () => h('div.tip-text', '立刻打断这个回合'));
+    const b = h('div.bubble.live', textHost, errHost, h('div.live-foot', strip, h('span.grow'), stop));
+    const avHost = h('span.live-av');
+    const el = h('div.jrow.live', { dataset: { turn: L.id } }, avHost, h('div.jcol', h('div.j-who', whoOf(L.seat, L.id)), b));
+    R = { el, b, textHost, errHost, strip, stop, avHost, body: null, err: null, av: null };
+    S.liveRows.set(L.id, R);
+    return R;
+  }
+  function paintLive() {
+    const want = [];
+    const active = recipient();
+    for (const L of store.live.values()) {
+      // 沟通 shows the turns that answer me (or the seat I am talking to); 黑板 shows every turn in flight
+      const toMe = S.mode === 'board' || (L.reply_to || []).includes(HUMAN) || L.trigger_from === HUMAN || L.seat === active || (L.trigger_from == null && L.seat === store.root);
+      if (!toMe || ['done', 'failed', 'stopped', 'timeout'].includes(L.status)) continue;
+      const R = liveRow(L);
+      const body = store.shown(L.text, L.seat);
+      const queued = L.status === 'queued';
+      if (R.body !== body) {
+        R.body = body;
+        fill(R.textHost, body ? renderMarkdown(body) : null);
+        R.textHost.hidden = !body;
+        R.b.classList.toggle('reading', body.length > 90 || looksMd(body));
+      }
+      if (R.err !== (L.error || '')) { R.err = L.error || ''; R.errHost.textContent = R.err; R.errHost.hidden = !R.err; }
+      const avKey = queued ? 'q' : 'r';
+      if (R.av !== avKey) { R.av = avKey; fill(R.avHost, avatar(L.seat, whoOf(L.seat, L.id), { size: 28, running: !queued })); }
+      // the turn's work so far as a progress track: one slot per tool call (filled = done, blinking = running), empty
+      // slots ahead, then the typing dots; waiting for the workspace = an hourglass and the word for it
+      const slots = Math.max(6, L.tools.length + 2);
+      R.strip.style.setProperty('--seat', seatColor(L.seat));
+      fill(R.strip,
+        queued ? null : h('span.ws-cells', Array.from({ length: slots }, (_, i) => {
+          const t = L.tools[i];
+          const sq = h(`i${t ? (t.done ? '.done' : '.run') : ''}`);
+          if (t) tip(sq, () => kv([['tool', t.name || '—'], ['', t.text || '']]));
+          return sq;
+        })),
+        queued ? [icon('hourglass', 16), h('span.ws-wait', '排队等待中')] : typing());
+      R.stop.disabled = store.archived;
+      want.push(R.el);
+    }
+    for (const [tid, R] of S.liveRows) if (!want.includes(R.el)) { R.el.remove(); S.liveRows.delete(tid); }
+    const cur = [...liveBox.children];
+    if (cur.length !== want.length || cur.some((x, i) => x !== want[i])) fill(liveBox, want);
+    if (S.atBottom) stick();
+  }
+
+  /* ---------------------------------------------------------------- reply tray: open asks to `you` */
+  // A stack: only the top question is open (with its answer field); the others show one edge each with the asker's
+  // colour block. Answering the top one lets the next slide up; clicking an edge brings that question to the top.
+  function paintTray() {
+    const asks = (store.state?.asks || []).filter((a) => a.state === 'open' && (a.to || []).includes(HUMAN));
+    tray.hidden = !asks.length;
+    if (!asks.length) { fill(tray); S.topAsk = null; tray.dataset.sig = ''; return; }
+    const top = asks.find((a) => a.seq === S.topAsk) || asks[0];
+    S.topAsk = top.seq;
+    const sig = `${top.seq}|${asks.map((a) => a.seq).join(',')}|${store.archived}`;
+    if (tray.dataset.sig === sig) return; // never rebuild under someone typing an answer
+    tray.dataset.sig = sig;
+    const under = asks.filter((a) => a !== top);
+    const draft = tray.querySelector(`.ask-card[data-seq="${top.seq}"] .ask-input`)?.value || '';
+    const inp = h('input.ask-input', { spellcheck: false, disabled: store.archived, value: draft, placeholder: '输入回答，回车发送' });
+    const go = async () => {
+      const text = inp.value.trim();
+      if (!text) { inp.focus(); return; }
+      inp.disabled = true;
+      try { await store.api.say({ to: [top.from], text, re: top.seq }); inp.value = ''; S.topAsk = null; }
+      catch (err) { toast(err.message, 'bad'); }
+      inp.disabled = false;
+    };
+    inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); go(); } });
+    const edges = h('div.ask-edges', under.slice(0, 4).map((a, i) => {
+      const e = h('button.ask-edge', { style: { '--seat': seatColor(a.from), '--k': i }, dataset: { seq: a.seq } }, h('i'));
+      tip(e, () => h('div.tip-text', `${store.label(a.from)}：${a.text}`));
+      e.onclick = () => { S.topAsk = a.seq; paintTray(); };
+      return e;
+    }));
+    const card = h('div.ask-card', { dataset: { seq: top.seq } },
+      h('div.ask-q', avatarFor(top.from), h('span.bang.sm', '!'), h('div.ask-text', h('b.ask-who', store.label(top.from) + ' 问你：'), top.text)),
+      h('div.ask-a', inp, h('button.ngo-btn.primary.ask-send', { onclick: go, disabled: store.archived }, icon('send', 16), h('span', '回答'))));
+    fill(tray, under.length ? edges : null, card);
+  }
+
+  /* ---------------------------------------------------------------- composer */
+  const busySeat = (id) => {
+    const t = store.topoSeat(id);
+    return BUSY.has(t?.status) || [...store.live.values()].some((L) => L.seat === id && BUSY.has(L.status));
+  };
+  function paintSendBtn() {
+    const stopMode = !store.archived && !S.sending && busySeat(recipient()) && !input.value.trim() && !S.refs.length;
+    sendBtn.classList.toggle('stop-mode', stopMode);
+    sendBtn.classList.toggle('busy', S.sending);
+    sendBtn.disabled = store.archived || S.sending;
+    fill(sendBtn, stopMode ? h('i.sq') : icon('send', 16));
+  }
+  tip(sendBtn, () => h('div.tip-text', sendBtn.classList.contains('stop-mode') ? '停止当前回合' : '发送（Enter）'));
+  function paintComposer() {
+    const to = recipient();
+    const s = to ? store.seat(to) : null;
+    const isRoot = to === store.root;
+    dirBar.hidden = !s || isRoot;
+    if (s && !isRoot) {
+      fill(dirBar, h('span.cd-dot', { style: { background: seatColor(to) } }), h('span.cd-t', `定向：${store.label(to)}`),
+        h('button.cd-x', { type: 'button', onclick: () => setRecipient(null) }, '× 回到主控'));
+    } else fill(dirBar);
+    compBox.classList.toggle('readonly', store.archived);
+    input.disabled = store.archived;
+    addBtn.disabled = store.archived;
+    modelBtn.disabled = store.archived || !s;
+    input.placeholder = store.archived ? '会话已归档（只读）' : (s ? `给 ${store.label(to)} 发消息...` : '发消息…');
+    if (s) {
+      const ad = store.adapters?.[s.harness] || {};
+      fill(modelBtn, h('span.cp-t', modelName(store.adapters, s.harness, s.model) || '选择模型'), h('span.caret-t', '▾'));
+      const offered = effortsOf(ad, s.model);
+      const effVal = effortOfModel(ad, s.model, s.effort);
+      const showEff = offered.length > 0 || !!effVal;
+      effortBtn.hidden = !showEff;
+      if (showEff) {
+        fill(effortBtn, h('span.cp-t', effVal || '默认'), h('span.caret-t', '▾'));
+        effortBtn.disabled = store.archived;
+      }
+    } else {
+      fill(modelBtn, h('span.cp-t', '—'));
+      effortBtn.hidden = true;
+    }
+    fill(quotes, S.refs.map((r) => refChip(r, true, () => { S.refs = S.refs.filter((x) => x !== r); paintComposer(); ui.stage?.pushAnnotations(); })));
+    quotes.hidden = !S.refs.length;
+    paintSendBtn();
+  }
+  modelBtn.onclick = (e) => { e.stopPropagation(); openPicker(recipient(), modelBtn); };
+  tip(modelBtn, () => { const s = store.seat(recipient()); const eff = s ? effortOfModel(store.adapters?.[s.harness], s.model, s.effort) : ''; return s ? kv([['厂商', store.adapters?.[s.harness]?.vendor || s.harness], ['模型', s.model || '（默认）'], ['档位', eff || '（默认）']], '切换模型') : null; });
+  effortBtn.onclick = (e) => {
+    e.stopPropagation();
+    const id = recipient();
+    const s = store.seat(id);
+    if (!s || store.archived) return;
+    const ad = store.adapters?.[s.harness];
+    const m = modelOf(ad, s.model);
+    const offered = effortsOf(ad, s.model);
+    const applyPatch = async (patch) => {
+      try {
+        await store.api.patchSeat(id, patch);
+        await store.refreshState();
+      } catch (err) { toast(`切换档位失败：${err.message}`, 'bad'); }
+    };
+    if (m?.effort_models) {
+      const effVal = effortOfModel(ad, s.model, '');
+      ui.menu(effortBtn, offered.map((x) => ({
+        node: h('span', x), on: effVal === x, act: () => applyPatch({ model: m.effort_models[x], effort: null }),
+      })));
+      return;
+    }
+    const all = s.effort && !offered.includes(s.effort) ? [...offered, s.effort] : offered;
+    ui.menu(effortBtn, [
+      { node: h('span', '默认'), on: !s.effort, act: () => applyPatch({ effort: null }) },
+      ...all.map((x) => ({ node: h('span', x), on: s.effort === x, act: () => applyPatch({ effort: x }) })),
+    ]);
+  };
+  tip(effortBtn, () => h('div.tip-text', '推理档位'));
+
+  function refChip(r, removable, onRemove) {
+    const name = r._name || basename(String(r.path || r.url || r.image || ''));
+    const chip = h('span.ref-chip', r.image_url || r._thumb ? h('img.ref-thumb', { src: r._thumb || r.image_url, alt: '' }) : h('span.ref-pin'),
+      h('span.ref-name', name), removable ? h('button.ref-x', { type: 'button', onclick: (ev) => { ev.stopPropagation(); onRemove(); } }, '×') : null);
+    tip(chip, () => kv([['文件', r.path || r.url], ['步骤', r.step ?? '实时'], r.lens ? ['插件', r.lens] : null, r.locator ? ['位置', r.locator] : null, r.excerpt ? ['摘录', r.excerpt.slice(0, 120)] : null, r.note ? ['批注', r.note] : null, r.image ? ['截图', r.image] : null], '点击在舞台上打开'));
+    chip.onclick = () => ui.openRef(r);
+    return chip;
+  }
+  function addRef(r) { S.refs.push(r); paintComposer(); input.focus(); ui.stage?.pushAnnotations(); }
+
+  /** Upload files (picked, pasted or dropped) and attach them to the draft as references. */
+  async function attachFiles(files) {
+    const list = [...(files || [])].filter(Boolean);
+    if (!list.length || store.archived) return;
+    for (const f of list) {
+      const isImg = /^image\//.test(f.type || '');
+      const name = f.name && f.name !== 'image.png' ? f.name : `paste-${Date.now()}.${(f.type || 'image/png').split('/')[1] || 'png'}`;
+      try {
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        const up = await store.api.upload(name, bytes, f.type || 'application/octet-stream');
+        if (!up?.path) { toast('这个内核不支持上传附件', 'warn'); return; }
+        const ref = { path: up.path, _name: name };
+        if (isImg) { ref.image = up.path; ref._thumb = URL.createObjectURL(f); }
+        S.refs.push(ref);
+        paintComposer();
+      } catch (e) { toast(`附件上传失败：${e.message}`, 'bad'); }
+    }
+    input.focus();
+  }
+  addBtn.onclick = () => fileIn.click();
+  fileIn.onchange = () => { const fs = [...fileIn.files]; fileIn.value = ''; attachFiles(fs); };
+  input.addEventListener('paste', (ev) => {
+    const files = [...(ev.clipboardData?.items || [])].filter((it) => it.kind === 'file').map((it) => it.getAsFile()).filter(Boolean);
+    if (!files.length) return;
+    ev.preventDefault();
+    attachFiles(files);
+  });
+  root.addEventListener('dragover', (ev) => { if ([...(ev.dataTransfer?.types || [])].includes('Files')) { ev.preventDefault(); compBox.classList.add('dropping'); } });
+  root.addEventListener('dragleave', (ev) => { if (!root.contains(ev.relatedTarget)) compBox.classList.remove('dropping'); });
+  root.addEventListener('drop', (ev) => { compBox.classList.remove('dropping'); if (ev.dataTransfer?.files?.length) { ev.preventDefault(); attachFiles(ev.dataTransfer.files); } });
+
+  async function send() {
+    if (S.sending) return; // one send at a time: a double Enter never posts the same draft twice
+    const draft = input.value;
+    const text = draft.trim();
+    if (!text && !S.refs.length) { input.focus(); return; }
+    const to = recipient();
+    if (!to || !store.seat(to)) return;
+    const sent = S.refs.slice();
+    const refs = sent.map(({ _thumb, _name, ...r }) => r);
+    S.sending = true; paintSendBtn();
+    try {
+      const r = await store.api.say({ to: [to], text, refs });
+      // only what was sent leaves the box: anything typed meanwhile stays
+      if (input.value === draft) input.value = '';
+      else if (input.value.startsWith(draft)) input.value = input.value.slice(draft.length).replace(/^\s+/, '');
+      S.refs = S.refs.filter((x) => !sent.includes(x));
+      autosize(); paintComposer();
+      const errs = (r.turns || []).filter((t) => t && t.error);
+      if (errs.length) toast(errs.map((t) => t.error).join('；'), 'warn');
+      stick(true);
+    } catch (err) { toast(`发送失败：${err.message}`, 'bad'); }
+    finally { S.sending = false; paintSendBtn(); }
+  }
+  sendBtn.onclick = () => {
+    if (sendBtn.classList.contains('stop-mode')) {
+      const id = recipient();
+      const t = store.topoSeat(id);
+      const tid = t?.running_turn || [...store.live.values()].find((L) => L.seat === id && BUSY.has(L.status))?.id;
+      ui.stopTurn(id, tid);
+      return;
+    }
+    send();
+  };
+  input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send(); } });
+  const autosize = () => { input.style.height = 'auto'; input.style.height = Math.min(160, Math.max(38, input.scrollHeight + 2)) + 'px'; };
+  input.addEventListener('input', () => { autosize(); paintSendBtn(); });
+
+  /* ---------------------------------------------------------------- scrolling: newest message always reachable */
+  // Only a person's own scrolling may unstick the view; reflow (fonts, images, the tray growing) never does.
+  function stick(force) { if (force) S.atBottom = true; scroll.scrollTop = scroll.scrollHeight; toBottom.hidden = true; }
+  let intent = 0;
+  for (const ev of ['wheel', 'pointerdown', 'keydown', 'touchstart']) scroll.addEventListener(ev, () => { intent = Date.now(); }, { passive: true });
+  scroll.addEventListener('scroll', rafThrottle(() => {
+    const near = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 24;
+    if (near) S.atBottom = true;
+    else if (Date.now() - intent < 1200) S.atBottom = false;
+    else if (S.atBottom) stick();
+    toBottom.hidden = S.atBottom;
+  }));
+  const ro = new ResizeObserver(() => { if (S.atBottom) stick(); });
+  ro.observe(scroll); ro.observe(flow); ro.observe(liveBox);
+
+  const all = () => { paintHead(); paintFlow(); paintLive(); paintTray(); paintComposer(); paintMode(); };
+  store.on('state', all);
+  store.on('entry', () => { paintFlow(); paintMode(); });
+  store.on('entries', () => { paintFlow(); paintMode(); });
+  store.on('live', rafThrottle(() => { paintLive(); paintHead(); paintSendBtn(); }));
+  all();
+  if (store.params?.get('view') === 'board') setMode('board');
+  return { paint: all, head };
+}

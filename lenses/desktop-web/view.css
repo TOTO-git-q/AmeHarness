@@ -1,0 +1,144 @@
+/* shared lens chrome (same block in every built-in lens) */
+.lt-root{position:absolute;inset:0;display:flex;flex-direction:column}
+.lt-bar{display:flex;align-items:center;gap:6px;height:36px;padding:0 8px;background:var(--hb-surface);border-bottom:1px solid var(--hb-border);white-space:nowrap;overflow:hidden;flex:none}
+.lt-btn{font:inherit;color:var(--hb-text);background:var(--hb-surface-2);border:1px solid var(--hb-border);border-radius:var(--hb-radius);height:24px;padding:0 8px;cursor:pointer}
+.lt-btn:hover:not(:disabled){border-color:var(--hb-accent)} .lt-btn.on{background:var(--hb-accent);border-color:var(--hb-accent);color:#fff} .lt-btn:disabled{opacity:.45;cursor:default}
+.lt-seg{display:inline-flex}.lt-seg .lt-btn{border-radius:0;margin-left:-1px}.lt-seg .lt-btn:first-child{border-radius:var(--hb-radius) 0 0 var(--hb-radius);margin-left:0}.lt-seg .lt-btn:last-child{border-radius:0 var(--hb-radius) var(--hb-radius) 0}
+.lt-sep{width:1px;height:18px;background:var(--hb-border);flex:none}
+.lt-title{font-weight:600;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.lt-muted{color:var(--hb-muted)} .lt-grow{flex:1}
+.lt-chg{display:inline-flex;gap:8px;font-weight:600}.lt-chg .a{color:var(--hb-added)}.lt-chg .c{color:var(--hb-changed)}.lt-chg .r{color:var(--hb-removed)}
+.lt-msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--hb-muted);text-align:center;padding:24px;white-space:pre-line}
+.lt-msg[hidden]{display:none}
+.lt-root:not([data-prev]) .prev-only,.lt-root:not([data-prev]) .cmp-only,.lt-root:not([data-cmp]) .cmp-only{display:none!important}
+.lt-root[data-nochg] .chg-only{display:none!important}
+.dw-res{color:var(--hb-changed);font-size:11px;border:1px solid var(--hb-changed);border-radius:9px;padding:0 6px;opacity:.9}
+.dw-res:empty{display:none}
+
+/* ---------- stage ---------- */
+.dw-stage{position:relative;flex:1;min-height:0;overflow:hidden;background:
+  radial-gradient(ellipse at 50% 35%, color-mix(in srgb, var(--hb-surface-2) 70%, transparent), transparent 70%), var(--hb-bg)}
+.dw-row{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:28px;padding:16px}
+.dw-scaler{position:relative;flex:none}
+.dw-machine{position:absolute;left:0;top:0;transform-origin:0 0;display:flex;flex-direction:column;align-items:center}
+.dw-label{position:absolute;top:-30px;left:0;right:0;text-align:center;font:600 22px var(--hb-font);color:var(--hb-muted);letter-spacing:1px;display:none}
+[data-cmp="side"] .dw-label{display:block}
+
+.dw-bezel{position:relative}
+.dw-screen{position:relative;display:flex;flex-direction:column;overflow:hidden}
+.dw-window{display:flex;flex-direction:column;flex:none}
+.dw-viewport{position:relative;overflow:hidden;background:#fff;flex:none}
+.dw-frames,.dw-frames iframe,.dw-frame{position:absolute;inset:0;width:100%;height:100%;border:0}
+.dw-frame{background:#fff}
+.dw-frame.next{visibility:hidden}
+.dw-frame iframe{display:block;background:#fff}
+.dw-frame.prevf{z-index:0} .dw-frame.cur{z-index:1}
+.dw-boxes,.dw-pins{position:absolute;inset:0;pointer-events:none;z-index:5}
+.dw-pins .hb-pin{pointer-events:auto;width:30px;height:30px;margin:-30px 0 0 -15px}
+.dw-pins .hb-pin>span{font-size:16px;line-height:30px}
+.dw-pins .dw-prect{position:absolute;border:3px solid var(--hb-pin);background:rgba(255,77,94,.08)}
+.dw-capture{position:absolute;inset:0;z-index:4;display:none;cursor:crosshair}
+:root[data-annotate] .dw-capture{display:block}
+.dw-rubber{position:absolute;border:3px dashed var(--hb-pin);background:rgba(255,77,94,.12);display:none;z-index:6;pointer-events:none}
+.dw-box{position:absolute;border:3px solid;border-radius:3px;box-sizing:border-box}
+.dw-box.a{border-color:#2fbf71;background:rgba(47,191,113,.10)}
+.dw-box.c{border-color:#f2b93b;background:rgba(242,185,59,.10)}
+.dw-box>em{position:absolute;top:-3px;right:-3px;font:700 12px/18px var(--hb-font);color:#fff;padding:0 6px;border-radius:0 3px 0 6px;font-style:normal;white-space:nowrap;opacity:.95}
+.dw-box.small>em{display:none}
+.dw-box.a>em{background:#2fbf71}.dw-box.c>em{background:#d99a1a}
+.dw-box.cur{box-shadow:0 0 0 4px rgba(110,168,254,.85)}
+.dw-box.flash{animation:dw-flash 1.4s ease-out}
+@keyframes dw-flash{0%,50%{box-shadow:0 0 0 8px rgba(110,168,254,.9)}100%{box-shadow:0 0 0 0 transparent}}
+.dw-hlbox{position:absolute;border:3px solid var(--hb-accent);border-radius:3px;animation:dw-flash 1.4s ease-out forwards}
+.dw-split{position:absolute;top:0;bottom:0;width:0;z-index:7;display:none}
+[data-cmp="slider"] .dw-split{display:block}
+.dw-split::before{content:"";position:absolute;top:0;bottom:0;left:-2px;width:4px;background:var(--hb-accent)}
+.dw-split i{position:absolute;top:50%;left:-22px;width:44px;height:44px;margin-top:-22px;border-radius:50%;background:var(--hb-accent);cursor:ew-resize;box-shadow:0 2px 10px rgba(0,0,0,.5);pointer-events:auto}
+.dw-split i::before{content:"◀▶";position:absolute;inset:0;color:#fff;font:14px/44px var(--hb-font);text-align:center}
+.dw-split::after{content:"上一版 ｜ 当前";position:absolute;top:10px;left:-60px;width:120px;text-align:center;font:700 13px/22px var(--hb-font);color:#fff;background:rgba(0,0,0,.55);border-radius:11px}
+
+.dw-status,.dw-home,.dw-toolbar,.dw-taskbar,.dw-stand{flex:none}
+/* compact chrome: thin margin and no desk stand, so the screen itself gets the stage's width */
+:root[data-chrome="compact"] .dw-row{padding:6px}
+:root[data-chrome="compact"] .dw-stand{display:none!important}
+.dw-status,.dw-home{display:none}
+
+/* ===== desktop ===== */
+[data-device="desktop"] .dw-bezel{padding:22px 22px 30px;border-radius:14px}
+[data-device="desktop"] .dw-stand{width:280px;height:70px}
+[data-device="desktop"] .dw-titlebar{display:flex;align-items:center;gap:8px}
+[data-device="desktop"] .dw-taskbar{display:flex;align-items:center;gap:8px}
+
+/* retro desktop: beige CRT bezel, Win9x window with an address bar, grey taskbar */
+[data-shell="retro"][data-device="desktop"] .dw-bezel{background:linear-gradient(#e4ddcd,#cfc6b2);box-shadow:inset 0 0 0 2px #f4efe3,inset 0 -3px 0 #a89f8a,0 14px 40px rgba(0,0,0,.55)}
+[data-shell="retro"][data-device="desktop"] .dw-bezel::after{content:"● HB-98";position:absolute;right:30px;bottom:6px;font:700 13px var(--hb-font);color:#8b8372;letter-spacing:2px}
+[data-shell="retro"][data-device="desktop"] .dw-screen{border:3px solid #6f6a5e;border-color:#6f6a5e #f2ecdf #f2ecdf #6f6a5e;background:#008080;padding:10px 10px 0}
+[data-shell="retro"][data-device="desktop"] .dw-stand{background:linear-gradient(#d3cab6,#b9b09b);clip-path:polygon(28% 0,72% 0,100% 100%,0 100%);box-shadow:0 10px 20px rgba(0,0,0,.4)}
+[data-shell="retro"] .dw-window{background:#c0c0c0;border:2px solid;border-color:#fff #000 #000 #fff;box-shadow:inset -1px -1px 0 #808080,inset 1px 1px 0 #dfdfdf;padding:3px}
+[data-shell="retro"] .dw-titlebar{height:30px;padding:0 4px 0 6px;background:linear-gradient(90deg,#000080,#1084d0);color:#fff;font:700 15px/30px "Microsoft YaHei UI",Tahoma,sans-serif}
+[data-shell="retro"] .dw-appicon{width:18px;height:18px;background:linear-gradient(135deg,#ffe58a,#e7a400);border:1px solid #6a4c00}
+[data-shell="retro"] .dw-wtitle{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+[data-shell="retro"] .dw-wbtns{display:flex;gap:3px}
+[data-shell="retro"] .dw-wbtns b{width:24px;height:21px;background:#c0c0c0;color:#000;font:700 13px/18px Tahoma,sans-serif;text-align:center;border:2px solid;border-color:#fff #000 #000 #fff}
+[data-shell="retro"] .dw-wbtns .max{margin-right:3px}
+[data-shell="retro"] .dw-toolbar{display:flex;align-items:center;gap:10px;height:34px;padding:0 6px;font:14px "Microsoft YaHei UI",Tahoma,sans-serif;color:#000}
+[data-shell="retro"] .dw-nav{color:#555;letter-spacing:6px}
+[data-shell="retro"] .dw-addr{flex:1;display:flex;align-items:center;gap:6px;height:24px;padding:0 6px;background:#fff;border:2px solid;border-color:#808080 #fff #fff #808080;overflow:hidden;white-space:nowrap}
+[data-shell="retro"] .dw-addr i{font-style:normal;font-size:12px}
+[data-shell="retro"] .dw-addr::before{content:"地址(D)";color:#000;margin-right:4px}
+[data-shell="retro"] .dw-viewport{border:2px solid;border-color:#808080 #fff #fff #808080}
+[data-shell="retro"] .dw-taskbar{height:40px;margin:0 -10px;padding:0 4px;background:#c0c0c0;border-top:2px solid #fff;font:14px "Microsoft YaHei UI",Tahoma,sans-serif;color:#000}
+[data-shell="retro"] .dw-start{font-weight:700;padding:3px 12px;border:2px solid;border-color:#fff #000 #000 #fff}
+[data-shell="retro"] .dw-start::before{content:"⊞ "}
+[data-shell="retro"] .dw-task{min-width:240px;max-width:420px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;padding:3px 10px;border:2px solid;border-color:#000 #fff #fff #000;background:#d8d8d8;font-weight:700}
+[data-shell="retro"] .dw-tray{margin-left:auto;padding:3px 12px;border:1px solid;border-color:#808080 #fff #fff #808080}
+
+/* modern desktop: slim dark bezel, rounded window with tab strip, translucent centred taskbar */
+[data-shell="modern"][data-device="desktop"] .dw-bezel{background:#0d0f13;padding:16px 16px 26px;border-radius:18px;box-shadow:0 0 0 1px #2b2f38,0 18px 50px rgba(0,0,0,.55)}
+[data-shell="modern"][data-device="desktop"] .dw-screen{background:linear-gradient(135deg,#1e3c72 0%,#2a5298 40%,#6a3093 100%);padding:14px 14px 0;border-radius:4px}
+[data-shell="modern"][data-device="desktop"] .dw-stand{background:linear-gradient(90deg,#9aa0aa,#d9dde3 50%,#9aa0aa);clip-path:polygon(40% 0,60% 0,64% 80%,100% 88%,100% 100%,0 100%,0 88%,36% 80%);height:80px}
+[data-shell="modern"] .dw-window{background:#f3f4f6;border-radius:10px 10px 0 0;overflow:hidden;box-shadow:0 10px 40px rgba(0,0,0,.45)}
+[data-shell="modern"] .dw-titlebar{height:38px;padding:0 0 0 12px;background:#dfe3ea;color:#1d2330;font:13px/38px "Segoe UI","Microsoft YaHei UI",sans-serif}
+[data-shell="modern"] .dw-appicon{width:14px;height:14px;border-radius:50%;background:conic-gradient(#4285f4 0 33%,#34a853 0 66%,#fbbc05 0)}
+[data-shell="modern"] .dw-wtitle{align-self:flex-end;height:32px;line-height:32px;padding:0 14px;max-width:320px;background:#f3f4f6;border-radius:8px 8px 0 0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin-right:auto}
+[data-shell="modern"] .dw-wbtns{display:flex;height:100%}
+[data-shell="modern"] .dw-wbtns b{width:46px;text-align:center;font:400 15px/38px "Segoe UI",sans-serif;color:#333}
+[data-shell="modern"] .dw-wbtns .close:hover{background:#e81123;color:#fff}
+[data-shell="modern"] .dw-toolbar{display:flex;align-items:center;gap:12px;height:40px;padding:0 12px;font:14px "Segoe UI","Microsoft YaHei UI",sans-serif;color:#444}
+[data-shell="modern"] .dw-nav{color:#666;letter-spacing:8px}
+[data-shell="modern"] .dw-addr{flex:1;display:flex;align-items:center;gap:8px;height:30px;padding:0 14px;background:#fff;border-radius:15px;box-shadow:inset 0 0 0 1px #d6dae1;overflow:hidden;white-space:nowrap;color:#333}
+[data-shell="modern"] .dw-addr i{font-style:normal;font-size:12px;opacity:.7}
+[data-shell="modern"] .dw-taskbar{justify-content:center;height:52px;margin:0 -14px;background:rgba(20,24,33,.72);backdrop-filter:blur(10px);color:#fff;font:14px "Segoe UI","Microsoft YaHei UI",sans-serif;position:relative}
+[data-shell="modern"] .dw-start{width:34px;height:34px;border-radius:6px;font-size:0;background:linear-gradient(135deg,#4cc2ff,#0078d4);clip-path:polygon(0 0,47% 0,47% 47%,0 47%,0 53%,47% 53%,47% 100%,0 100%,0 53%,53% 53%,53% 100%,100% 100%,100% 53%,53% 53%,53% 47%,100% 47%,100% 0,53% 0,53% 47%,0 47%)}
+[data-shell="modern"] .dw-task{padding:0 14px;height:38px;line-height:38px;border-radius:6px;background:rgba(255,255,255,.12);border-bottom:3px solid #4cc2ff;max-width:300px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+[data-shell="modern"] .dw-tray{position:absolute;right:14px;top:0;line-height:52px;font-size:13px}
+
+/* ===== tablet / mobile ===== */
+[data-device="tablet"] .dw-titlebar,[data-device="mobile"] .dw-titlebar,[data-device="tablet"] .dw-taskbar,[data-device="mobile"] .dw-taskbar,
+[data-device="tablet"] .dw-stand,[data-device="mobile"] .dw-stand{display:none}
+[data-device="tablet"] .dw-status,[data-device="mobile"] .dw-status{display:flex;align-items:center;justify-content:space-between;padding:0 26px;height:40px;font:600 17px "Segoe UI","Microsoft YaHei UI",sans-serif}
+[data-device="tablet"] .dw-home,[data-device="mobile"] .dw-home{display:block;height:34px;position:relative}
+[data-device="tablet"] .dw-home::after,[data-device="mobile"] .dw-home::after{content:"";position:absolute;left:50%;top:14px;width:150px;margin-left:-75px;height:6px;border-radius:3px}
+[data-device="tablet"] .dw-toolbar,[data-device="mobile"] .dw-toolbar{display:flex;align-items:center;gap:8px;height:46px;padding:0 16px;font:15px "Segoe UI","Microsoft YaHei UI",sans-serif}
+[data-device="tablet"] .dw-nav,[data-device="mobile"] .dw-nav{display:none}
+[data-device="tablet"] .dw-addr,[data-device="mobile"] .dw-addr{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;height:32px;border-radius:10px;overflow:hidden;white-space:nowrap;padding:0 12px}
+[data-device="tablet"] .dw-addr i,[data-device="mobile"] .dw-addr i{font-style:normal;font-size:12px}
+[data-device="tablet"] .dw-bezel{padding:30px;border-radius:44px}
+[data-device="mobile"] .dw-bezel{padding:16px;border-radius:58px}
+[data-device="mobile"] .dw-screen{border-radius:44px}
+[data-device="tablet"] .dw-screen{border-radius:18px}
+.dw-notch{display:none}
+[data-device="mobile"] .dw-notch{display:block;width:120px;height:32px;border-radius:16px;background:#000}
+[data-device="mobile"] .dw-status{height:52px;padding:0 34px}
+/* modern devices: black glass */
+[data-shell="modern"][data-device="tablet"] .dw-bezel,[data-shell="modern"][data-device="mobile"] .dw-bezel{background:#0b0c0f;box-shadow:0 0 0 3px #3a3e46,0 0 0 5px #15171c,0 18px 50px rgba(0,0,0,.6)}
+[data-shell="modern"][data-device="tablet"] .dw-screen,[data-shell="modern"][data-device="mobile"] .dw-screen{background:#f6f7f9;color:#111}
+[data-shell="modern"] .dw-home::after{background:#111}
+[data-shell="modern"][data-device="tablet"] .dw-addr,[data-shell="modern"][data-device="mobile"] .dw-addr{background:#e9ebef;color:#333}
+/* retro devices: grey plastic PDA with an LCD-ish status strip */
+[data-shell="retro"][data-device="tablet"] .dw-bezel,[data-shell="retro"][data-device="mobile"] .dw-bezel{background:linear-gradient(#bcbcbc,#9a9a9a);box-shadow:inset 0 0 0 3px #d9d9d9,inset 0 -4px 0 #6f6f6f,0 16px 40px rgba(0,0,0,.55)}
+[data-shell="retro"][data-device="tablet"] .dw-screen,[data-shell="retro"][data-device="mobile"] .dw-screen{background:#c0c0c0;border:4px solid;border-color:#5f5f5f #e8e8e8 #e8e8e8 #5f5f5f;border-radius:6px}
+[data-shell="retro"] .dw-status{background:#9bbc0f;color:#0f380f;font-family:Consolas,monospace!important}
+[data-shell="retro"] .dw-notch{background:#0f380f!important;height:8px!important;width:60px!important;border-radius:2px!important}
+[data-shell="retro"] .dw-home::after{background:#6f6f6f}
+[data-shell="retro"][data-device="tablet"] .dw-addr,[data-shell="retro"][data-device="mobile"] .dw-addr{background:#fff;border:2px solid;border-color:#808080 #fff #fff #808080;border-radius:0;color:#000}

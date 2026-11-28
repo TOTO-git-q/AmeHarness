@@ -1,0 +1,378 @@
+/* ngo.css — NEEDY GIRL OVERDOSE (Windose 20 / JINE / Poketter) look for the web. One file, no build step.
+   Put class="ngo" on <body> (or any root), plus ngo-desktop for wallpaper and ngo-cursors for pixel pointers.
+   Authentic Windose 20 chrome: 4px mint-cyan outer bezel (#90f4e4) + 2px solid purple (#4d23cf) inner frames +
+   solid lavender-pink titlebar (#f0d1f1) + Win95 3D bevel pastel buttons (#f7e1fb) + purple hard offset shadows. */
+
+@font-face { font-family: 'Zpix'; src: url('fonts/zpix.woff2') format('woff2'); font-weight: 400; font-display: swap; }
+@font-face { font-family: 'Zpix'; src: url('fonts/zpix.woff2') format('woff2'); font-weight: 700; font-display: swap; }
+@font-face { font-family: 'PixelM'; src: url('fonts/PixelMplus12-Regular.woff2') format('woff2'); font-weight: 400; font-display: swap; }
+@font-face { font-family: 'PixelM'; src: url('fonts/PixelMplus12-Bold.woff2') format('woff2'); font-weight: 700; font-display: swap; }
+@font-face { font-family: 'PixelM Fallback'; src: local('Microsoft YaHei UI'), local('Microsoft YaHei'), local('PingFang SC'), local('Noto Sans CJK SC');
+  size-adjust: 100%; ascent-override: 88%; descent-override: 12%; line-gap-override: 0%; }
+
+.ngo {
+  /* colour — measured from the unpacked Windose 20 sprites and prefabs */
+  --ngo-ink-purple: #4d23cf;   /* lines, UI text, primary / selected fill */
+  --ngo-ink-purple-d: #3a17a8; /* darker purple accent */
+  --ngo-ink: #2a1f5e;          /* long-form reading text */
+  --ngo-muted: #6f6290;        /* secondary lavender text */
+  --ngo-gray: #888888;         /* Poketter timestamps, /100 caps, muted */
+  --ngo-desktop: #f9e3ff;      /* Windose desktop wallpaper base (FHDbg) */
+  --ngo-desktop-cloud: #f8ebff;/* desktop pixel-cloud fill */
+  --ngo-title-a: #f0d1f1;      /* solid titlebar lavender-pink, tooltip fill */
+  --ngo-title-b: #f7c9ec;      /* legacy pale pink accent */
+  --ngo-body: #fff8ff;         /* window body */
+  --ngo-dialog: #fdf1ff;       /* dialog / TaskManager surface */
+  --ngo-paper: #ffffff;        /* inputs, Poketter feed, white cards */
+  --ngo-rail: #f7e1fb;         /* Win95 buttons, taskbar, start menu, rail */
+  --ngo-panel: #efe6ff;        /* pale hover / skeleton block */
+  --ngo-line-soft: #d8c9ec;    /* thin separators */
+  --ngo-bevel-hi: #fdf2fe;     /* Win95 button top/left highlight */
+  --ngo-bevel-lo: #815cdd;     /* Win95 button bottom/right purple shadow */
+  --ngo-bevel-dark: #160a3c;   /* selected/primary button deep shadow */
+  --ngo-inactive: #e3e3e3;     /* inactive window bezel & titlebar */
+  --ngo-disabled-bg: #f2ecf3;  /* disabled button fill */
+  --ngo-disabled-lo: #e2d8f0;  /* disabled button shadow */
+  --ngo-disabled-hi: #fbf5fb;  /* disabled button highlight */
+  --ngo-cyan: #90f4e4;         /* active window outer bezel */
+  --ngo-cyan-d: #6fd8dd;       /* pressed cyan accent */
+  --ngo-ice: #cdecfd;          /* Ame JINE bubble, toast notice, sticky note */
+  --ngo-jine-green: #4cf653;   /* Pi JINE reply bubble */
+  --ngo-orchid: #eaa0e8;       /* window footer pill, hitokoto, scrollbar thumb */
+  --ngo-pink: #ff7fc4;         /* bright pink accent */
+  --ngo-pink-d: #e84fa8;       /* focus outline */
+  --ngo-rose: #e992c9;         /* Poketter fav heart */
+  --ngo-sky: #ee98ee;          /* JINE sky backdrop (JINEBG) */
+  --ngo-jine-tray: rgba(171, 158, 216, .5); /* JINE bottom reply tray (Pihenji) */
+  --ngo-stat-blue: #5bb4e2;    /* TaskManager goal banner & 30-block graph bars */
+  --ngo-link-blue: #527ce7;    /* Poketter @handle & links */
+  --ngo-graph-track: #ddbfee;  /* TaskManager graph track */
+  --ngo-danger: #e75252;       /* alert heading, danger button */
+  --ngo-amber: #e0a530;        /* warning accent */
+  --ngo-rust: #b0563a;         /* legacy rust accent */
+  --ngo-ok: #48b75d;           /* positive status, Poketter RT */
+  --ngo-mark: #fffb83;         /* lemon yellow highlight & ! badge */
+  --ngo-on-dark: #ffffff;
+  --ngo-hover: rgba(77, 35, 207, .10);
+  --ngo-scrim: rgba(20, 10, 40, .45);
+  /* line, shadow, spacing */
+  --ngo-bw: 2px;
+  --ngo-shadow: 4px 4px 0 rgba(77, 35, 207, .5);
+  --ngo-shadow-sm: 3px 3px 0 rgba(77, 35, 207, .4);
+  --ngo-gap-1: 4px; --ngo-gap-2: 8px; --ngo-gap-3: 12px; --ngo-gap-4: 16px; --ngo-gap-5: 24px;
+  --ngo-control-h: 30px;
+  --ngo-titlebar-h: 30px;
+  /* type: Zpix (with PixelM fallback) for pixel UI; text font for long reading */
+  --ngo-font-pixel: 'Zpix', 'PixelM', 'PixelM Fallback', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif;
+  --ngo-font-text: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif;
+  --ngo-fs-ui: 12px; --ngo-fs-text: 14px; --ngo-fs-title: 16px;
+
+  background: var(--ngo-body); color: var(--ngo-ink-purple); font: var(--ngo-fs-ui)/1.5 var(--ngo-font-pixel); font-synthesis: none;
+}
+.ngo *, .ngo *::before, .ngo *::after { box-sizing: border-box; }
+.ngo img { image-rendering: pixelated; }
+.ngo :focus-visible { outline: var(--ngo-bw) dotted var(--ngo-ink-purple); outline-offset: 1px; }
+.ngo ::-webkit-scrollbar { width: 12px; height: 12px; }
+.ngo ::-webkit-scrollbar-track { background: var(--ngo-body); border-left: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.ngo ::-webkit-scrollbar-thumb { background: var(--ngo-orchid); border: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.ngo ::-webkit-scrollbar-thumb:hover { background: var(--ngo-ink-purple); }
+
+/* ---- optional pixel cursors ---- */
+.ngo-cursors { cursor: url('cursors/arrow.png') 5 1, default; }
+.ngo-cursors :where(a, button, summary, label[for], [role="button"], .ngo-row) { cursor: url('cursors/hand.png') 13 1, pointer; }
+.ngo-cursors :where(input, textarea, select) { cursor: url('cursors/ibeam.png') 16 16, text; }
+.ngo-cursors :where(:disabled) { cursor: url('cursors/not-allowed.png') 16 16, not-allowed; }
+
+/* ---- desktop: the Windose pixel-cloud wallpaper everything sits on ---- */
+.ngo-desktop { background: var(--ngo-desktop) url('img/desktop-tile.png') 0 0 / 72px 72px repeat; image-rendering: pixelated; }
+.ngo-desktop.sky { background: var(--ngo-sky) url('img/JINEBG.png') center top / 532px 776px repeat; image-rendering: pixelated; }
+
+/* ---- window: 4px mint-cyan outer bezel, 2px purple frames, solid #f0d1f1 titlebar, bottom-left ornament ---- */
+.ngo-window { position: relative; display: flex; flex-direction: column; gap: 4px; padding: 4px 4px 16px 4px;
+  background: var(--ngo-cyan); border: var(--ngo-bw) solid var(--ngo-ink-purple); box-shadow: var(--ngo-shadow); }
+.ngo-window::after { content: ''; position: absolute; left: 4px; bottom: 0; width: 61px; height: 9px;
+  background: url('img/win-foot.png') 0 0 / 61px 9px no-repeat; image-rendering: pixelated; pointer-events: none; }
+.ngo-window.inactive { background: var(--ngo-inactive); box-shadow: none; }
+.ngo-titlebar { flex: none; display: flex; align-items: center; gap: 6px; height: var(--ngo-titlebar-h); padding: 0 4px 0 6px;
+  background: var(--ngo-title-a); border: var(--ngo-bw) solid var(--ngo-ink-purple); user-select: none; }
+.ngo-window.inactive > .ngo-titlebar { background: var(--ngo-inactive); }
+.ngo-titlebar > img { width: 18px; height: 18px; }
+.ngo-titlebar > .ngo-title { font-size: var(--ngo-fs-title); font-weight: 400; line-height: 1; color: var(--ngo-ink-purple); }
+.ngo-winbtns { margin-left: auto; display: flex; gap: 3px; }
+.ngo-winbtn { position: relative; display: grid; place-items: center; width: 20px; height: 20px; padding: 0;
+  border: var(--ngo-bw) solid var(--ngo-ink-purple); background: transparent; color: var(--ngo-ink-purple);
+  font: 400 12px/1 var(--ngo-font-pixel); cursor: pointer; }
+.ngo-winbtn:hover { background: var(--ngo-rail); }
+.ngo-winbtn:active { background: var(--ngo-ink-purple); color: var(--ngo-on-dark); }
+.ngo-winbtn.min, .ngo-winbtn.max, .ngo-winbtn.close { font-size: 0; color: transparent; }
+.ngo-winbtn.min::before, .ngo-winbtn.max::before, .ngo-winbtn.close::before { content: ''; width: 16px; height: 16px; image-rendering: pixelated; background-size: 16px 16px; background-repeat: no-repeat; }
+.ngo-winbtn.min::before { background-image: url('img/win-min.png'); }
+.ngo-winbtn.max::before { background-image: url('img/win-max.png'); }
+.ngo-winbtn.close::before { background-image: url('img/win-close.png'); }
+.ngo-winbtn.min:active::before, .ngo-winbtn.max:active::before, .ngo-winbtn.close:active::before { filter: brightness(0) invert(1); }
+.ngo-window > :not(.ngo-titlebar):not(script):not(style) { border: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-body); }
+.ngo-window-body { flex: 1; min-height: 0; padding: var(--ngo-gap-4); overflow: auto; }
+.ngo-window-body.flush { padding: 0; display: flex; overflow: hidden; }
+.ngo-window-body.dialog { background: var(--ngo-dialog); }
+
+/* ---- buttons: Win95 pastel lavender-pink 3D bevel, dotted focus on hover, solid purple = primary/selected ---- */
+.ngo-btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--ngo-gap-1); min-height: var(--ngo-control-h); padding: 2px 12px;
+  border: var(--ngo-bw) solid; border-color: var(--ngo-bevel-hi) var(--ngo-bevel-lo) var(--ngo-bevel-lo) var(--ngo-bevel-hi);
+  background: var(--ngo-rail); color: var(--ngo-ink-purple);
+  font: 400 var(--ngo-fs-ui)/1.3 var(--ngo-font-pixel); white-space: nowrap; cursor: pointer; }
+.ngo-btn:hover:not(:disabled) { outline: var(--ngo-bw) dotted var(--ngo-ink-purple); outline-offset: -5px; }
+.ngo-btn:active:not(:disabled), .ngo-btn[aria-pressed="true"], .ngo-btn[aria-selected="true"] {
+  border-color: var(--ngo-bevel-lo) var(--ngo-bevel-hi) var(--ngo-bevel-hi) var(--ngo-bevel-lo); padding: 3px 11px 1px 13px; }
+.ngo-btn.primary { background: var(--ngo-ink-purple); color: var(--ngo-on-dark);
+  border-color: var(--ngo-paper) var(--ngo-bevel-dark) var(--ngo-bevel-dark) var(--ngo-paper); }
+.ngo-btn.primary:hover:not(:disabled) { outline-color: var(--ngo-on-dark); }
+.ngo-btn.primary:active:not(:disabled) { border-color: var(--ngo-bevel-dark) var(--ngo-paper) var(--ngo-paper) var(--ngo-bevel-dark); }
+.ngo-btn.dashed { border: var(--ngo-bw) dashed var(--ngo-ink-purple); background: none; }
+.ngo-btn.dashed:hover:not(:disabled) { background: var(--ngo-panel); outline: none; }
+.ngo-btn.danger { color: var(--ngo-danger); border-color: var(--ngo-bevel-hi) var(--ngo-danger) var(--ngo-danger) var(--ngo-bevel-hi); }
+.ngo-btn.danger:hover:not(:disabled) { outline-color: var(--ngo-danger); }
+.ngo-btn.text { border-color: transparent; background: none; text-decoration: underline; text-underline-offset: 3px; }
+.ngo-btn.text:hover:not(:disabled) { outline: none; background: var(--ngo-hover); }
+.ngo-btn:disabled { background: var(--ngo-disabled-bg); color: var(--ngo-gray);
+  border-color: var(--ngo-disabled-lo) var(--ngo-disabled-hi) var(--ngo-disabled-hi) var(--ngo-disabled-lo); cursor: default; }
+.ngo-btn.lg { min-height: 40px; padding: 0 24px; font-size: 16px; }
+
+/* ---- fields ---- */
+.ngo-input, .ngo-select, .ngo-textarea { min-height: var(--ngo-control-h); max-width: 100%; padding: 3px 8px;
+  border: var(--ngo-bw) solid; border-color: var(--ngo-bevel-lo) var(--ngo-bevel-hi) var(--ngo-bevel-hi) var(--ngo-bevel-lo);
+  outline: 1px solid var(--ngo-ink-purple); background: var(--ngo-paper); color: var(--ngo-ink-purple); font: var(--ngo-fs-ui)/1.5 var(--ngo-font-pixel); }
+.ngo-textarea { line-height: 1.6; resize: vertical; }
+.ngo-input:disabled, .ngo-select:disabled, .ngo-textarea:disabled { background: var(--ngo-disabled-bg); color: var(--ngo-gray); }
+.ngo ::placeholder { color: var(--ngo-gray); opacity: 1; }
+.ngo-label { display: block; margin-bottom: 3px; font-weight: 700; color: var(--ngo-ink-purple); }
+.ngo input[type="checkbox"], .ngo input[type="radio"], .ngo input[type="range"], .ngo progress { accent-color: var(--ngo-ink-purple); }
+.ngo-switch { appearance: none; position: relative; flex: none; width: 32px; height: 18px; margin: 0; border: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-line-soft); cursor: pointer; }
+.ngo-switch::after { content: ''; position: absolute; top: 1px; left: 1px; width: 12px; height: 12px; background: var(--ngo-on-dark); border: 1px solid var(--ngo-ink-purple); transition: left .15s steps(3); }
+.ngo-switch:checked { background: var(--ngo-ink-purple); }
+.ngo-switch:checked::after { left: 15px; }
+.ngo-progress { height: 14px; padding: 1px; border: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-graph-track); }
+.ngo-progress > i { display: block; height: 100%; background: var(--ngo-stat-blue); }
+
+/* ---- navigation ---- */
+.ngo-tabs { display: flex; align-items: flex-end; gap: var(--ngo-gap-1); background: var(--ngo-title-a); border-bottom: var(--ngo-bw) solid var(--ngo-ink-purple); padding: 6px var(--ngo-gap-2) 0; }
+.ngo-tab { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 var(--ngo-gap-3);
+  border: var(--ngo-bw) solid var(--ngo-ink-purple); border-bottom: 0;
+  background: var(--ngo-rail); color: var(--ngo-ink-purple); font: 400 var(--ngo-fs-ui)/1 var(--ngo-font-pixel); cursor: pointer; }
+.ngo-tab:hover { background: var(--ngo-panel); }
+.ngo-tab.active, .ngo-tab[aria-selected="true"] { background: var(--ngo-ink-purple); color: var(--ngo-on-dark); }
+.ngo-tab img { width: 18px; height: 18px; }
+.ngo-rail { display: flex; flex-direction: column; gap: var(--ngo-gap-1); width: 78px; padding: var(--ngo-gap-2) 6px; background: var(--ngo-rail); border-right: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.ngo-rail-btn { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-height: 54px; padding: 4px 0;
+  border: var(--ngo-bw) solid transparent; background: none; color: var(--ngo-ink-purple); font: 400 var(--ngo-fs-ui)/1.2 var(--ngo-font-pixel); cursor: pointer; }
+.ngo-rail-btn img { width: 24px; height: 24px; opacity: .78; }
+.ngo-rail-btn:hover { background: var(--ngo-hover); }
+.ngo-rail-btn.active { background: var(--ngo-body); border-color: var(--ngo-bevel-lo) var(--ngo-bevel-hi) var(--ngo-bevel-hi) var(--ngo-bevel-lo); font-weight: 700; }
+.ngo-rail-btn.active img, .ngo-rail-btn:hover img { opacity: 1; }
+.ngo-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ngo-gap-2) var(--ngo-gap-3); min-height: 46px; padding: var(--ngo-gap-2) var(--ngo-gap-4);
+  background: var(--ngo-rail); border-bottom: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.ngo-seg { display: inline-flex; border: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-rail); }
+.ngo-seg > button { min-height: 26px; padding: 0 10px; border: 0; border-right: 1px solid var(--ngo-bevel-lo); background: none; color: var(--ngo-ink-purple); font: inherit; cursor: pointer; }
+.ngo-seg > button:last-child { border-right: 0; }
+.ngo-seg > button[aria-checked="true"] { background: var(--ngo-ink-purple); color: var(--ngo-on-dark); }
+
+/* ---- content blocks ---- */
+.ngo-card { background: var(--ngo-paper); border: var(--ngo-bw) solid var(--ngo-ink-purple); padding: var(--ngo-gap-3); }
+.ngo-card.raised { box-shadow: var(--ngo-shadow-sm); }
+.ngo-card.dashed { border-style: dashed; background: none; }
+.ngo-h { margin: 0 0 var(--ngo-gap-2); padding-bottom: 4px; border-bottom: var(--ngo-bw) solid var(--ngo-ink-purple); color: var(--ngo-ink-purple); font: 700 14px/1.4 var(--ngo-font-pixel); }
+.ngo-list { border-top: 1px solid var(--ngo-line-soft); }
+.ngo-row { display: flex; align-items: center; gap: var(--ngo-gap-3); min-height: 44px; padding: 6px var(--ngo-gap-3); border-bottom: 1px solid var(--ngo-line-soft); cursor: pointer; }
+.ngo-row:hover { background: var(--ngo-hover); }
+.ngo-row.selected, .ngo-row[aria-current="true"] { background: var(--ngo-ink-purple); color: var(--ngo-on-dark); }
+.ngo-row.selected .ngo-muted, .ngo-row[aria-current="true"] .ngo-muted { color: var(--ngo-rail); }
+.ngo-tag { display: inline-flex; align-items: center; min-height: 20px; padding: 0 6px; border: 1px solid var(--ngo-ink-purple); background: var(--ngo-paper); color: var(--ngo-ink-purple); font-size: var(--ngo-fs-ui); }
+.ngo-tag.solid { background: var(--ngo-ink-purple); color: var(--ngo-on-dark); }
+.ngo-tag.ok { border-color: var(--ngo-ok); color: var(--ngo-ok); }
+.ngo-tag.bad { border-color: var(--ngo-danger); color: var(--ngo-danger); }
+.ngo-text { font: var(--ngo-fs-text)/1.7 var(--ngo-font-text); color: var(--ngo-ink); }
+.ngo-muted { color: var(--ngo-muted); }   /* secondary text: never lighter than this on a pale surface */
+.ngo-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--ngo-gap-3); min-height: 200px; }
+.ngo-empty > img { width: 48px; height: 48px; opacity: .85; }
+/* loading: pale blocks in the shape of the content. No spinner, no words. */
+.ngo-skeleton { min-height: 44px; border-bottom: 1px solid var(--ngo-line-soft); background: linear-gradient(var(--ngo-panel), var(--ngo-panel)) 12px 16px / 60% 12px no-repeat; }
+
+/* ---- floating things: tuuti notice, tooltip_balloon, window_sticky, dialog ---- */
+.ngo-box { background: var(--ngo-dialog); border: var(--ngo-bw) solid var(--ngo-ink-purple); box-shadow: var(--ngo-shadow-sm); padding: var(--ngo-gap-3); }
+.ngo dialog, dialog.ngo-dialog { margin: auto; max-width: calc(100vw - 32px); border: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-dialog); color: var(--ngo-ink-purple); box-shadow: var(--ngo-shadow); padding: var(--ngo-gap-4); }
+.ngo dialog::backdrop, dialog.ngo-dialog::backdrop { background: var(--ngo-scrim); }
+.ngo-alert-title { margin: 0 0 var(--ngo-gap-2); color: var(--ngo-danger); font: 400 20px/1.3 var(--ngo-font-pixel); text-align: center; }
+.ngo-toast { display: inline-flex; align-items: center; gap: var(--ngo-gap-2); max-width: min(560px, calc(100vw - 32px)); padding: var(--ngo-gap-2) var(--ngo-gap-3);
+  background: var(--ngo-ice); color: var(--ngo-ink-purple); border: var(--ngo-bw) solid var(--ngo-ink-purple);
+  box-shadow: 3px 3px 0 var(--ngo-ink-purple); font-size: 16px; }
+.ngo-toast.solid { background: var(--ngo-ink-purple); color: var(--ngo-on-dark); border-color: var(--ngo-ink-purple-d); box-shadow: var(--ngo-shadow); }
+.ngo-tooltip { position: relative; display: inline-block; max-width: 280px; padding: 10px 12px 12px;
+  background: var(--ngo-title-a); border: var(--ngo-bw) solid var(--ngo-ink-purple); color: var(--ngo-ink-purple); box-shadow: var(--ngo-shadow-sm); }
+.ngo-tooltip-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; font-size: 14px; font-weight: 700; }
+.ngo-tooltip-head img { width: 20px; height: 20px; }
+.ngo-tooltip::before, .ngo-tooltip::after { content: ''; position: absolute; right: 20px; width: 0; height: 0; border-style: solid; }
+.ngo-tooltip::before { bottom: -10px; border-width: 10px 0 0 12px; border-color: var(--ngo-ink-purple) transparent transparent transparent; }
+.ngo-tooltip::after { bottom: -6px; right: 22px; border-width: 8px 0 0 9px; border-color: var(--ngo-title-a) transparent transparent transparent; }
+.ngo-sticky { position: relative; padding: 10px 14px 12px; background: var(--ngo-ice); color: var(--ngo-ink-purple);
+  border: var(--ngo-bw) solid; border-color: var(--ngo-body) var(--ngo-bevel-lo) var(--ngo-bevel-lo) var(--ngo-body); box-shadow: var(--ngo-shadow-sm); }
+.ngo-sticky::after { content: ''; position: absolute; right: 0; bottom: 0; width: 0; height: 0; border-style: solid;
+  border-width: 0 0 12px 12px; border-color: transparent transparent var(--ngo-body) var(--ngo-bevel-lo); }
+
+/* ---- JINE chat: cloud sky, 9-slice bubbles (#cdecfd / #4cf653) with #4d23cf pixel text, reply tray ---- */
+.ngo-jine { display: flex; flex-direction: column; min-height: 0; background: var(--ngo-paper); }
+.ngo-jine-top { flex: none; display: flex; align-items: center; gap: var(--ngo-gap-3); min-height: 52px; padding: 6px var(--ngo-gap-4); background: var(--ngo-paper); border-bottom: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.ngo-jine-top h1 { margin: 0; color: var(--ngo-ink-purple); font: 400 20px/26px var(--ngo-font-pixel); }
+.ngo-avatar { flex: none; display: inline-grid; place-items: center; width: 36px; height: 36px; overflow: hidden; border-radius: 50%; background: var(--ngo-title-a); color: var(--ngo-ink-purple); font: 700 16px/1 var(--ngo-font-pixel); }
+.ngo-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.ngo-jine-sky { position: relative; flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; padding: 14px 18px 20px;
+  background: var(--ngo-sky) url('img/JINEBG.png') center top / 532px 776px repeat; image-rendering: pixelated; }
+.ngo-jine-row { display: flex; align-items: flex-end; gap: 8px; max-width: 100%; margin-top: 10px; }
+.ngo-jine-row.me { justify-content: flex-end; }
+.ngo-jine-row > .ngo-avatar { align-self: flex-start; }
+.ngo-bubble { position: relative; max-width: 64%; min-height: 40px; padding: 2px 6px; border: 8px solid transparent;
+  border-image: url('img/ame-balloon.png') 4 fill stretch; image-rendering: pixelated;
+  color: var(--ngo-ink-purple); font: 16px/1.5 var(--ngo-font-pixel); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ngo-jine.reading .ngo-bubble { color: var(--ngo-ink); font-family: var(--ngo-font-text); line-height: 1.6; }
+.ngo-jine-row.me .ngo-bubble { border-image-source: url('img/pi-balloon.png'); }
+.ngo-bubble > .ngo-tail { position: absolute; top: -8px; left: -16px; width: 8px; height: 24px; }
+.ngo-jine-row.me .ngo-bubble > .ngo-tail { left: auto; right: -16px; transform: scaleX(-1); }
+.ngo-jine-meta { color: var(--ngo-on-dark); text-shadow: 0 1px 0 var(--ngo-bevel-lo); font-size: 12px; line-height: 14px; white-space: nowrap; }
+.ngo-jine-date { align-self: center; margin: 10px 0 4px; min-width: 136px; padding: 1px 12px; border: solid transparent; border-width: 0 8px;
+  border-image: url('img/jine-date-ice.png') 0 8 fill stretch; image-rendering: pixelated; color: var(--ngo-ink-purple); font-size: 12px; line-height: 20px; text-align: center; }
+.ngo-jine-sys { align-self: center; max-width: 84%; margin: 6px 0; padding: 2px 12px; border-radius: 12px; background: var(--ngo-scrim); color: var(--ngo-on-dark); font-size: 12px; line-height: 20px; text-align: center; }
+.ngo-stamp { display: block; width: 96px; height: 96px; object-fit: contain; filter: drop-shadow(0 2px 0 rgba(77, 35, 207, .35)); }
+.ngo-jine-tobottom { position: sticky; bottom: 4px; align-self: flex-end; flex: none; width: 30px; height: 30px; margin-top: auto; padding: 0; border: 0; background: none; cursor: pointer; }
+.ngo-jine-tobottom img { display: block; width: 30px; height: 30px; }
+.ngo-typing { display: flex; align-items: center; justify-content: center; gap: 4px; height: 24px; min-width: 40px; }
+.ngo-typing i { width: 6px; height: 6px; background: var(--ngo-ink-purple); animation: ngo-typing 1.1s infinite ease-in-out; }
+.ngo-typing i:nth-child(2) { animation-delay: .15s; } .ngo-typing i:nth-child(3) { animation-delay: .3s; }
+@keyframes ngo-typing { 0%, 60%, 100% { transform: translateY(0); opacity: .45; } 30% { transform: translateY(-3px); opacity: 1; } }
+.ngo-jine-tray { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; background: var(--ngo-jine-tray); border-top: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.ngo-jine-choices { display: flex; flex-direction: column; gap: 6px; }
+.ngo-jine-choices .ngo-btn { width: 100%; justify-content: flex-start; font-size: 14px; }
+.ngo-composer { flex: none; display: flex; align-items: flex-end; gap: 6px; padding: 8px var(--ngo-gap-3) 10px; background: var(--ngo-paper); border-top: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.ngo-composer textarea { flex: 1; min-width: 0; height: 36px; padding: 8px 14px; resize: none; border: var(--ngo-bw) solid var(--ngo-line-soft); border-radius: 18px; background: var(--ngo-body); font: 15px/18px var(--ngo-font-text); color: var(--ngo-ink); }
+.ngo-composer textarea:focus { background: var(--ngo-paper); border-color: var(--ngo-ink-purple); outline: none; }
+.ngo-composer .ngo-send { flex: none; min-width: 64px; min-height: 36px; padding: 0 16px; border: 0; border-radius: 18px; background: var(--ngo-ink-purple); color: var(--ngo-on-dark); font: 14px var(--ngo-font-pixel); cursor: pointer; }
+
+/* ---- TaskManager / status monitor (App_TaskManager) ---- */
+.ngo-status { display: flex; flex-direction: column; gap: 8px; padding: 10px; background: var(--ngo-dialog); }
+.ngo-status-goal { padding: 6px 10px; background: var(--ngo-stat-blue); color: var(--ngo-dialog); font-size: 16px; }
+.ngo-status-row { display: grid; grid-template-columns: 48px minmax(110px, auto) 1fr; align-items: center; gap: 8px 12px; padding: 8px 6px; border-bottom: 1px solid var(--ngo-line-soft); }
+.ngo-status-row:last-child { border-bottom: 0; }
+.ngo-status-row > img { width: 48px; height: 40px; object-fit: contain; }
+.ngo-status-label { color: var(--ngo-stat-blue); font-size: 14px; line-height: 1.2; }
+.ngo-status-val { color: var(--ngo-ink-purple); font-size: 24px; line-height: 1.1; }
+.ngo-status-val small { color: var(--ngo-gray); font-size: 14px; margin-left: 2px; }
+.ngo-status-graph { display: grid; grid-template-columns: repeat(20, 1fr); align-items: end; gap: 2px; height: 44px; padding: 3px; background: var(--ngo-graph-track); border: 1px solid var(--ngo-bevel-lo); }
+.ngo-status-graph > i { display: block; min-height: 2px; background: var(--ngo-stat-blue); }
+.ngo-hitokoto { position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; margin-left: 8px; background: var(--ngo-orchid); color: var(--ngo-ink-purple); font-size: 14px; }
+.ngo-hitokoto::before { content: ''; position: absolute; left: -6px; top: 50%; transform: translateY(-50%); width: 0; height: 0; border-style: solid;
+  border-width: 5px 6px 5px 0; border-color: transparent var(--ngo-orchid) transparent transparent; }
+
+/* ---- Poketter social feed (App_Poketter / TweetPrefab / KusoRep) ---- */
+.ngo-poketter { display: flex; flex-direction: column; background: var(--ngo-paper); border: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.ngo-poketter-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; background: var(--ngo-stat-blue); color: var(--ngo-on-dark); font-size: 16px; border-bottom: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.ngo-tweet { display: flex; gap: 10px; padding: 12px; border-bottom: 1px solid var(--ngo-line-soft); }
+.ngo-tweet-ava { flex: none; width: 48px; height: 48px; border: var(--ngo-bw) solid var(--ngo-ink-purple); object-fit: cover; }
+.ngo-tweet-user { color: var(--ngo-link-blue); font-size: 14px; margin-bottom: 4px; }
+.ngo-tweet-body { margin: 0 0 6px; color: var(--ngo-ink-purple); font: 16px/1.5 var(--ngo-font-pixel); }
+.ngo-tweet-stats { display: flex; align-items: center; gap: 16px; font-size: 12px; }
+.ngo-tweet-stats .rt { color: var(--ngo-ok); }
+.ngo-tweet-stats .fav { color: var(--ngo-rose); }
+.ngo-tweet-stats .date { color: var(--ngo-gray); margin-left: auto; }
+.ngo-reply { position: relative; display: flex; gap: 8px; padding: 8px 12px 10px 44px; background: var(--ngo-body); border-bottom: 1px solid var(--ngo-line-soft); }
+.ngo-reply::before { content: ''; position: absolute; left: 16px; top: 10px; width: 18px; height: 24px;
+  background: url('img/kusorep-arrow.png') 0 0 / 18px 24px no-repeat; image-rendering: pixelated; }
+
+/* ---- phone: same ink, bubbles and pixel type, but a phone's layout. No window buttons, no taskbar, no side rail:
+        chat list -> tap into a chat -> back arrow; a tab bar at the bottom. Type and controls are one step larger. ---- */
+.ngo-phone { position: relative; display: flex; flex-direction: column; width: 360px; height: 720px; max-width: 100%; overflow: hidden;
+  background: var(--ngo-paper); border: var(--ngo-bw) solid var(--ngo-ink-purple); box-shadow: var(--ngo-shadow);
+  --ngo-fs-ui: 14px; --ngo-fs-text: 16px; --ngo-control-h: 44px; font-size: var(--ngo-fs-ui); }
+.ngo-phone.real { width: 100%; height: 100dvh; border: 0; box-shadow: none; padding-top: env(safe-area-inset-top); }
+.ngo-phone-status { flex: none; display: flex; align-items: center; justify-content: space-between; height: 24px; padding: 0 12px;
+  background: var(--ngo-rail); color: var(--ngo-ink-purple); font-size: 12px; line-height: 1; }
+.ngo-phone.real > .ngo-phone-status { display: none; }
+.ngo-batt { position: relative; display: block; width: 22px; height: 12px; border: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.ngo-batt::before { content: ''; position: absolute; inset: 1px 6px 1px 1px; background: var(--ngo-ink-purple); }
+.ngo-batt::after { content: ''; position: absolute; top: 1px; right: -6px; width: 2px; height: 6px; background: var(--ngo-ink-purple); }
+.ngo-appbar { flex: none; display: flex; align-items: center; gap: var(--ngo-gap-2); min-height: 52px; padding: 4px var(--ngo-gap-3) 4px 4px;
+  background: var(--ngo-title-a); border-bottom: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.ngo-appbar h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ngo-ink-purple); font: 400 20px/1.2 var(--ngo-font-pixel); }
+.ngo-appbar > h1:first-child { padding-left: var(--ngo-gap-3); }
+.ngo-back { flex: none; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; background: none; cursor: pointer; }
+.ngo-back::before { content: ''; width: 32px; height: 32px; background: url('img/chevron.png') center / 32px 32px no-repeat; image-rendering: pixelated; transform: scaleX(-1); }
+.ngo-back:active { background: var(--ngo-hover); }
+.ngo-phone-body { flex: 1; min-height: 0; overflow-y: auto; background: var(--ngo-body); }
+.ngo-chatrow { display: flex; align-items: center; gap: var(--ngo-gap-3); min-height: 68px; padding: 8px var(--ngo-gap-3); background: var(--ngo-paper); border-bottom: 1px solid var(--ngo-line-soft); cursor: pointer; }
+.ngo-chatrow:active { background: var(--ngo-panel); }
+.ngo-chatrow > .ngo-avatar { width: 48px; height: 48px; }
+.ngo-chatrow-main { flex: 1; min-width: 0; }
+.ngo-chatrow-main b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ngo-ink-purple); font: 400 16px/1.4 var(--ngo-font-pixel); }
+.ngo-chatrow-main span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ngo-muted); font-size: 14px; line-height: 1.4; }
+.ngo-chatrow-side { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; color: var(--ngo-muted); font-size: 14px; line-height: 1.2; }
+.ngo-unread { display: grid; place-items: center; min-width: 22px; height: 22px; padding: 0 4px; background: var(--ngo-mark); border: var(--ngo-bw) solid var(--ngo-ink-purple);
+  color: var(--ngo-ink-purple); font: 400 14px/1 var(--ngo-font-pixel); }
+.ngo-tabbar { flex: none; display: flex; gap: 2px; padding: 2px 2px max(2px, env(safe-area-inset-bottom)); background: var(--ngo-rail); border-top: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.ngo-tabbar-btn { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; min-height: 52px; padding: 4px 0;
+  border: var(--ngo-bw) solid transparent; background: none; color: var(--ngo-ink-purple); font: 400 14px/1.2 var(--ngo-font-pixel); cursor: pointer; }
+.ngo-tabbar-btn img { width: 24px; height: 24px; opacity: .78; }
+.ngo-tabbar-btn.active { background: var(--ngo-body); border-color: var(--ngo-bevel-lo) var(--ngo-bevel-hi) var(--ngo-bevel-hi) var(--ngo-bevel-lo); }
+.ngo-tabbar-btn.active img { opacity: 1; }
+.ngo-phone .ngo-jine { flex: 1; }
+.ngo-phone .ngo-jine-sky { padding: 10px 12px 16px; }
+.ngo-phone .ngo-bubble { max-width: 78%; }
+.ngo-phone .ngo-jine-meta { font-size: 14px; line-height: 16px; }
+.ngo-phone .ngo-jine-date, .ngo-phone .ngo-jine-sys { font-size: 14px; }
+.ngo-phone .ngo-composer { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+.ngo-phone .ngo-composer textarea { height: 44px; padding: 12px 16px; border-radius: 22px; font-size: 16px; }
+.ngo-phone .ngo-composer .ngo-send { min-height: 44px; border-radius: 22px; font-size: 16px; }
+
+/* ---- desktop icon, taskbar, start menu (Footer / StartMenu / Shortcut) ---- */
+.ngo-deskicon { position: relative; display: inline-flex; flex-direction: column; align-items: center; gap: 4px; width: 104px; padding: 6px 4px; background: none; border: 0; cursor: pointer; }
+.ngo-deskicon img { width: 64px; height: 64px; object-fit: contain; }
+.ngo-deskicon span { padding: 1px 4px; color: var(--ngo-ink-purple); font: 400 14px/1.3 var(--ngo-font-pixel); text-align: center; }
+.ngo-deskicon.selected img { filter: sepia(1) hue-rotate(215deg) saturate(2.5) brightness(.9); }
+.ngo-deskicon.selected span { background: var(--ngo-ink-purple); color: var(--ngo-on-dark); outline: 1px dotted var(--ngo-paper); outline-offset: -2px; }
+.ngo-badge { position: absolute; top: 2px; right: 12px; display: grid; place-items: center; width: 22px; height: 22px;
+  background: var(--ngo-mark); border: var(--ngo-bw) solid var(--ngo-ink-purple); color: var(--ngo-ink-purple); font: 400 14px/1 var(--ngo-font-pixel); }
+.ngo-taskbar { display: flex; align-items: center; gap: 6px; height: 44px; padding: 4px 8px; background: var(--ngo-rail); border-top: var(--ngo-bw) solid var(--ngo-paper); }
+.ngo-taskbar .ngo-start { display: inline-flex; align-items: center; gap: 6px; min-width: 104px; height: 32px; padding: 0 10px 0 8px;
+  border: var(--ngo-bw) solid; border-color: var(--ngo-paper) var(--ngo-bevel-lo) var(--ngo-bevel-lo) var(--ngo-paper);
+  background: var(--ngo-rail); color: var(--ngo-ink-purple); font: 400 16px/1 var(--ngo-font-pixel); cursor: pointer; }
+.ngo-taskbar .ngo-start::before { content: ''; width: 32px; height: 24px; background: url('img/start-flag.png') 0 0 / 32px 24px no-repeat; image-rendering: pixelated; }
+.ngo-taskbar .ngo-start:active { border-color: var(--ngo-bevel-lo) var(--ngo-paper) var(--ngo-paper) var(--ngo-bevel-lo); }
+.ngo-taskbar .ngo-task { display: inline-flex; align-items: center; gap: 6px; min-width: 120px; height: 32px; padding: 0 10px;
+  border: var(--ngo-bw) solid; border-color: var(--ngo-bevel-hi) var(--ngo-bevel-lo) var(--ngo-bevel-lo) var(--ngo-bevel-hi);
+  background: var(--ngo-rail); color: var(--ngo-ink-purple); font: 400 14px/1 var(--ngo-font-pixel); cursor: pointer; }
+.ngo-taskbar .ngo-task img { width: 16px; height: 16px; }
+.ngo-taskbar .ngo-task.active { border-color: var(--ngo-bevel-lo) var(--ngo-bevel-hi) var(--ngo-bevel-hi) var(--ngo-bevel-lo); background: var(--ngo-title-a); }
+.ngo-taskbar .ngo-clock { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px;
+  border: var(--ngo-bw) solid; border-color: var(--ngo-bevel-lo) var(--ngo-paper) var(--ngo-paper) var(--ngo-bevel-lo);
+  background: var(--ngo-rail); color: var(--ngo-ink-purple); font: 400 14px/1 var(--ngo-font-pixel); }
+.ngo-startmenu { display: inline-flex; min-width: 216px; background: var(--ngo-rail);
+  border: var(--ngo-bw) solid; border-color: var(--ngo-paper) var(--ngo-bevel-lo) var(--ngo-bevel-lo) var(--ngo-paper); box-shadow: var(--ngo-shadow); }
+.ngo-startmenu-rail { width: 24px; flex: none; background: var(--ngo-ink-purple) url('img/start-dither.png') left bottom / 24px 160px no-repeat; image-rendering: pixelated;
+  display: flex; align-items: flex-end; justify-content: center; padding-bottom: 8px; writing-mode: vertical-rl; transform: rotate(180deg);
+  color: var(--ngo-on-dark); font-size: 12px; letter-spacing: 1px; }
+.ngo-startmenu-list { flex: 1; display: flex; flex-direction: column; padding: 2px; }
+.ngo-startmenu-item { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 4px 12px; border: var(--ngo-bw) solid transparent;
+  background: none; color: var(--ngo-ink-purple); font: 400 14px/1 var(--ngo-font-pixel); text-align: left; cursor: pointer; }
+.ngo-startmenu-item:hover, .ngo-startmenu-item.active { background: var(--ngo-ink-purple); color: var(--ngo-on-dark);
+  border-color: var(--ngo-paper) var(--ngo-bevel-dark) var(--ngo-bevel-dark) var(--ngo-paper); }
+
+/* ---- optional CRT scanlines (dramatic / overdose moments only) ---- */
+.ngo-crt { position: relative; }
+.ngo-crt::after { content: ''; position: absolute; inset: 0; pointer-events: none;
+  background: repeating-linear-gradient(0deg, rgba(20, 10, 40, .06) 0 1px, transparent 1px 3px); }
+
+/* ---- motion: things pop in a few hard steps; nothing glides at one speed ---- */
+@keyframes ngo-pop { 0% { transform: scale(.7); opacity: 0; } 40% { transform: scale(1.1); opacity: 1; } 70% { transform: scale(.96); } 100% { transform: scale(1); } }
+@keyframes ngo-open { 0% { transform: scale(.6); opacity: 0; } 50% { transform: scale(1.08); opacity: 1; } 78% { transform: scale(.97); } 100% { transform: scale(1); } }
+@keyframes ngo-shake { 0% { transform: translate(6px, 0); } 16% { transform: translate(-6px, 0); } 33% { transform: translate(4px, 0); } 50% { transform: translate(-3px, 0); } 66% { transform: translate(2px, 0); } 83% { transform: translate(-1px, 0); } 100% { transform: none; } }
+@keyframes ngo-blink { 50% { opacity: .2; } }
+.ngo-pop { animation: ngo-pop .2s steps(8, end) both; }
+.ngo-open { animation: ngo-open .3s steps(10, end) both; transform-origin: center; }
+.ngo-shake { animation: ngo-shake .21s steps(7, end); }
+.ngo-blink { animation: ngo-blink 1s steps(2, end) infinite; }
+@media (prefers-reduced-motion: reduce) { .ngo *, .ngo *::before, .ngo *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }

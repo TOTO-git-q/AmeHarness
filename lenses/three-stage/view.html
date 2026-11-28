@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>3D 场景</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../_sdk/lens.css">
+<link rel="stylesheet" href="view.css">
+<script type="importmap">
+{ "imports": {
+  "three": "../_vendor/three/build/three.module.js",
+  "three/addons/": "../_vendor/three/examples/jsm/"
+} }
+</script>
+<script src="../_sdk/lens.js"></script>
+</head>
+<body>
+<div class="ts-root">
+  <div class="lt-bar">
+    <span class="lt-title" id="ts-title">3D 场景</span>
+    <span class="lt-muted" id="ts-step"></span>
+    <span class="lt-sep"></span>
+    <span class="ts-stats lt-info" id="ts-stats" title="网格数 · 三角面数 · 材质数">—</span>
+    <span class="lt-grow"></span>
+    <span class="lt-chg" id="ts-chg" title="相对上一版本：新增 / 修改 / 删除的对象"></span>
+    <button class="lt-btn" id="ts-prev" title="上一处变动" disabled>◀ 上一处</button>
+    <button class="lt-btn" id="ts-next" title="下一处变动" disabled>下一处 ▶</button>
+    <button class="lt-btn on" id="ts-hl" title="描边高亮本步新增（绿）与修改（黄）的对象">高亮新增</button>
+    <span class="lt-sep"></span>
+    <button class="lt-btn" id="ts-fit" title="按包围盒重新取景">取景</button>
+  </div>
+  <div class="ts-view" id="ts-view">
+    <canvas class="ts-gl hb-annotatable" id="ts-gl"></canvas>
+    <div class="ts-panel">
+      <div class="ts-row"><span class="lt-muted">灯光</span>
+        <span class="lt-seg" id="ts-preset">
+          <button class="lt-btn" data-v="studio" title="RoomEnvironment 环境光 + 主光/补光/轮廓光">摄影棚</button>
+          <button class="lt-btn" data-v="daylight" title="太阳直射 + 天空半球光，带阴影">日光</button>
+          <button class="lt-btn" data-v="rim" title="暗环境 + 暖色逆光勾边">暖色边缘光</button>
+          <button class="lt-btn" data-v="wire" title="不计算光照，只看线框结构">无光线框</button>
+        </span>
+      </div>
+      <div class="ts-row"><span class="lt-muted">显示</span>
+        <span class="lt-seg" id="ts-mode">
+          <button class="lt-btn" data-v="solid">实体</button>
+          <button class="lt-btn" data-v="wireframe">线框</button>
+          <button class="lt-btn" data-v="normal">法线</button>
+        </span>
+      </div>
+    </div>
+    <div class="ts-pins" id="ts-pins"></div>
+    <div class="ts-hint" id="ts-hint"></div>
+    <div class="ts-err" id="ts-err" hidden></div>
+    <div class="lt-msg" id="ts-msg">等待宿主载入…</div>
+  </div>
+</div>
+<script type="module" src="view.js"></script>
+</body>
+</html>

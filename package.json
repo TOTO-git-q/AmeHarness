@@ -1,0 +1,24 @@
+{
+  "name": "harness-board",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Multi-harness blackboard + pluggable live stage (Meta-Harness / Session Host)",
+  "main": "app/main.js",
+  "scripts": {
+    "vendor": "node tools/vendor.mjs",
+    "serve": "python board.py serve",
+    "test": "python -m pytest tests -q",
+    "ui": "C:\\dev\\electron33\\electron.exe .",
+    "ui:demo": "powershell -NoProfile -ExecutionPolicy Bypass -File start.ps1 -Demo",
+    "shot": "C:\\dev\\electron33\\electron.exe . --",
+    "ui:shots": "node app/shots.mjs",
+    "ui:selftest": "C:\\dev\\electron33\\electron.exe . -- --selftest"
+  },
+  "dependencies": {
+    "docx-preview": "^0.4.1",
+    "jszip": "^3.10.2",
+    "pdfjs-dist": "^6.5.438",
+    "three": "^0.187.0",
+    "xlsx": "^0.18.5"
+  }
+}

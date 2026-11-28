@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>数据导出向导</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="desk">
+    <div class="icons"><div class="icon pc"><i></i>我的电脑</div><div class="icon"><i></i>study</div><div class="icon"><i></i>export</div></div>
+
+      <div class="win" id="wizard" role="dialog" aria-labelledby="wiz-title">
+        <div class="title"><span id="wiz-title">数据导出向导 — 完成</span><b>_</b><b>□</b><b>×</b></div>
+        <div class="body"><div class="glyph">i</div><div>
+          <h1>分析数据集已导出</h1>
+          <p>已把 241 名受试者的基线与随访数据导出为提交用的数据集，并生成变量说明（define.xml）。</p>
+        <div class="field"><label for="src">数据来源</label><select id="src"><option>原始数据.xlsx · Sheet「原始数据」</option></select>
+        <label for="fmt">导出格式</label><select id="fmt"><option>SAS Transport (.xpt)</option><option>CSV UTF-8</option></select>
+        <label for="dest">目标文件夹</label><input id="dest" value="E:\\study\\export\\2026-11"></div>
+          <div class="progress" id="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"></div>
+          <div class="status" id="status">完成：4 个文件，共 1.8 MB。</div>
+          <label class="check"><input type="checkbox" id="open-folder" checked> 完成后打开目标文件夹</label>
+          <div class="log" id="log"></div>
+        </div></div>
+        <div class="buttons"><button id="back-btn" disabled>&lt; 上一步</button><button id="finish-btn" class="primary">完成</button><button id="cancel-btn" disabled>取消</button></div>
+      </div>
+      <div class="panel" id="summary">
+        <h2>导出清单</h2>
+        <table><tr><th>文件</th><th>记录数</th><th>大小</th></tr>
+        <tr><td>ADSL.xpt</td><td>241</td><td>212 KB</td></tr>
+        <tr><td>ADTTE.xpt</td><td>964</td><td>1.3 MB</td></tr>
+        <tr><td>define.xml</td><td>—</td><td>188 KB</td></tr>
+        <tr><td>export.log</td><td>—</td><td>9 KB</td></tr></table>
+      </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+{
+  "id": "fallback",
+  "name": "通用查看",
+  "icon": "icon.png",
+  "version": "1.0.0",
+  "entry": "view.html",
+  "priority": 0,
+  "match": { "ext": [], "glob": ["**"], "url": ["*"], "mime": [] },
+  "capabilities": ["diff", "annotate"]
+}

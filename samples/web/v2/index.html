@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>数据导出向导</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="desk">
+    <div class="icons"><div class="icon pc"><i></i>我的电脑</div><div class="icon"><i></i>study</div><div class="icon"><i></i>export</div></div>
+
+      <div class="win" id="wizard" role="dialog" aria-labelledby="wiz-title">
+        <div class="title"><span id="wiz-title">数据导出向导 — 第 3 步，共 3 步</span><b>_</b><b>□</b><b>×</b></div>
+        <div class="body"><div class="glyph">i</div><div>
+          <h1>正在导出分析数据集</h1>
+          <p>向导正在把 240 名受试者的基线与随访数据导出为提交用的数据集，并生成变量说明（define.xml）。</p>
+        <div class="field"><label for="src">数据来源</label><select id="src"><option>原始数据.xlsx · Sheet「原始数据」</option></select>
+        <label for="fmt">导出格式</label><select id="fmt"><option>SAS Transport (.xpt)</option><option>CSV UTF-8</option></select>
+        <label for="dest">目标文件夹</label><input id="dest" value="E:\\study\\export\\2026-11"></div>
+          <div class="progress" id="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
+          <div class="status" id="status">等待开始…</div>
+        </div></div>
+        <div class="buttons"><button id="back-btn">&lt; 上一步</button><button id="export-btn">开始导出</button><button id="cancel-btn">取消</button></div>
+      </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

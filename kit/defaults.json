@@ -1,0 +1,46 @@
+{
+  "_doc": "Policy defaults (ARCHITECTURE.md §8.0). HUB/defaults.json is deep-merged over this file: objects merge key by key, a null removes a key, anything else replaces. trust/probe/prompt/auto are copied into session.json when a session is created and seat into each new seat; after that session.json / seats.json win. turn and markers are read live (session.json may carry its own markers). lead_mounts / lead_seat: what the new-session form creates as the session's first (lead) seat — any seat field, plus access_prefer / effort_prefer: ordered wishes, the first one the chosen harness offers is used (none offered = the seat default).",
+  "trust": ["you"],
+  "probe": {
+    "ignore": [".git/", "node_modules/", "__pycache__/", ".venv/", "*.pyc", ".DS_Store", "Thumbs.db",
+               "target/", ".next/", "dist/", "build/", "out/", ".nuxt/", ".turbo/", ".cache/", "coverage/"],
+    "max_file_bytes": 67108864,
+    "inline_bytes": 1048576,
+    "inline_budget_bytes": 268435456
+  },
+  "prompt": {
+    "recent": 40,
+    "excerpt_chars": 400,
+    "formats": {
+      "entry": "#{seq} {from} → {to}{re}{meta}：{tag}{text}",
+      "re": "（回 #{re}）",
+      "meta": " [{turn} · {signals}]",
+      "tag": "[{kind}] ",
+      "ref": "  ↳ {target}{locator}{step}{excerpt}{note}{images}",
+      "locator": " @ {locator}",
+      "step": " · step {step}",
+      "excerpt": " 「{excerpt}」",
+      "clipped": "{text}…",
+      "note": " — {note}",
+      "image": " ({image})",
+      "pin_added": "+ {entry}",
+      "pin_removed": "− {entry}",
+      "seat": "- {fields}",
+      "seat_sep": " · "
+    }
+  },
+  "auto": {"relay": true, "max_hops": 8},
+  "seat": {"access": "write", "scope": "addressed", "worktree": false},
+  "lead_mounts": ["kit/lead.md", "kit/harnesses.md"],
+  "lead_seat": {"id": "lead", "label": "Lead", "scope": "all", "lease_policy": {"rotate_on_compact": true},
+                "access_prefer": ["coord", "read"], "effort_prefer": []},
+  "turn": {"timeout_sec": 3600, "probe_debounce_sec": 0.6, "lock_poll_sec": 0.5,
+           "live_text_chars": 4000, "live_tool_chars": 400, "step_label_chars": 120},
+  "targets": {"page": 200},
+  "markers": {
+    "worklog": {"kind": "worklog"},
+    "ask": {"kind": "ask"},
+    "pin": {"kind": "pin", "to": ["*"]},
+    "propose": {"propose": true}
+  }
+}

@@ -1,0 +1,16 @@
+body {
+  margin: 0;
+  height: 100vh;
+  background: #3a6e6b;
+  font-family: "Microsoft YaHei UI", sans-serif;
+}
+.desk { height: 100%; display: grid; place-items: center; }
+.dlg {
+  width: 420px;
+  background: #d4d0c8;
+  border: 1px solid #000;
+}
+.dlg-title { padding: 4px 8px; background: #0a246a; color: #fff; }
+.dlg-body { padding: 16px; }
+.dlg-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 0 16px 16px; }
+button { min-width: 88px; }

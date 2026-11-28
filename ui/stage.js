@@ -1,0 +1,802 @@
+// 舞台: artifact rail + Lens container (host side of ARCHITECTURE.md §5) + step timeline.
+// Lenses are discovered only through /api/lenses and picked by the generic match rules (ext/glob/url/mime +
+// priority). No lens id is ever special-cased here. Every lens runs with chrome:"compact" (the host shows name, step
+// and change counts; the lens keeps only its own controls). Compare = a swipe: the previous and the current version in
+// two same-lens frames stacked at the same size, a draggable divider uncovering one over the other.
+import { h, fill, seatColor, samePath, pathKey, basename, isUrl, shortName, icon, clamp, rafThrottle, normPath, fmtTime, fmtBytes, pxImg, debounce } from './util.js';
+import { tip, hideTip } from './tip.js';
+import { kv, avatar } from './seatviz.js';
+import { toast } from './toast.js';
+import { anchoredPopup, toggleWindow } from './windows.js';
+
+const MIME = {
+  html: 'text/html', htm: 'text/html', css: 'text/css', js: 'text/javascript', mjs: 'text/javascript', json: 'application/json',
+  md: 'text/markdown', txt: 'text/plain', csv: 'text/csv', tsv: 'text/tab-separated-values', xml: 'application/xml', svg: 'image/svg+xml',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  glb: 'model/gltf-binary', gltf: 'model/gltf+json', obj: 'model/obj', stl: 'model/stl', mp4: 'video/mp4', webm: 'video/webm', mp3: 'audio/mpeg', wav: 'audio/wav',
+  py: 'text/x-python', ts: 'text/typescript', yaml: 'text/yaml', yml: 'text/yaml', toml: 'text/toml', sh: 'text/x-shellscript',
+};
+const TOKEN_NAMES = ['--hb-bg', '--hb-surface', '--hb-surface-2', '--hb-border', '--hb-text', '--hb-muted', '--hb-accent',
+  '--hb-added', '--hb-added-bg', '--hb-changed', '--hb-changed-bg', '--hb-removed', '--hb-removed-bg', '--hb-pin', '--hb-font', '--hb-mono', '--hb-radius',
+  '--hb-chrome-font', '--hb-chrome-font-src', '--hb-bevel-hi', '--hb-bevel-lo'];
+
+/* ---------------------------------------------------------------- targets + generic lens matching (§5) */
+export function normTarget(t) {
+  if (!t) return null;
+  if (typeof t === 'string') t = isUrl(t) ? { kind: 'url', url: t } : { kind: 'file', path: t };
+  const kind = t.kind === 'url' || (!t.path && t.url && isUrl(t.url)) ? 'url' : 'file';
+  const path = kind === 'file' ? normPath(t.path) : null;
+  const src = kind === 'url' ? t.url : null;
+  const name = t.name || basename(kind === 'file' ? path : String(src).split(/[?#]/)[0]) || src;
+  const dot = name.lastIndexOf('.');
+  const ext = (t.ext || (dot > 0 ? name.slice(dot) : '')).toLowerCase();
+  return { kind, path, src, name, ext, size: t.size ?? null, mtime: t.mtime ?? null, kernelUrl: kind === 'file' ? t.url || null : null, key: kind === 'file' ? 'f:' + pathKey(path) : 'u:' + src };
+}
+const reCache = new Map();
+function wildRe(pat, glob) {
+  const k = (glob ? 'g:' : 'w:') + pat;
+  if (reCache.has(k)) return reCache.get(k);
+  let src = '';
+  const s = String(pat);
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '*') {
+      if (glob && s[i + 1] === '*') { i++; if (s[i + 1] === '/') { i++; src += '(?:.*/)?'; } else src += '.*'; }
+      else src += glob ? '[^/]*' : '.*';
+    } else if (c === '?') src += glob ? '[^/]' : '.';
+    else src += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  const re = new RegExp('^' + src + '$', 'i');
+  reCache.set(k, re);
+  return re;
+}
+const mimeOf = (t) => MIME[t.ext.replace(/^\./, '')] || '';
+function lensScore(lens, t) {
+  const m = lens.match || {};
+  let spec = -1;
+  if (t.kind === 'file') {
+    const name = t.name.toLowerCase();
+    for (const e of m.ext || []) { const x = String(e).toLowerCase(); if (name.endsWith(x.startsWith('.') ? x : '.' + x)) spec = Math.max(spec, x.length + 10); }
+    for (const g of m.glob || []) if (wildRe(g, true).test(t.path) || wildRe(g, true).test(t.name)) spec = Math.max(spec, 1);
+  } else {
+    for (const u of m.url || []) if (wildRe(u, false).test(t.src)) spec = Math.max(spec, 1);
+  }
+  const mt = mimeOf(t);
+  if (mt) for (const mm of m.mime || []) { const x = String(mm).toLowerCase(); if (x === mt || (x.endsWith('/*') && mt.startsWith(x.slice(0, -1)))) spec = Math.max(spec, 2); }
+  return spec < 0 ? null : [Number(lens.priority) || 0, spec];
+}
+export function candidates(lenses, t) {
+  if (!t) return [];
+  return lenses.map((l) => ({ lens: l, score: lensScore(l, t) })).filter((x) => x.score)
+    .sort((a, b) => b.score[0] - a.score[0] || b.score[1] - a.score[1] || String(a.lens.id).localeCompare(b.lens.id))
+    .map((x) => x.lens);
+}
+/** lens.json.icon: an image path (relative to the lens base, shown at an integer pixel scale) or a glyph. */
+export function lensIcon(lens, slot = 32) {
+  const ic = lens && lens.icon;
+  if (ic && /\.(png|gif|webp|svg|jpe?g)$/i.test(ic)) return pxImg((lens.base || '') + ic, slot, 'lens-ico');
+  // a glyph is drawn in the pixel face, so only at one of its crisp sizes
+  const fs = [12, 14, 16, 20, 22, 24, 32, 40, 48].reduce((a, b) => (Math.abs(b - slot * 0.7) < Math.abs(a - slot * 0.7) ? b : a));
+  return h('span.lens-ico.glyph', { style: { width: slot + 'px', height: slot + 'px', 'font-size': fs + 'px' } }, ic || '▢');
+}
+
+/** A file name that may wrap only at its own separators (. _ - /), never mid-word. */
+function breakable(name) {
+  const parts = String(name).split(/(?<=[._\-/])/);
+  return parts.flatMap((p, i) => (i ? [h('wbr'), p] : [p]));
+}
+/** A version record with no stored bytes (only its size was noted) cannot be shown at that step. */
+const snapless = (rec) => !!rec && rec.change !== 'D' && (rec.stored === false || !rec.sha);
+
+/* ================================================================ stage */
+export function initStage(root, store, ui) {
+  const api = store.api;
+  const P = store.params;
+  const S = {
+    target: null, viewStep: null, lensPick: new Map(), annotate: P.get('annotate') === '1', follow: P.get('follow') !== '0',
+    compare: false, split: 0.5, frames: [], states: new Map(), readyReported: false, pendingFocus: null, temp: null, hintSeat: null,
+    lastPt: null, sel: null, hoverSaved: null, info: null, noSnap: false,
+  };
+  if (P.get('lens')) S.forceLens = P.get('lens');
+
+  /* ---------- DOM */
+  const nameEl = h('div.sb-name');
+  const lensBtn = h('button.ngo-btn.tool-btn.sb-lens');
+  const annBtn = h('button.ngo-btn.tool-btn.sb-ann', icon('edit', 16), h('span', '批注'));
+  const wideBtn = h('button.ngo-btn.tool-btn.sb-wide');
+  tip(lensBtn, () => { const l = currentLens(); return l ? kv([['视图', l.name || l.id], ['id', l.id], ['优先级', l.priority ?? 0], ['来源', l.origin || '—']], '视图') : null; });
+  tip(annBtn, () => h('div.tip-text', '批注模式：在作品上点选位置，写一句话带回对话'));
+  tip(wideBtn, () => h('div.tip-text', ui.layout?.wide ? '还原三栏宽度' : '让舞台占 60% 宽，适合精修网页 / 文档 / 表格'));
+  wideBtn.onclick = () => ui.layout?.setWide(!ui.layout.wide);
+  const stageBar = h('div.stage-bar', { hidden: true }, nameEl, h('span.grow'), lensBtn, annBtn, wideBtn);
+  const railList = h('div.art-list');
+  const moreBtn = h('button.art.art-more', { hidden: true }, icon('fsearch', 16), h('span.art-more-l', '打开文件'));
+  tip(moreBtn, () => h('div.tip-text', '搜索并打开工作区里的任意文件'));
+  const rail = h('div.art-rail', railList, moreBtn);
+  const frameHost = h('div.frame-host');
+  const skel = h('div.stage-skel', h('i'), h('i'), h('i'));
+  const pinKey = h('button.pin-key', { hidden: true }, icon('bookmark', 16), h('span', '引用'));
+  const notePop = h('div.note-pop.ngo-box', { hidden: true });
+  const noSnap = h('div.no-snap', { hidden: true }, h('div.ns-page', pxImg('/ui/img/file.png', 64), h('span.ns-x')));
+  tip(noSnap, () => h('div.tip-text', '这一步没有留底'));
+  const view = h('div.stage-view', frameHost, skel, noSnap, pinKey, notePop);
+  const tlTrack = h('div.tl-track');
+  const liveBtn = h('button.ngo-btn.tool-btn.tl-live', h('span', '▶ 回到实时'));
+  const cmpBtn = h('button.ngo-btn.tool-btn.tl-cmp', { hidden: true }, h('span', '对比'));
+  tip(liveBtn, () => h('div.tip-text', '离开回看，回到文件的最新实时内容'));
+  tip(cmpBtn, () => h('div.tip-text', '左右拖动分界线，对比这一版和上一版'));
+  const timeline = h('div.timeline', { hidden: true }, tlTrack, cmpBtn, liveBtn);
+  const main = h('div.stage-main', stageBar, view, timeline);
+  root.append(rail, main);
+  function paintLayout() {
+    const wide = !!ui.layout?.wide;
+    fill(wideBtn, h('span', wide ? '⤡ 还原' : '⤢ 宽屏'));
+    wideBtn.setAttribute('aria-pressed', String(wide));
+  }
+  ui.layout?.onChange(() => { paintLayout(); applySplit(); });
+
+  /* ---------- helpers */
+  const lensList = () => store.lenses.list || [];
+  const lensById = (id) => lensList().find((l) => l.id === id) || null;
+  const headStep = () => store.steps[store.steps.length - 1] || null;
+  const touching = (t) => (t && t.kind === 'file' ? store.steps.filter((s) => (s.files || []).some((f) => samePath(f.path, t.path))) : []);
+  function currentLens() {
+    if (!S.target) return null;
+    const pick = S.lensPick.get(S.target.key) || S.forceLens;
+    if (pick && lensById(pick)) return lensById(pick);
+    return candidates(lensList(), S.target)[0] || null;
+  }
+  function tokens() {
+    const cs = getComputedStyle(document.body);
+    const out = {};
+    for (const k of TOKEN_NAMES) { const v = cs.getPropertyValue(k).trim(); if (v) out[k] = v; }
+    return out;
+  }
+  const stateKey = (lid) => `${S.target?.key}|${lid}`;
+
+  /* ---------- artifact rail */
+  function artifacts() {
+    const T = store.topology.artifacts || [];
+    const byPath = new Map(T.map((a) => [pathKey(a.path), a]));
+    const out = [];
+    for (const t of store.targets) {
+      if (t.kind === 'file' && t.exists === false) continue;
+      const k = t.kind === 'file' ? pathKey(t.path) : null;
+      out.push({ t: normTarget(t), a: k ? byPath.get(k) || null : null, raw: t });
+      if (k) byPath.delete(k);
+    }
+    for (const a of byPath.values()) out.push({ t: normTarget({ kind: 'file', path: a.path, name: a.name }), a, raw: a });
+    // a file opened from "open another file" stays on the rail while it is on stage
+    if (S.target && !out.some((x) => x.t.key === S.target.key)) out.push({ t: S.target, a: null, raw: S.target, extra: true });
+    return out;
+  }
+  function paintRail() {
+    const items = artifacts();
+    const turns = store.state?.turns || [];
+    const dup = new Map();
+    for (const { t } of items) dup.set(t.name, (dup.get(t.name) || 0) + 1);
+    fill(railList, items.map(({ t, a, raw }) => {
+      const lens = candidates(lensList(), t)[0];
+      const liveT = a?.live_turn ? turns.find((x) => x.id === a.live_turn) : null;
+      const liveSeat = liveT?.seat || (a?.live_turn ? store.live.get(a.live_turn)?.seat : null);
+      const seats = (a?.seats || []).map((x) => x.seat);
+      const chip = h(`button.art${S.target && S.target.key === t.key ? '.cur' : ''}${liveSeat ? '.live' : ''}${S.hintSeat && seats.includes(S.hintSeat) ? '.hint' : ''}`,
+        { dataset: { key: t.key, path: t.path || t.src || '' }, style: liveSeat ? { '--seat': seatColor(liveSeat) } : {} },
+        lensIcon(lens, 32), h('span.art-name', breakable(shortName(t.name, 22))), dup.get(t.name) > 1 && t.path ? h('span.art-dir', shortName(t.path.split('/').slice(-2, -1)[0] || '', 10)) : null,
+        null); // who made it is shown by the wires (live / focused seat), not by unlabeled colour dots
+      tip(chip, () => kv([['path', t.path || t.src], ['lens', lens ? `${lens.id}` : '—'], ['last_step', raw.last_step ?? '—'], ['size', fmtBytes(t.size)], a?.live_turn ? ['live_turn', a.live_turn] : null,
+        ...(a?.seats || []).map((x) => [store.label(x.seat), `${x.steps} steps · last ${x.last_step}`])]));
+      chip.onclick = () => open(t, { step: null });
+      return chip;
+    }));
+    rail.classList.toggle('empty', !items.length);
+    moreBtn.hidden = !canBrowse || (!items.length && !S.target);
+    ui.wires();
+  }
+  /* "open another file": every known file, searched by substring. Hidden until the kernel answers ?all=1. */
+  let canBrowse = false;
+  const filePopup = anchoredPopup();
+  (async () => { const r = await api.targetsAll('', 1).catch(() => null); canBrowse = !!r; paintRail(); if (!S.target) load(); ui.wires(); })();
+  moreBtn.onclick = () => openFilePop(moreBtn);
+  function openFilePop(anchor) {
+    if (filePopup.toggleClose(anchor)) return;
+    if (!canBrowse) { toast('这个内核不支持浏览全部文件', 'warn'); return; }
+    const inp = h('input.ngo-input.op-in', { spellcheck: false, placeholder: '按文件名搜索…' });
+    const list = h('div.op-list');
+    const pop = h('div.open-pop.ngo-box.ngo-pop', h('div.op-row', icon('fsearch', 16), inp), list);
+    const run = debounce(async () => {
+      const r = await api.targetsAll(inp.value.trim(), 40).catch(() => null);
+      if (!r) { fill(list); return; }
+      fill(list, r.targets.map((x) => {
+        const t = normTarget(x);
+        const it = h('button.op-item', lensIcon(candidates(lensList(), t)[0], 16), h('span.op-name', t.name), h('span.op-dir', shortName((t.path || '').split('/').slice(-2, -1)[0] || '', 16)));
+        tip(it, () => kv([['path', t.path || t.src]]));
+        it.onclick = () => { close(); open(t, { step: null }); };
+        return it;
+      }), r.total > r.targets.length ? h('div.op-more', Array.from({ length: 3 }, () => h('i'))) : null);
+    }, 160);
+    inp.addEventListener('input', run);
+    document.body.append(pop);
+    const r = anchor.getBoundingClientRect();
+    pop.style.left = clamp(r.right + 8, 6, window.innerWidth - 346) + 'px';
+    pop.style.top = clamp(r.top - 120, 40, window.innerHeight - 380) + 'px';
+    const close = filePopup.track(anchor, pop);
+    run();
+    inp.focus();
+  }
+  /** Empty stage: a quiet pixel glyph with zero tutorial prose. */
+  function emptyCard() {
+    return h('div.stage-empty', icon('folderopen', 32));
+  }
+
+  /* ---------- frames */
+  // A frame is good for exactly one registry record of its lens. That record carries lens.rev, the revision of the
+  // lens's own files: editing view.js / view.html changes it, the signature no longer matches, and the frame is
+  // mounted again (its view state — camera, sheet, scroll — comes back through stage:load.state).
+  const sig = (l) => JSON.stringify(l);
+  function makeFrame(lens, role) {
+    const src = `${lens.base}${lens.entry || 'view.html'}?lens=${encodeURIComponent(lens.id)}${lens.rev ? '&rev=' + encodeURIComponent(lens.rev) : ''}`;
+    const el = h('iframe.lens-frame', { src, title: lens.name || lens.id, allow: 'fullscreen; clipboard-read; clipboard-write' });
+    const f = { el, lensId: lens.id, sig: sig(lens), ready: false, role, last: null, info: null };
+    el.addEventListener('load', () => { hookPointer(el); hookSync(f); });
+    f.timer = setTimeout(() => { if (!f.ready && S.frames.includes(f)) { showErr(`${lens.id} · stage:ready`); report(false, `lens ${lens.id} never sent stage:ready`); } }, 15000);
+    return f;
+  }
+  // compare: the current version underneath, the previous one on top, uncovered left of the divider
+  const swipeBar = h('div.swipe-bar', h('button.swipe-grip', h('i.l'), h('i.r')));
+  const tagPrev = h('span.swipe-tag.prev', '前'), tagCur = h('span.swipe-tag.cur', '后');
+  tip(swipeBar.firstChild, () => h('div.tip-text', '拖动分界'));
+  function mount(lens) {
+    const want = S.compare ? ['cur', 'prev'] : ['cur'];
+    const ok = S.frames.length === want.length && S.frames.every((f, i) => f.lensId === lens.id && f.sig === sig(lens) && f.role === want[i]);
+    if (ok) return;
+    for (const f of S.frames) { clearTimeout(f.timer); f.el.remove(); }
+    S.frames = want.map((r) => makeFrame(lens, r));
+    frameHost.classList.toggle('swipe', S.compare);
+    fill(frameHost, S.frames.map((f) => h(`div.frame-cell.${f.role}`, f.el)), S.compare ? [swipeBar, tagPrev, tagCur] : null);
+    applySplit();
+    skel.hidden = false;
+  }
+  function barHeight() {
+    const f = curFrame();
+    try { const b = f?.el.contentDocument?.querySelector('.lt-bar'); if (b) return Math.round(b.getBoundingClientRect().bottom); } catch { /* cross-origin */ }
+    return 0;
+  }
+  function applySplit() {
+    if (!S.compare) return;
+    const cell = frameHost.querySelector('.frame-cell.prev');
+    const W = frameHost.clientWidth || 1;
+    const x = Math.round(W * S.split);
+    const top = barHeight();
+    if (cell) cell.style.clipPath = `inset(${top}px ${W - x}px 0 0)`;
+    swipeBar.style.left = x + 'px';
+    swipeBar.style.top = top + 'px';
+    tagPrev.style.top = tagCur.style.top = top + 8 + 'px';
+  }
+  // drag: the frames stop taking the pointer while dragging, so the moves reach this document wherever they go
+  swipeBar.firstChild.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    frameHost.classList.add('dragging');
+    const mv = (ev) => { const r = frameHost.getBoundingClientRect(); S.split = clamp((ev.clientX - r.left) / r.width, 0.02, 0.98); applySplit(); };
+    const up = () => { window.removeEventListener('pointermove', mv, true); window.removeEventListener('pointerup', up, true); frameHost.classList.remove('dragging'); };
+    window.addEventListener('pointermove', mv, true); window.addEventListener('pointerup', up, true);
+  });
+  new ResizeObserver(() => applySplit()).observe(frameHost);
+  /** Compare: scrolling one side scrolls the same element on the other (same lens = same DOM shape). */
+  function hookSync(f) {
+    let doc; try { doc = f.el.contentDocument; void doc.body; } catch { return; }
+    if (!doc || doc.__hbSync) return;
+    doc.__hbSync = true;
+    const mark = () => { S.driver = f; };
+    for (const ev of ['wheel', 'pointerdown', 'keydown']) doc.addEventListener(ev, mark, true);
+    doc.addEventListener('scroll', (ev) => {
+      if (!S.compare || S.driver !== f) return;
+      const other = S.frames.find((x) => x !== f);
+      let od; try { od = other?.el.contentDocument; } catch { return; }
+      if (!od) return;
+      const src = ev.target === doc ? doc.scrollingElement : ev.target;
+      const path = [];
+      for (let el = src; el && el !== doc.documentElement && el.parentElement; el = el.parentElement) path.unshift([...el.parentElement.children].indexOf(el));
+      let dst = src === doc.scrollingElement ? od.scrollingElement : od.documentElement;
+      if (src !== doc.scrollingElement) for (const i of path) dst = dst?.children?.[i];
+      if (!dst) return;
+      dst.scrollTop = src.scrollTop; dst.scrollLeft = src.scrollLeft;
+    }, true);
+  }
+  function send(f, msg) {
+    if (!f || !f.ready || !f.el.contentWindow) return false;
+    f.el.contentWindow.postMessage({ hb: 1, ...msg }, '*');
+    return true;
+  }
+  const curFrame = () => S.frames.find((f) => f.role === 'cur') || null;
+
+  /* ---------- stage:load */
+  function versionAt(at) {
+    const t = S.target;
+    const tch = touching(t);
+    const cur = [...tch].reverse().find((s) => at == null || s.n <= at) || null;
+    const curFile = cur && cur.files.find((f) => samePath(f.path, t.path));
+    const before = cur ? [...tch].reverse().find((s) => {
+      const f = s.files.find((x) => samePath(x.path, t.path));
+      return s.n < cur.n && f && f.change !== 'D' && !(f.sha && curFile?.sha && f.sha === curFile.sha);
+    }) : null;
+    const beforeFile = before && before.files.find((f) => samePath(f.path, t.path));
+    return { cur, curFile, before, beforeFile };
+  }
+  function buildLoad(role) {
+    const t = S.target;
+    const head = headStep();
+    let at = S.viewStep ?? (head ? head.n : null);
+    let live = S.viewStep == null;
+    let url, prev = null, size = t.size, mtime = t.mtime;
+    if (t.kind === 'file') {
+      let v = versionAt(at);
+      if (role === 'prev') {
+        if (v.before) { at = v.before.n; live = false; v = versionAt(at); } else { at = null; }
+      }
+      url = live ? t.kernelUrl || api.fsUrl(t.path, 'live') : api.fsUrl(t.path, at);
+      if (v.cur) {
+        if (v.before && v.curFile?.change !== 'A' && !snapless(v.beforeFile)) prev = { url: api.fsUrl(t.path, v.before.n), step: v.before.n };
+        if (v.curFile && v.curFile.size != null) size = v.curFile.size;
+        if (!live) mtime = v.cur.ts;
+      }
+    } else url = t.src;
+    const st = at == null ? null : store.steps.find((s) => s.n === at) || null;
+    const lid = S.frames[0]?.lensId;
+    return {
+      type: 'stage:load',
+      target: { kind: t.kind, path: t.path, name: t.name, ext: t.ext, url, size, mtime },
+      step: { n: at, label: st?.label || '', ts: st?.ts || null, live },
+      prev: role === 'prev' ? null : prev,
+      annotations: role === 'prev' ? [] : annotationsFor(),
+      state: S.states.get(stateKey(lid)) ?? null,
+      mode: { annotate: S.annotate && role === 'cur' },
+      theme: 'light',
+      chrome: 'compact',
+      tokens: tokens(),
+    };
+  }
+  /** Reviewing a step whose bytes of this file were never kept: a picture of "nothing kept", not an error, and the
+   *  lens is not asked to load bytes that do not exist. The kernel says so in resolve().stored; without that field the
+   *  step record (no sha) is the hint, and a 404 from the lens is the last word (see stage:rendered). */
+  function showNoSnap(on) {
+    S.noSnap = !!on;
+    noSnap.hidden = !S.noSnap;
+    frameHost.classList.toggle('nosnap', S.noSnap);
+  }
+  async function snapGap(t, at) {
+    if (!t || t.kind !== 'file' || at == null) return false;
+    const r = await api.resolve(t.path, at).catch(() => null);
+    return r && typeof r.stored === 'boolean' ? !r.stored && r.exists !== false : snapless(versionAt(at).curFile);
+  }
+  function sendLoads() {
+    if (S.noSnap) return;
+    for (const f of S.frames) {
+      if (!f.ready) continue;
+      const msg = buildLoad(f.role);
+      f.last = msg;
+      f.pendingRender = true;
+      send(f, msg);
+    }
+  }
+  function load() {
+    S.info = null;
+    const t = S.target, at = S.viewStep;
+    const reviewing = !!t && t.kind === 'file' && at != null;
+    if (!reviewing) showNoSnap(false);
+    paintBar(); paintTimeline(); paintRail();
+    if (!t) {
+      for (const f of S.frames) { clearTimeout(f.timer); f.el.remove(); }
+      S.frames = [];
+      fill(frameHost, emptyCard());
+      clearErr();
+      skel.hidden = true;
+      report(true, null);
+      return;
+    }
+    const lens = currentLens();
+    if (!lens) { showErr('no lens'); report(false, 'no lens'); return; }
+    if (!reviewing) { mount(lens); sendLoads(); return; }
+    // reviewing: first ask whether that version exists at all
+    snapGap(t, at).then((gap) => {
+      if (S.target !== t || S.viewStep !== at) return;
+      showNoSnap(gap);
+      if (gap) { S.compare = false; skel.hidden = true; clearErr(); paintTimeline(); report(true, null); }
+      mount(lens);
+      sendLoads();
+    });
+  }
+  function showErr(text) {
+    skel.hidden = true;
+    let e = view.querySelector('.stage-err');
+    if (!e) { e = h('div.stage-err.ngo-box', icon('warning', 32), h('span')); view.append(e); }
+    e.querySelector('span').textContent = text;
+  }
+  function clearErr() { view.querySelector('.stage-err')?.remove(); }
+
+  /* ---------- messages from lenses */
+  window.addEventListener('message', (e) => {
+    const m = e.data;
+    if (!m || m.hb !== 1 || typeof m.type !== 'string') return;
+    const f = S.frames.find((x) => x.el.contentWindow === e.source);
+    if (!f) return;
+    switch (m.type) {
+      case 'stage:ready':
+        f.ready = true; clearTimeout(f.timer);
+        if (S.noSnap) { skel.hidden = true; break; }
+        { const msg = buildLoad(f.role); f.last = msg; f.pendingRender = true; send(f, msg); }
+        break;
+      case 'stage:rendered':
+        if (f.last && m.step != null && f.last.step.n != null && m.step !== f.last.step.n) break; // stale
+        f.pendingRender = false;
+        if (!S.frames.some((x) => x.pendingRender)) skel.hidden = true;
+        if (m.ok === false && S.viewStep != null && /\b404\b/.test(String(m.error || ''))) { clearErr(); showNoSnap(true); }
+        else if (m.ok === false) showErr(m.error || 'render failed'); else clearErr();
+        if (f.role === 'cur') { S.info = m.info || null; paintTimeline(); }
+        if (f.role === 'cur' && S.pendingFocus) { send(f, { type: 'stage:focus', ...S.pendingFocus }); S.pendingFocus = null; }
+        if (S.compare) setTimeout(applySplit, 30);
+        if (f.role === 'cur') report(m.ok !== false || S.noSnap, m.ok === false && !S.noSnap ? m.error || 'render failed' : null);
+        break;
+      case 'stage:select':
+        if (f.role !== 'cur') break;
+        S.sel = freeze(m, f);
+        showPinKey();
+        break;
+      case 'stage:annotate':
+        if (f.role !== 'cur') break;
+        S.sel = freeze(m, f);
+        askNote();
+        break;
+      case 'stage:state':
+        if (S.target && f.role === 'cur') S.states.set(stateKey(f.lensId), m.state);
+        break;
+      default: break;
+    }
+  });
+  /** A point someone made on the artefact, frozen with what it was made on: the target and the step this frame was
+   *  showing at that moment (what the host itself loaded into it), not whatever the stage shows when the note is
+   *  confirmed later. */
+  function freeze(m, f) {
+    const st = f.last?.step || null;
+    return { ...m, lens: f.lensId, at: { target: S.target, step: st && !st.live ? st.n ?? null : null, live: !st || !!st.live } };
+  }
+  function report(ok, error) {
+    if (S.readyReported) return;
+    S.readyReported = true;
+    window.__HB_STAGE_READY = { ok: !!ok, lens: S.frames[0]?.lensId || null, step: curFrame()?.last?.step?.n ?? null, error: error || null };
+    ui.stageReady?.();
+  }
+
+  /* ---------- pointer tracking inside (same-origin) lens frames, for the pin key position */
+  function hookPointer(iframe, ox = 0, oy = 0, depth = 0) {
+    let w;
+    try { w = iframe.contentWindow; void w.document; } catch { return; }
+    const onDown = (ev) => {
+      const r = iframe.getBoundingClientRect();
+      const vr = view.getBoundingClientRect();
+      S.lastPt = { x: r.left - vr.left + ev.clientX + ox, y: r.top - vr.top + ev.clientY + oy, t: Date.now() };
+    };
+    try { w.addEventListener('pointerdown', onDown, true); } catch { return; }
+    if (depth > 2) return;
+    const scan = () => {
+      try { for (const inner of w.document.querySelectorAll('iframe')) if (!inner.__hbHooked) { inner.__hbHooked = true; inner.addEventListener('load', () => hookInner(inner)); hookInner(inner); } } catch { /* cross-origin */ }
+    };
+    const hookInner = (inner) => {
+      let iw; try { iw = inner.contentWindow; void iw.document; } catch { return; }
+      try {
+        iw.addEventListener('pointerdown', (ev) => {
+          const r = inner.getBoundingClientRect();
+          const outer = iframe.getBoundingClientRect();
+          const vr = view.getBoundingClientRect();
+          const sx = r.width / (inner.clientWidth || r.width) || 1;
+          S.lastPt = { x: outer.left - vr.left + r.left + ev.clientX * sx, y: outer.top - vr.top + r.top + ev.clientY * sx, t: Date.now() };
+        }, true);
+      } catch { /* ignore */ }
+    };
+    scan();
+    try { new w.MutationObserver(scan).observe(w.document, { childList: true, subtree: true }); } catch { /* ignore */ }
+  }
+  function pointPos() {
+    const vr = view.getBoundingClientRect();
+    if (S.lastPt && Date.now() - S.lastPt.t < 4000) return { x: clamp(S.lastPt.x, 12, vr.width - 12), y: clamp(S.lastPt.y, 12, vr.height - 12) };
+    return { x: vr.width / 2, y: vr.height / 2 };
+  }
+  function showPinKey() {
+    const p = pointPos();
+    pinKey.hidden = false;
+    pinKey.style.left = p.x + 'px'; pinKey.style.top = p.y + 'px';
+    pinKey.classList.remove('ngo-pop'); void pinKey.offsetWidth; pinKey.classList.add('ngo-pop');
+    clearTimeout(S.pinTimer);
+    S.pinTimer = setTimeout(() => { pinKey.hidden = true; }, 9000);
+  }
+  tip(pinKey, () => S.sel ? kv([['locator', S.sel.locator], S.sel.excerpt ? ['excerpt', String(S.sel.excerpt).slice(0, 100)] : null]) : null);
+  // after a click the key flips to a check for a moment (the picture says "carried", no words needed)
+  pinKey.onclick = async () => {
+    hideTip(); clearTimeout(S.pinTimer);
+    await carry(S.sel, '');
+    fill(pinKey, icon('check', 16), h('span', '已引用')); pinKey.classList.add('done'); pinKey.hidden = false;
+    pinKey.classList.remove('ngo-pop'); void pinKey.offsetWidth; pinKey.classList.add('ngo-pop');
+    S.pinTimer = setTimeout(() => { pinKey.hidden = true; pinKey.classList.remove('done'); fill(pinKey, icon('bookmark', 16), h('span', '引用')); }, 2600);
+  };
+
+  function askNote() {
+    const p = pointPos();
+    const sel = S.sel; // this note is about that point, whatever is selected or shown by the time it is confirmed
+    const inp = h('input.note-in', { spellcheck: false });
+    const done = (keep) => { notePop.hidden = true; if (keep) carry(sel, inp.value.trim()); };
+    inp.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); done(true); }
+      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); done(false); }
+    });
+    fill(notePop, h('span.ref-pin'), inp, h('button.ngo-btn.primary.note-ok', { onclick: () => done(true) }, icon('check', 16), h('span', '确定')));
+    inp.placeholder = '写一句批注，回车带回对话';
+    notePop.hidden = false;
+    notePop.style.left = clamp(p.x - 20, 8, view.clientWidth - 300) + 'px';
+    notePop.style.top = clamp(p.y + 18, 8, view.clientHeight - 60) + 'px';
+    notePop.classList.remove('ngo-pop'); void notePop.offsetWidth; notePop.classList.add('ngo-pop');
+    setTimeout(() => inp.focus(), 0);
+  }
+
+  /** Carry a stage anchor back to the composer; in the Electron shell attach a capture of the stage around it. */
+  async function carry(sel, note) {
+    const f = curFrame();
+    const at = sel?.at || { target: S.target, step: f?.last?.step?.live ? null : f?.last?.step?.n ?? null, live: !!f?.last?.step?.live };
+    const tgt = at.target;
+    if (!sel || !tgt) return;
+    const ref = {
+      path: tgt.kind === 'file' ? tgt.path : tgt.src, step: at.step,
+      lens: sel.lens, locator: sel.locator || '', anchor: sel.anchor ?? null, excerpt: sel.excerpt || '',
+    };
+    if (note) ref.note = note;
+    // the picture is only taken while the stage still shows what the point was made on
+    const nowStep = f?.last?.step?.live ? null : f?.last?.step?.n ?? null;
+    const sameView = !!S.target && S.target.key === tgt.key && nowStep === at.step;
+    if (sameView && window.hbShell && typeof window.hbShell.capture === 'function') {
+      try {
+        const p = pointPos();
+        const vr = view.getBoundingClientRect();
+        const w = Math.min(420, vr.width), hh = Math.min(280, vr.height);
+        const rect = { x: Math.round(vr.left + clamp(p.x - w / 2, 0, vr.width - w)), y: Math.round(vr.top + clamp(p.y - hh / 2, 0, vr.height - hh)), width: Math.round(w), height: Math.round(hh) };
+        pinKey.style.visibility = 'hidden';
+        const bytes = await window.hbShell.capture(rect);
+        pinKey.style.visibility = '';
+        if (bytes && bytes.byteLength) {
+          const blob = new Blob([bytes], { type: 'image/png' });
+          ref._thumb = URL.createObjectURL(blob);
+          const up = await api.upload(`anchor-${Date.now()}.png`, bytes, 'image/png').catch(() => null);
+          if (up && up.path) ref.image = up.path;
+        }
+      } catch (e) { console.warn('[stage] capture', e); }
+    }
+    ui.chat.addRef(ref);
+    pushAnnotations();
+  }
+
+  /* ---------- annotations shown on the artefact: composer drafts + sent refs on this target + a hovered decision */
+  function annotationsFor() {
+    const t = S.target;
+    if (!t) return [];
+    const hit = (r) => { const rp = r.path || r.url; return t.kind === 'file' ? samePath(rp, t.path) : rp === t.src; };
+    const out = [];
+    for (const e of store.entries) {
+      if (!(e.refs || []).length || e.kind === 'worklog') continue;
+      (e.refs || []).forEach((r, i) => { if (r && hit(r) && r.locator) out.push({ id: `e${e.seq}.${i}`, locator: r.locator, anchor: r.anchor ?? null, note: r.note || r.excerpt || e.text, from: e.from, state: e.state === 'resolved' ? 'resolved' : 'open' }); });
+    }
+    const drafts = ui.chat?.refs?.() || [];
+    drafts.forEach((r, i) => { if (hit(r) && r.locator) out.push({ id: `d${i}`, locator: r.locator, anchor: r.anchor ?? null, note: r.note || '', from: 'you', state: 'open' }); });
+    if (S.temp && hit(S.temp.ref)) out.push({ id: `w${S.temp.seq}`, locator: S.temp.ref.locator, anchor: S.temp.ref.anchor ?? null, note: S.temp.text, from: S.temp.from, state: 'open' });
+    return out;
+  }
+  function pushAnnotations() { const f = curFrame(); send(f, { type: 'stage:annotations', annotations: annotationsFor() }); }
+
+  /* ---------- top bar: the artefact's name, live / reviewing, lens switch, annotate */
+  function paintBar() {
+    const t = S.target;
+    stageBar.hidden = !t;
+    if (!t) return;
+    const lens = currentLens();
+    const reviewing = S.viewStep != null;
+    fill(nameEl, lens ? lensIcon(lens, 16) : null, h('span.sb-title', t.name),
+      h(`span.sb-state${reviewing ? '.review' : '.live'}`, h(reviewing ? 'span.review-dot' : 'span.live-dot'), reviewing ? `回看 #${S.viewStep}` : '实时'));
+    fill(lensBtn, lens ? lensIcon(lens, 16) : null, h('span.sb-lens-name', '视图'), h('span.caret-t', '▾'));
+    lensBtn.hidden = candidates(lensList(), t).length < 2;
+    annBtn.setAttribute('aria-pressed', S.annotate ? 'true' : 'false');
+    annBtn.disabled = !t;
+    paintLayout();
+  }
+  lensBtn.onclick = () => {
+    const t = S.target;
+    const cands = candidates(lensList(), t);
+    const cur = currentLens();
+    ui.menu(lensBtn, cands.map((l) => ({ node: h('span.menu-lens', lensIcon(l, 16), h('span', l.name || l.id)), on: l.id === cur?.id, act: () => { S.lensPick.set(t.key, l.id); S.forceLens = null; load(); } })));
+  };
+  annBtn.onclick = () => setAnnotate(!S.annotate);
+  function setAnnotate(on) {
+    S.annotate = on; paintBar();
+    const f = curFrame(); send(f, { type: 'stage:mode', annotate: on });
+    view.classList.toggle('annotating', on);
+  }
+
+  /* ---------- timeline: one cell per step, colour = the seat that changed it */
+  function stepTip(s, isCur) {
+    const files = (s.files || []).filter(Boolean);
+    const ch = isCur && S.info?.changes ? S.info.changes : null;
+    return h('div.step-tip',
+      h('div.stt-who', s.seat ? avatar(s.seat, store.label(s.seat), { size: 20 }) : h('span.av.ghost'), h('span', s.seat ? store.label(s.seat) : s.cause || '—'), h('span.stt-n', '#' + s.n)),
+      h('div.stt-files', files.slice(0, 6).map((f) => h('div.stt-f', h(`i.c-${f.change}`), h('span', basename(f.path)))), files.length > 6 ? h('div.stt-more', '…') : null),
+      ch ? h('div.stt-chg', h('span.a', '+' + (ch.added ?? 0)), h('span.c', '~' + (ch.changed ?? 0)), h('span.r', '-' + (ch.removed ?? 0))) : null,
+      h('div.stt-ts', fmtTime(s.ts)));
+  }
+  function paintTimeline() {
+    const steps = store.steps;
+    timeline.hidden = !S.target && !steps.some((s) => !s.baseline);
+    const head = headStep();
+    const cur = S.viewStep ?? head?.n;
+    const tch = new Set(touching(S.target).map((s) => s.n));
+    const ch = S.info?.changes || null;
+    fill(tlTrack, steps.map((s) => {
+      const isCur = s.n === cur;
+      const c = h(`button.tl-cell${isCur ? '.cur' : ''}${s.n === head?.n ? '.head' : ''}${isCur && S.viewStep != null ? '.review' : ''}${tch.has(s.n) ? '.touch' : ''}${s.seat ? '' : '.noseat'}`,
+        { dataset: { n: s.n }, style: s.seat ? { '--seat': seatColor(s.seat) } : {} },
+        isCur && ch ? h('span.tl-chg', ch.added ? h('i.a') : null, ch.changed ? h('i.c') : null, ch.removed ? h('i.r') : null) : null);
+      tip(c, () => stepTip(s, isCur), { delay: 120 });
+      return c;
+    }));
+    liveBtn.hidden = S.viewStep == null;
+    cmpBtn.setAttribute('aria-pressed', S.compare ? 'true' : 'false');
+    const v = S.target ? versionAt(S.viewStep ?? head?.n) : {};
+    cmpBtn.disabled = !S.target || !v.before || snapless(v.beforeFile) || S.noSnap;
+    cmpBtn.hidden = cmpBtn.disabled;
+    const curEl = tlTrack.querySelector('.tl-cell.cur');
+    if (curEl) tlTrack.scrollLeft = Math.max(0, curEl.offsetLeft - tlTrack.clientWidth / 2);
+  }
+  // click / drag to scrub
+  let scrubbing = false;
+  const cellAt = (x, y) => document.elementFromPoint(x, y)?.closest?.('.tl-cell');
+  tlTrack.ondblclick = (e) => {
+    const cell = e.target.closest('.tl-cell') || cellAt(e.clientX, e.clientY);
+    if (!cell) return;
+    const n = Number(cell.dataset.n);
+    toggleWindow('step', () => ui.openWindow('step', cell, { n }), (w) => w._stepN === n);
+  };
+  tlTrack.addEventListener('pointerdown', (e) => { const c = cellAt(e.clientX, e.clientY); if (!c) return; scrubbing = true; tlTrack.setPointerCapture(e.pointerId); review(Number(c.dataset.n)); });
+  tlTrack.addEventListener('pointermove', rafThrottle((e) => {
+    if (!scrubbing) return;
+    const r = tlTrack.getBoundingClientRect();
+    const c = cellAt(clamp(e.clientX, r.left + 2, r.right - 2), r.top + r.height / 2);
+    if (c && Number(c.dataset.n) !== (S.viewStep ?? headStep()?.n)) review(Number(c.dataset.n));
+  }));
+  tlTrack.addEventListener('pointerup', () => { scrubbing = false; });
+  liveBtn.onclick = () => { S.viewStep = null; load(); };
+  cmpBtn.onclick = () => { S.compare = !S.compare; load(); };
+
+  /** Look at step n — explicitly, so its stored snapshot is what is shown, also when n is the newest step (the file
+   *  on disk may have moved on since without a new step). Only the "back to live" key returns to the live file. */
+  function review(n) {
+    S.viewStep = n;
+    const st = store.steps.find((s) => s.n === n);
+    if (S.target && S.target.kind === 'file' && st) {
+      const existed = touching(S.target).some((s) => s.n <= n);
+      if (!existed && st.files && st.files.length) S.target = normTarget(st.files.find((f) => f.change !== 'D') || st.files[0]);
+    } else if (!S.target && st && st.files?.length) S.target = normTarget(st.files[0]);
+    load();
+  }
+
+  /* ---------- open / follow */
+  function open(raw, { step = undefined, lens = null } = {}) {
+    let t = normTarget(raw);
+    if (!t) return;
+    const known = store.targets.map(normTarget).find((x) => x && x.key === t.key);
+    if (known) t = known;
+    if (lens && lensById(lens)) S.lensPick.set(t.key, lens);
+    if (step !== undefined) S.viewStep = step;
+    const changed = !S.target || S.target.key !== t.key;
+    S.target = t;
+    if (changed) S.compare = false;
+    ui.layout?.autoOpenStage?.();
+    load();
+  }
+  function openRef(ref) {
+    const raw = ref.path ? (isUrl(ref.path) ? { kind: 'url', url: ref.path } : ref.path) : ref.url;
+    if (!raw) return;
+    const t = normTarget(raw);
+    // a reference that names a step is opened at that step's snapshot — never quietly turned into the live file
+    const step = ref.step != null && t.kind === 'file' && Number.isFinite(Number(ref.step)) ? Number(ref.step) : null;
+    S.pendingFocus = ref.locator || ref.anchor ? { locator: ref.locator, anchor: ref.anchor ?? null } : null;
+    const same = S.target && S.target.key === t.key && S.viewStep === step;
+    if (same && S.pendingFocus) { send(curFrame(), { type: 'stage:focus', ...S.pendingFocus }); S.pendingFocus = null; return; }
+    open(raw, { step, lens: ref.lens });
+  }
+  /** Hovering a decision badge: focus its anchor (and drop a numbered pin there), or review the step it maps to. */
+  function anchorHover(anchor, w) {
+    clearTimeout(S.restoreTimer);
+    if (!anchor) {
+      S.restoreTimer = setTimeout(() => {
+        const had = S.temp; S.temp = null;
+        if (S.hoverSaved) { const sv = S.hoverSaved; S.hoverSaved = null; S.target = sv.target; S.viewStep = sv.viewStep; load(); }
+        else if (had) pushAnnotations();
+        paintRail();
+      }, 350);
+      return null;
+    }
+    if (!S.hoverSaved) S.hoverSaved = { target: S.target, viewStep: S.viewStep };
+    if (anchor.ref) {
+      S.temp = { ref: anchor.ref, seq: w.seq, text: w.text, from: w.from };
+      const t = normTarget(anchor.ref.path || anchor.ref.url);
+      if (!S.target || S.target.key !== t.key) { S.target = t; S.viewStep = null; S.pendingFocus = { locator: anchor.ref.locator, anchor: anchor.ref.anchor ?? null }; load(); }
+      else { pushAnnotations(); send(curFrame(), { type: 'stage:focus', locator: anchor.ref.locator, anchor: anchor.ref.anchor ?? null }); }
+      paintRail();
+      return annotationsFor().findIndex((a) => a.id === `w${w.seq}`) + 1 || null;
+    }
+    if (anchor.step != null) {
+      const t = normTarget(anchor.path);
+      const vs = anchor.step;
+      if (!S.target || S.target.key !== t.key || S.viewStep !== vs) { S.target = t; S.viewStep = vs; load(); }
+      return null;
+    }
+    return null;
+  }
+  function hint(seat) { S.hintSeat = seat; paintRail(); for (const c of tlTrack.querySelectorAll('.tl-cell')) c.classList.toggle('hint', !!seat && store.steps.find((x) => x.n === Number(c.dataset.n))?.seat === seat); }
+
+  function onNewStep(step) {
+    paintTimeline();
+    if (!step) return;
+    if (S.viewStep != null || S.hoverSaved) { paintBar(); return; }
+    const files = (step.files || []).filter((f) => f.change !== 'D');
+    const touchesCur = S.target && S.target.kind === 'file' && files.some((f) => samePath(f.path, S.target.path));
+    if (S.follow && !touchesCur) {
+      let best = null, bestP = -Infinity;
+      for (const f of files) { const l = candidates(lensList(), normTarget(f))[0]; const p = l ? Number(l.priority) || 0 : -Infinity; if (p > bestP) { best = f; bestP = p; } }
+      if (best && (bestP > 0 || !S.target)) { S.target = normTarget(best); S.compare = false; ui.layout?.autoOpenStage?.(); load(); return; }
+    }
+    if (files.length) ui.layout?.autoOpenStage?.();
+    if (touchesCur || !S.target) load(); else paintBar();
+  }
+  root.addEventListener('dragover', (ev) => { if ([...(ev.dataTransfer?.types || [])].includes('Files')) { ev.preventDefault(); view.classList.add('dropping'); } });
+  root.addEventListener('dragleave', (ev) => { if (!root.contains(ev.relatedTarget)) view.classList.remove('dropping'); });
+  root.addEventListener('drop', (ev) => { view.classList.remove('dropping'); if (ev.dataTransfer?.files?.length) { ev.preventDefault(); ui.chat?.attachFiles?.(ev.dataTransfer.files); } });
+
+  store.on('steps', onNewStep);
+  store.on('targets', paintRail);
+  store.on('state', paintRail);
+  store.on('live', rafThrottle(paintRail));
+  store.on('entry', (e) => { if ((e.refs || []).length) pushAnnotations(); });
+  store.on('lenses', () => {
+    paintRail();
+    if (!S.target) return;
+    const want = currentLens();
+    const f = S.frames[0];
+    if (!want || !f || f.lensId !== want.id || f.sig !== sig(want)) load(); else paintBar();
+  });
+
+  /* ---------- initial target from deep link or the newest artefact a lens wants */
+  (function initial() {
+    const stepP = P.get('step');
+    if (stepP != null && stepP !== '' && !Number.isNaN(Number(stepP))) { const n = Number(stepP); const head = headStep(); S.viewStep = head ? Math.min(n, head.n) : null; }
+    const openP = P.get('open');
+    let t = null;
+    if (openP) t = store.targets.map(normTarget).find((x) => x.key === normTarget(openP).key) || normTarget(openP);
+    else {
+      const recent = [...store.steps].reverse().filter((s) => !s.baseline && (S.viewStep == null || s.n <= S.viewStep));
+      outer: for (const s of recent) for (const f of s.files || []) {
+        if (f.change === 'D') continue;
+        const l = candidates(lensList(), normTarget(f))[0];
+        if (l && (Number(l.priority) || 0) > 0) { t = normTarget(f); break outer; }
+      }
+      if (!t && store.targets[0]) t = normTarget(store.targets[0]);
+    }
+    S.target = t;
+    if (P.get('focus') && t) S.pendingFocus = { locator: P.get('focus'), anchor: null };
+    if (P.get('compare') === '1') S.compare = true;
+    view.classList.toggle('annotating', S.annotate);
+    load();
+  })();
+
+  const api_ = { open, openRef, review, setAnnotate, anchorHover, hint, carry, pushAnnotations, paintRail,
+    get S() { return S; }, frames: () => S.frames, rail, view, setCompare: (on) => { S.compare = on; load(); }, setSplit: (x) => { S.split = x; applySplit(); } };
+  if (window.hbShell?.headless) window.__HB_STAGE = api_; // test hook: automated shell runs only (see main.js)
+  return api_;
+}

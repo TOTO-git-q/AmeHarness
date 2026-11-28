@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Excel 表格</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../_sdk/lens.css">
+<link rel="stylesheet" href="view.css">
+<script src="../_sdk/lens.js"></script>
+<script src="../_vendor/xlsx/xlsx.full.min.js"></script>
+<script src="../_vendor/jszip/jszip.min.js"></script>
+</head>
+<body>
+<div id="app">
+  <div class="lt-bar">
+    <span class="xg-icon lt-info">📊</span>
+    <span class="lt-title" id="title">—</span>
+    <span class="lt-muted" id="step"></span>
+    <span class="lt-sep"></span>
+    <span class="lt-chg" id="chg" title="相对上一版本：新增 / 修改 / 清空的单元格"><span class="a">＋0</span><span class="c">～0</span><span class="r">－0</span></span>
+    <button class="lt-btn" id="prev-chg" title="上一处变动 (Shift+F8)" disabled>◀ 上一处</button>
+    <button class="lt-btn" id="next-chg" title="下一处变动 (F8)" disabled>下一处 ▶</button>
+    <span class="lt-grow"></span>
+    <span class="lt-muted" id="dims"></span>
+  </div>
+  <div class="xg-fbar">
+    <input id="namebox" class="xg-namebox" readonly value="">
+    <span class="xg-fx">fx</span>
+    <div id="formula" class="xg-formula"></div>
+    <div id="fval" class="xg-fval"></div>
+  </div>
+  <div id="grid" class="xg-grid">
+    <div id="scroller" class="xg-scroller"><div id="sizer" class="xg-sizer"></div></div>
+    <div id="view" class="xg-view hb-annotatable">
+      <div id="q-main" class="xg-q"></div>
+      <div id="q-top" class="xg-q"></div>
+      <div id="q-left" class="xg-q"></div>
+      <div id="q-corner" class="xg-q"></div>
+      <div id="ui" class="xg-ui"></div>
+      <div id="col-hdr" class="xg-hdr xg-colhdr"></div>
+      <div id="row-hdr" class="xg-hdr xg-rowhdr"></div>
+      <div id="corner-hdr" class="xg-cornerhdr" title="选择整个工作表"></div>
+      <div id="pins" class="xg-pins"></div>
+    </div>
+    <div id="msg" class="lt-msg">正在加载…</div>
+  </div>
+  <div id="tabs" class="xg-tabs"></div>
+</div>
+<script src="view.js"></script>
+</body>
+</html>

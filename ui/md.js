@@ -1,0 +1,178 @@
+// A small Markdown reader for seat replies. No dependencies and no HTML strings: every node is built with the DOM
+// API and every piece of text lands in a text node, so nothing a seat writes can become markup or script.
+// Blocks: fenced code (language bar + copy key), # / ## / ### headings, - / 1. lists, > quotes, --- rules, simple
+// pipe tables, paragraphs (single line breaks kept, as in a chat). Inline: `code`, **bold**, *italic*, [text](url)
+// and bare http(s) links (opened outside, no referrer).
+import { h } from './util.js';
+
+const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*([^`\s]*)[^`]*$/;
+const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+const RULE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
+const QUOTE = /^\s{0,3}>\s?(.*)$/;
+const BULLET = /^(\s{0,6})([-*+])\s+(.*)$/;
+const ORDERED = /^(\s{0,6})(\d{1,9})[.)]\s+(.*)$/;
+const TABLE_SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+const SAFE_URL = /^https?:\/\/[^\s<>"']+$/i;
+
+/** Copy text to the clipboard (async API first, a hidden textarea as the fallback). */
+export async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* fall back below */ }
+  const ta = h('textarea', { style: { position: 'fixed', left: '-9999px', top: '0' } });
+  ta.value = text;
+  document.body.append(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  ta.remove();
+  return ok;
+}
+
+/* ---------------------------------------------------------------- inline */
+const INLINE = [
+  { re: /`([^`\n]+)`/, make: (m) => h('code.md-ic', m[1]) },
+  { re: /\*\*([^*\n](?:[^\n]*?[^*\n])?)\*\*/, make: (m) => h('strong', inline(m[1])) },
+  { re: /__([^_\n](?:[^\n]*?[^_\n])?)__/, make: (m) => h('strong', inline(m[1])) },
+  { re: /(^|[^*\w])\*([^*\s](?:[^*\n]*?[^*\s])?)\*(?!\*)/, lead: true, make: (m) => h('em', inline(m[2])) },
+  { re: /\[([^\]\n]+)\]\(([^)\s]+)\)/, make: (m) => (SAFE_URL.test(m[2]) ? link(m[2], inline(m[1])) : m[0]) },
+  { re: /https?:\/\/[^\s<>"'`)\]]+[^\s<>"'`)\].,;:!?。，；：！？]/, make: (m) => link(m[0], m[0]) },
+];
+function link(href, kids) { return h('a.md-a', { href, target: '_blank', rel: 'noopener noreferrer' }, kids); }
+
+/** Inline Markdown -> an array of nodes / strings (strings become text nodes in h()). */
+export function inline(text) {
+  const out = [];
+  let rest = String(text ?? '');
+  while (rest) {
+    let best = null;
+    for (const p of INLINE) {
+      const m = p.re.exec(rest);
+      if (!m) continue;
+      const at = m.index + (p.lead ? m[1].length : 0);
+      if (!best || at < best.at) best = { p, m, at };
+    }
+    if (!best) { out.push(rest); break; }
+    const { p, m, at } = best;
+    if (at > 0) out.push(rest.slice(0, at));
+    out.push(p.make(m));
+    rest = rest.slice(m.index + m[0].length);
+  }
+  return out;
+}
+
+/** Text with its single line breaks kept (a chat paragraph). */
+function lines(text) {
+  const parts = String(text).split('\n');
+  return parts.flatMap((l, i) => (i ? [h('br'), ...inline(l)] : inline(l)));
+}
+
+/* ---------------------------------------------------------------- blocks */
+function codeBlock(lang, code) {
+  const btn = h('button.md-copy', { type: 'button' }, '复制');
+  let t = null;
+  btn.onclick = async (ev) => {
+    ev.stopPropagation();
+    const ok = await copyText(code);
+    btn.textContent = ok ? '✓ 已复制' : '复制失败';
+    btn.classList.toggle('done', ok);
+    clearTimeout(t);
+    t = setTimeout(() => { btn.textContent = '复制'; btn.classList.remove('done'); }, 1500);
+  };
+  return h('div.md-code', h('div.md-code-bar', h('span.md-lang', lang || 'code'), btn), h('pre.md-pre', h('code', code)));
+}
+
+function listBlock(rows, ordered) {
+  const el = h(ordered ? 'ol.md-list' : 'ul.md-list');
+  if (ordered && rows[0].n != null && rows[0].n !== 1) el.setAttribute('start', String(rows[0].n));
+  for (const r of rows) el.append(h('li', r.body.length > 1 ? blocks(r.body.join('\n')) : inline(r.body[0] || '')));
+  return el;
+}
+
+function tableBlock(head, body) {
+  const cells = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+  return h('div.md-table-wrap', h('table.md-table',
+    h('thead', h('tr', cells(head).map((c) => h('th', inline(c))))),
+    h('tbody', body.map((l) => h('tr', cells(l).map((c) => h('td', inline(c))))))));
+}
+
+/** Markdown text -> an array of block nodes. */
+function blocks(src) {
+  const L = String(src ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  let para = [];
+  const flush = () => { if (para.length) { out.push(h('p.md-p', lines(para.join('\n')))); para = []; } };
+  for (let i = 0; i < L.length; i++) {
+    const line = L[i];
+    const f = FENCE.exec(line);
+    if (f) {
+      flush();
+      const fence = f[1];
+      const body = [];
+      let j = i + 1;
+      for (; j < L.length; j++) {
+        const c = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(L[j]);
+        if (c && c[1][0] === fence[0] && c[1].length >= fence.length) break;
+        body.push(L[j]);
+      }
+      out.push(codeBlock(f[2], body.join('\n'))); // an unclosed fence (still streaming) runs to the end
+      i = j;
+      continue;
+    }
+    if (!line.trim()) { flush(); continue; }
+    const hd = HEADING.exec(line);
+    if (hd) { flush(); const n = Math.min(3, hd[1].length); out.push(h(`div.md-h.md-h${n}`, inline(hd[2]))); continue; }
+    if (RULE.test(line) && !para.length) { flush(); out.push(h('hr.md-hr')); continue; }
+    if (QUOTE.test(line)) {
+      flush();
+      const body = [];
+      while (i < L.length && QUOTE.test(L[i])) body.push(QUOTE.exec(L[i++])[1]);
+      i--;
+      out.push(h('blockquote.md-quote', blocks(body.join('\n'))));
+      continue;
+    }
+    if (line.includes('|') && i + 1 < L.length && TABLE_SEP.test(L[i + 1]) && L[i + 1].includes('-')) {
+      flush();
+      const head = line;
+      const body = [];
+      i += 2;
+      while (i < L.length && L[i].includes('|') && L[i].trim()) body.push(L[i++]);
+      i--;
+      out.push(tableBlock(head, body));
+      continue;
+    }
+    const b = BULLET.exec(line), o = b ? null : ORDERED.exec(line);
+    if (b || o) {
+      flush();
+      const ordered = !!o;
+      const rx = ordered ? ORDERED : BULLET;
+      const base = (b || o)[1].length;
+      const rows = [];
+      for (; i < L.length; i++) {
+        const m = rx.exec(L[i]);
+        if (m && m[1].length <= base + 1) { rows.push({ n: ordered ? Number(m[2]) : null, body: [m[3]] }); continue; }
+        if (!rows.length) break;
+        if (!L[i].trim()) {
+          // a blank line ends the list unless the next line carries on inside it (indented or another item)
+          const nx = L[i + 1];
+          if (nx != null && (/^\s{2,}\S/.test(nx) || rx.test(nx))) { rows[rows.length - 1].body.push(''); continue; }
+          break;
+        }
+        if (/^\s{2,}/.test(L[i]) || !(BULLET.test(L[i]) || ORDERED.test(L[i]) || FENCE.test(L[i]) || HEADING.test(L[i]) || QUOTE.test(L[i]))) {
+          rows[rows.length - 1].body.push(L[i].replace(/^\s{2,4}/, ''));
+          continue;
+        }
+        break;
+      }
+      i--;
+      out.push(listBlock(rows, ordered));
+      continue;
+    }
+    para.push(line);
+  }
+  flush();
+  return out;
+}
+
+/** Render a reply as Markdown into a container element. */
+export function renderMarkdown(text, cls = '') {
+  return h(`div.md${cls ? '.' + cls : ''}`, blocks(text));
+}

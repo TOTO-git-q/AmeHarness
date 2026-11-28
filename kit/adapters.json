@@ -1,0 +1,166 @@
+{
+  "_kernel": {
+    "default_hub": ".gemini/harness_hub",
+    "stream_parsers": {
+      "claude-stream": "MessageStream",
+      "codex-jsonl": "ThreadJsonl",
+      "agy-stream": "StepStream"
+    },
+    "parser_exports": {
+      "ClaudeStream": "MessageStream",
+      "CodexJsonl": "ThreadJsonl",
+      "AgyStream": "StepStream"
+    }
+  },
+  "_doc": "One entry per harness. exe: candidate argv prefixes (first that resolves wins; %VAR%/~ expanded). new/resume/fork: arg templates (fork = first turn of a forked seat: {handle} is the source's handle; without it the fork starts fresh); a nested list is a group dropped when any scalar placeholder in it is empty; a group that uses a list variable ({add_dir} {image} {image_dir} {access_args} {extra_args}) repeats once per element; access_args/extra_args are appended at the end when the template does not place them. access.<any name>: {args:[...], vars:{...}, lock?:'shared'} (shared = no workspace write lock; default exclusive). RULE: only mark a profile lock:'shared' when the harness itself keeps it from writing workspace files (read-only tools / sandbox); a profile that can edit files must stay exclusive, otherwise two turns write the same directory at once. A coordinating profile ('coord' here: read + shell for the blackboard CLI, no file-write tools) exists only where the harness can express exactly that. file_tools: tool names (claude-stream) whose successful result counts as a file write. ctx_window: optional context size hint for the UI. handle: uuid (kernel pre-generates {new_handle}) | stream (parser reports it). A resume template that uses {new_handle} switches the lease to that handle only after a successful turn. resume_fail: regexes on stderr/error text meaning the handle is gone. resume_handle_check: the harness silently starts a new conversation on a dead handle, so a different reported handle means lost. stdin_json: wrap the prompt into one JSON line ('{prompt}' is replaced). models/efforts: optional hint lists (prefer model_discovery over static lists). model_discovery: {kind:'json-file'|'cli-tsv'|'cli-lines'|'cli-json', paths?, items_path?, exclude?, fields?, args?, skip_regex?} discovers models dynamically from local CLI caches or commands. HUB/adapters.json overrides/extends entries by name (shallow merge; null removes a key).",
+  "claude": {
+    "exe": [
+      ["%APPDATA%/npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe"],
+      ["claude.exe"],
+      ["claude"]
+    ],
+    "new": ["-p", "--safe-mode", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+            ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
+            "{access_args}", "{extra_args}",
+            "--session-id", "{new_handle}"],
+    "resume": ["-p", "--safe-mode", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+               ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
+               "{access_args}", "{extra_args}",
+               "--resume", "{handle}", "--fork-session", "--session-id", "{new_handle}"],
+    "fork": ["-p", "--safe-mode", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+             ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
+             "{access_args}", "{extra_args}",
+             "--resume", "{handle}", "--fork-session", "--session-id", "{new_handle}"],
+    "access": {
+      "read": {"args": ["--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", "Read,Glob,Grep"], "lock": "shared"},
+      "coord": {"args": ["--permission-mode", "dontAsk", "--permission-prompts", "none", "--allowedTools", "Read,Glob,Grep,Bash,PowerShell"], "lock": "shared"},
+      "write": {"args": ["--permission-mode", "acceptEdits", "--permission-prompts", "none",
+                         "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash,PowerShell"]},
+      "full": {"args": ["--permission-mode", "bypassPermissions", "--permission-prompts", "none"]}
+    },
+    "clear_env": ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT"],
+    "file_tools": ["Edit", "Write", "MultiEdit", "NotebookEdit"],
+    "handle": "uuid",
+    "resume_fail": ["No conversation found"],
+    "parser": "claude-stream",
+    "vendor": "Anthropic",
+    "label": "Claude Code",
+    "default_access": "write",
+    "model_discovery": {
+      "kind": "json-file",
+      "paths": [
+        "~/.claude/cache/model-catalog/*-cc.json",
+        "~/.claude/cache/model-catalog/*-ccd.json"
+      ],
+      "items_path": "catalog.config.models",
+      "fields": {
+        "id": "id",
+        "label": "name",
+        "ctx_window": "runtime.max_input_tokens",
+        "efforts": "runtime.effort_levels",
+        "default_effort": "runtime.default_effort"
+      }
+    },
+    "access_meta": {
+      "read": {"label": "只读审阅", "desc": "仅浏览代码与文件，不改工程，不占写锁", "lock": "shared"},
+      "coord": {"label": "主控编排", "desc": "只读源码 + 可调用黑板 CLI 派活，不占写锁", "lock": "shared"},
+      "write": {"label": "读写施工", "desc": "可读写工程文件与运行命令（自动占写锁）"},
+      "full": {"label": "完全放权", "desc": "跳过工具权限确认（自动占写锁）"}
+    },
+    "ctx_window": 200000,
+    "cache_ttl_sec": 3600,
+    "timeout_sec": 3600
+  },
+  "codex": {
+    "exe": [
+      ["node", "%APPDATA%/npm/node_modules/@openai/codex/bin/codex.js"],
+      ["codex.exe"],
+      ["codex"]
+    ],
+    "new": ["exec", ["-m", "{model}"], ["-c", "model_reasoning_effort={effort}"],
+            "-c", "approval_policy=never", "--ignore-user-config", "-c", "windows.sandbox=unelevated",
+            "-s", "{sandbox}", "-C", "{cwd}", ["--add-dir", "{add_dir}"], ["-i", "{image}"],
+            "--skip-git-repo-check", "--json", "{access_args}", "{extra_args}", "-"],
+    "resume": ["exec", "resume", "{handle}", ["-m", "{model}"], ["-c", "model_reasoning_effort={effort}"],
+               "-c", "approval_policy=never", "--ignore-user-config", "-c", "windows.sandbox=unelevated",
+               "-c", "sandbox_mode={sandbox}", ["-c", "sandbox_workspace_write.writable_roots={add_dirs_json}"], ["-i", "{image}"],
+               "--skip-git-repo-check", "--json", "{access_args}", "{extra_args}", "-"],
+    "access": {
+      "read": {"vars": {"sandbox": "read-only"}, "lock": "shared"},
+      "write": {"vars": {"sandbox": "workspace-write"}},
+      "full": {"vars": {"sandbox": "danger-full-access"}}
+    },
+    "clear_env": [],
+    "handle": "stream",
+    "resume_fail": ["no rollout found", "thread/resume failed"],
+    "parser": "codex-jsonl",
+    "vendor": "OpenAI",
+    "label": "Codex CLI",
+    "default_access": "write",
+    "model_discovery": {
+      "kind": "json-file",
+      "paths": ["~/.codex/models_cache.json"],
+      "items_path": "models",
+      "exclude": {"visibility": "hide"},
+      "fields": {
+        "id": "slug",
+        "label": "display_name",
+        "ctx_window": "context_window",
+        "efforts": "supported_reasoning_levels",
+        "efforts_item_key": "effort",
+        "default_effort": "default_reasoning_level"
+      }
+    },
+    "access_meta": {
+      "read": {"label": "只读审阅", "desc": "read-only 沙盒，仅查代码不改文件，不占写锁", "lock": "shared"},
+      "write": {"label": "读写施工", "desc": "workspace-write 沙盒，可修改工作区与输出目录"},
+      "full": {"label": "完全放权", "desc": "danger-full-access 无沙盒限制"}
+    },
+    "ctx_window": 400000,
+    "cache_ttl_sec": 300,
+    "timeout_sec": 3600
+  },
+  "agy": {
+    "exe": [
+      ["%LOCALAPPDATA%/agy/bin/agy.exe"],
+      ["agy.exe"],
+      ["agy"]
+    ],
+    "new": ["--input-format", "stream-json", "--output-format", "stream-json",
+            ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
+            "{access_args}", "{extra_args}", "-p", ""],
+    "resume": ["--input-format", "stream-json", "--output-format", "stream-json",
+               ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
+               "--conversation", "{handle}", "{access_args}", "{extra_args}", "-p", ""],
+    "access": {
+      "read": {"args": ["--mode", "plan"], "lock": "shared"},
+      "write": {"args": ["--mode", "accept-edits"]},
+      "full": {"args": ["--dangerously-skip-permissions"]}
+    },
+    "stdin_json": {"event": "user", "message": {"content": "{prompt}"}},
+    "clear_env": [],
+    "handle": "stream",
+    "resume_handle_check": true,
+    "parser": "agy-stream",
+    "vendor": "Google",
+    "label": "Antigravity (AGY)",
+    "default_access": "write",
+    "model_discovery": {
+      "kind": "cli-tsv",
+      "args": ["models"],
+      "timeout_sec": 10,
+      "tier_order": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "effort_suffix_regex": "-(low|medium|high|xhigh|max|ultra)$",
+      "label_suffix_regex": "\\s*\\((Low|Medium|High|XHigh|Max|Ultra)\\)$"
+    },
+    "access_meta": {
+      "read": {"label": "只读审阅", "desc": "plan 模式，仅规划与阅读，不占写锁", "lock": "shared"},
+      "write": {"label": "读写施工", "desc": "accept-edits 模式，可读写工作区文件"},
+      "full": {"label": "完全放权", "desc": "跳过所有工具权限确认"}
+    },
+    "efforts": [],
+    "ctx_window": 1000000,
+    "cache_ttl_sec": 300,
+    "timeout_sec": 3600
+  }
+}

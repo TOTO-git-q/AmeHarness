@@ -1,0 +1,18 @@
+{
+  "id": "media-diff",
+  "name": "图像 / PDF / 代码对比",
+  "icon": "icon.png",
+  "version": "1.0.0",
+  "entry": "view.html",
+  "priority": 20,
+  "match": {
+    "ext": [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".pdf",
+            ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".json", ".jsonl", ".md", ".txt", ".log", ".css", ".scss",
+            ".html", ".htm", ".xml", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".sh", ".bash", ".ps1", ".bat", ".r", ".R", ".rmd",
+            ".sql", ".c", ".h", ".cpp", ".hpp", ".cs", ".java", ".kt", ".go", ".rs", ".rb", ".php", ".lua", ".jl", ".m", ".tex", ".bib", ".csv", ".tsv", ".do", ".sas"],
+    "glob": [],
+    "url": [],
+    "mime": ["image/*", "application/pdf", "text/*"]
+  },
+  "capabilities": ["diff", "annotate"]
+}

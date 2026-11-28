@@ -1,0 +1,112 @@
+{
+  "desktop-web": [
+    {
+      "label": "导出向导网页",
+      "name": "index.html",
+      "versions": [
+        "samples/web/v1/index.html",
+        "samples/web/v2/index.html",
+        "samples/web/v3/index.html"
+      ]
+    }
+  ],
+  "docx-page": [
+    {
+      "label": "统计分析稿件",
+      "name": "manuscript.docx",
+      "versions": [
+        "samples/docx/manuscript_v1.docx",
+        "samples/docx/manuscript_v2.docx",
+        "samples/docx/manuscript_v3.docx"
+      ]
+    }
+  ],
+  "xlsx-grid": [
+    {
+      "label": "亚组汇总工作簿",
+      "name": "subgroup.xlsx",
+      "versions": [
+        "samples/xlsx/subgroup_v1.xlsx",
+        "samples/xlsx/subgroup_v2.xlsx",
+        "samples/xlsx/subgroup_v3.xlsx"
+      ]
+    },
+    {
+      "label": "访视 CSV",
+      "name": "visits.csv",
+      "versions": [
+        "samples/xlsx/visits.csv"
+      ]
+    }
+  ],
+  "pptx-deck": [
+    {
+      "label": "中期汇报",
+      "name": "deck.pptx",
+      "versions": [
+        "samples/pptx/deck_v1.pptx",
+        "samples/pptx/deck_v2.pptx",
+        "samples/pptx/deck_v3.pptx"
+      ]
+    }
+  ],
+  "three-stage": [
+    {
+      "label": "房间逐步搭建",
+      "name": "room.scene.js",
+      "versions": [
+        "samples/three/room_v1.scene.js",
+        "samples/three/room_v2.scene.js",
+        "samples/three/room_v3.scene.js",
+        "samples/three/room_v4.scene.js"
+      ]
+    },
+    {
+      "label": "椅子 GLB",
+      "name": "chair.glb",
+      "versions": [
+        "samples/three/chair.glb"
+      ]
+    },
+    {
+      "label": "花瓶 OBJ",
+      "name": "vase.obj",
+      "versions": [
+        "samples/three/vase.obj"
+      ]
+    }
+  ],
+  "media-diff": [
+    {
+      "label": "森林图 PNG",
+      "name": "forest.png",
+      "versions": [
+        "samples/media/forest_v1.png",
+        "samples/media/forest_v2.png"
+      ]
+    },
+    {
+      "label": "中期统计表 PDF",
+      "name": "interim_tables.pdf",
+      "versions": [
+        "samples/media/interim_tables_v1.pdf",
+        "samples/media/interim_tables_v2.pdf"
+      ]
+    },
+    {
+      "label": "Cox 脚本",
+      "name": "cox_subgroups.py",
+      "versions": [
+        "samples/media/cox_subgroups_v1.py",
+        "samples/media/cox_subgroups_v2.py"
+      ]
+    },
+    {
+      "label": "KM 曲线 SVG",
+      "name": "km_curve.svg",
+      "versions": [
+        "samples/media/km_curve.svg"
+      ]
+    }
+  ]
+}

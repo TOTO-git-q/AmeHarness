@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>fallback lens</title>
+<link rel="stylesheet" href="../_sdk/lens.css">
+<style>
+  body { display: flex; flex-direction: column; }
+  .bar { flex: 0 0 auto; display: flex; align-items: center; gap: 10px; height: 30px; padding: 0 12px; background: var(--hb-surface); border-bottom: 1px solid var(--hb-border); font-size: 12px; color: var(--hb-muted); white-space: nowrap; }
+  .bar b { color: var(--hb-text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+  .bar .sp { flex: 1; }
+  .bar .add { color: var(--hb-added); } .bar .chg { color: var(--hb-changed); } .bar .del { color: var(--hb-removed); }
+  .bar button { font: inherit; color: var(--hb-muted); background: none; border: 1px solid var(--hb-border); padding: 0 6px; cursor: pointer; line-height: 18px; }
+  .bar button:hover { color: var(--hb-text); }
+  .mode { font-size: 12px; color: var(--hb-pin); display: none; }
+  :root[data-annotate] .mode { display: inline; }
+  #scroll { flex: 1; overflow: auto; position: relative; }
+  .code { font: 12px/20px var(--hb-mono); font-variant-ligatures: none; min-width: max-content; padding: 8px 0 40px; tab-size: 4; counter-reset: none; }
+  .ln { display: flex; position: relative; min-height: 20px; }
+  .ln:hover { background: color-mix(in srgb, var(--hb-surface-2) 70%, transparent); }
+  .no { flex: 0 0 auto; width: var(--gw, 48px); padding-right: 14px; text-align: right; color: var(--hb-muted); opacity: .6; user-select: none; cursor: pointer; position: sticky; left: 0; background: var(--hb-bg); }
+  .tx { white-space: pre; padding-right: 24px; color: var(--hb-text); }
+  .ln.a { background: var(--hb-added-bg); } .ln.a .no { background: color-mix(in srgb, var(--hb-added) 30%, var(--hb-bg)); opacity: 1; color: var(--hb-text); }
+  .ln.c { background: var(--hb-changed-bg); } .ln.c .no { background: color-mix(in srgb, var(--hb-changed) 30%, var(--hb-bg)); opacity: 1; color: var(--hb-text); }
+  .ln.sel { box-shadow: inset 3px 0 0 var(--hb-accent); }
+  .ln .hb-pin { left: calc(var(--gw, 48px) - 4px); top: 20px; }
+  .delmark { height: 0; position: relative; z-index: 2; }
+  .delmark::after { content: attr(data-n); position: absolute; left: 0; right: 0; top: -1px; border-top: 2px solid var(--hb-removed); font: 12px/14px var(--hb-font); color: var(--hb-removed); padding-left: calc(var(--gw, 48px) + 4px); pointer-events: none; }
+  :root[data-annotate] .ln { cursor: crosshair; }
+  :root[data-annotate] .ln:hover { box-shadow: inset 0 0 0 1px var(--hb-pin); }
+  .info { margin: 48px auto; max-width: 520px; padding: 22px 26px; border: 2px solid var(--hb-border); background: var(--hb-surface); display: grid; grid-template-columns: auto 1fr; gap: 6px 18px; font-size: 12px; }
+  .info h2 { grid-column: 1 / -1; margin: 0 0 8px; font-size: 14px; font-weight: 600; word-break: break-all; }
+  .info .k { color: var(--hb-muted); }
+  .info .v { font-family: var(--hb-mono); word-break: break-all; }
+  .info .note { grid-column: 1 / -1; color: var(--hb-muted); font-size: 12px; margin-top: 8px; }
+  .imgwrap { position: relative; margin: 16px auto; width: max-content; max-width: calc(100% - 32px); }
+  .imgwrap img { display: block; max-width: 100%; box-shadow: 0 0 0 1px var(--hb-border); background: var(--hb-surface-2); }
+  .err { margin: 40px; color: var(--hb-removed); }
+  .trunc { padding: 10px 14px; color: var(--hb-muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="bar"><b id="name">—</b><span id="meta"></span><span class="sp"></span><span id="chg"></span><span id="nav"></span><span class="mode">批注模式：点行落钉 · Shift 点选区间</span></div>
+<div id="scroll"></div>
+<script src="../_sdk/lens.js"></script>
+<script>
+/* Fallback lens: text → numbered lines (line-level diff vs prev, click → L120 / L120-L134); else file info. */
+(function () {
+  'use strict';
+  const TEXT_EXT = /\.(txt|md|markdown|log|csv|tsv|json|jsonl|ya?ml|toml|ini|cfg|conf|xml|html?|css|scss|less|js|mjs|cjs|ts|tsx|jsx|py|r|rb|go|rs|java|kt|c|h|cc|cpp|hpp|cs|sh|bash|ps1|psm1|bat|cmd|sql|tex|bib|svg|vue|svelte|lua|pl|php|swift|m|ipynb|env|gitignore|dockerfile|makefile)$/i;
+  const IMG_EXT = /\.(png|jpe?g|gif|webp|bmp|svg|ico|avif)$/i;
+  const MAX_TEXT = 4 * 1024 * 1024;
+  const $ = (id) => document.getElementById(id);
+  const scroll = $('scroll');
+  let lines = [], key = null, anchorLine = null, marks = [];
+
+  function fmtBytes(n) { if (n == null) return '—'; if (n < 1024) return n + ' B'; if (n < 1048576) return (n / 1024).toFixed(1) + ' KB'; return (n / 1048576).toFixed(1) + ' MB'; }
+  function decode(buf) {
+    const u8 = new Uint8Array(buf);
+    const probe = u8.subarray(0, 8192);
+    let nul = 0; for (const b of probe) if (b === 0) nul++;
+    if (nul > 0) return null;
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(u8); }
+    catch { try { return new TextDecoder('gb18030').decode(u8); } catch { return null; } }
+  }
+
+  /** Line LCS (Myers would be faster; this is a fallback, capped). Returns per-new-line marks + deletion points. */
+  function diff(a, b) {
+    const n = a.length, m = b.length;
+    const kind = new Array(m).fill('');
+    const dels = [];
+    if (n * m > 4e6) return null;
+    let s = 0; while (s < n && s < m && a[s] === b[s]) s++;
+    let e = 0; while (e < n - s && e < m - s && a[n - 1 - e] === b[m - 1 - e]) e++;
+    const A = a.slice(s, n - e), B = b.slice(s, m - e);
+    const N = A.length, M = B.length;
+    const dp = Array.from({ length: N + 1 }, () => new Uint32Array(M + 1));
+    for (let i = N - 1; i >= 0; i--) for (let j = M - 1; j >= 0; j--) dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    let i = 0, j = 0, pendDel = 0;
+    const flush = (at) => { if (pendDel) { dels.push({ at, n: pendDel }); pendDel = 0; } };
+    while (i < N || j < M) {
+      if (i < N && j < M && A[i] === B[j]) { flush(s + j); i++; j++; }
+      else if (i < N && (j >= M || dp[i + 1][j] >= dp[i][j + 1])) { pendDel++; i++; } // deletions first so a following insert pairs as "changed"
+      else { kind[s + j] = pendDel ? 'c' : 'a'; if (pendDel) pendDel--; j++; }
+    }
+    flush(s + j);
+    return { kind, dels };
+  }
+
+  function renderText(text, prevText) {
+    lines = text.replace(/\r\n?/g, '\n').split('\n');
+    if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+    const d = prevText != null ? diff(prevText.replace(/\r\n?/g, '\n').split('\n').filter((x, i, arr) => !(i === arr.length - 1 && x === '')), lines) : null;
+    const gw = String(lines.length).length * 8 + 26;
+    const frag = document.createDocumentFragment();
+    const code = document.createElement('div');
+    code.className = 'code';
+    code.style.setProperty('--gw', gw + 'px');
+    const delAt = new Map((d ? d.dels : []).map((x) => [x.at, x.n]));
+    marks = [];
+    lines.forEach((t, i) => {
+      if (delAt.has(i)) { const dm = document.createElement('div'); dm.className = 'delmark'; dm.dataset.n = `− 删除 ${delAt.get(i)} 行`; code.appendChild(dm); marks.push(i); }
+      const row = document.createElement('div');
+      row.className = 'ln' + (d && d.kind[i] ? ' ' + d.kind[i] : '');
+      row.dataset.line = i + 1;
+      if (d && d.kind[i] && (i === 0 || !d.kind[i - 1])) marks.push(i);
+      const no = document.createElement('span'); no.className = 'no'; no.textContent = i + 1;
+      const tx = document.createElement('span'); tx.className = 'tx'; tx.textContent = t || ' ';
+      row.append(no, tx);
+      code.appendChild(row);
+    });
+    if (delAt.has(lines.length)) { const dm = document.createElement('div'); dm.className = 'delmark'; dm.dataset.n = `− 删除 ${delAt.get(lines.length)} 行`; code.appendChild(dm); }
+    frag.appendChild(code);
+    scroll.replaceChildren(frag);
+    const c = { added: 0, changed: 0, removed: 0 };
+    if (d) { d.kind.forEach((k) => { if (k === 'a') c.added++; else if (k === 'c') c.changed++; }); d.dels.forEach((x) => { c.removed += x.n; }); }
+    return d ? c : null;
+  }
+
+  function lineEl(n) { return scroll.querySelector(`.ln[data-line="${n}"]`); }
+  function parseLoc(loc) { const m = /^L(\d+)(?:-L?(\d+))?$/.exec(String(loc || '')); return m ? [Number(m[1]), Number(m[2] || m[1])] : null; }
+
+  function drawPins(list) {
+    scroll.querySelectorAll('.hb-pin').forEach((p) => p.remove());
+    scroll.querySelectorAll('.ln.sel').forEach((p) => p.classList.remove('sel'));
+    (list || []).forEach((a, i) => {
+      const r = (a.anchor && a.anchor.line) ? [a.anchor.line, a.anchor.end || a.anchor.line] : parseLoc(a.locator);
+      if (!r) return;
+      const el = lineEl(r[0]);
+      if (!el) return;
+      const pin = document.createElement('div');
+      pin.className = 'hb-pin'; pin.dataset.state = a.state || '';
+      pin.title = `${a.from || ''} · ${a.locator}\n${a.note || ''}`;
+      pin.innerHTML = `<span>${i + 1}</span>`;
+      el.appendChild(pin);
+      for (let k = r[0]; k <= r[1]; k++) { const x = lineEl(k); if (x) x.classList.add('sel'); }
+    });
+  }
+
+  scroll.addEventListener('click', (e) => {
+    const row = e.target.closest('.ln');
+    if (!row || e.target.closest('.hb-pin')) return;
+    const n = Number(row.dataset.line);
+    let a = n, b = n;
+    if (e.shiftKey && anchorLine) { a = Math.min(anchorLine, n); b = Math.max(anchorLine, n); }
+    anchorLine = n;
+    const excerpt = lines.slice(a - 1, b).join('\n').trim().slice(0, 160);
+    HBLens.point({ locator: a === b ? `L${a}` : `L${a}-L${b}`, anchor: { line: a, end: b }, excerpt });
+  });
+  scroll.addEventListener('scroll', () => { if (key) HBLens.setState({ key, top: scroll.scrollTop, left: scroll.scrollLeft }); }, { passive: true });
+
+  let markIdx = -1;
+  function nav() {
+    const el = $('nav');
+    el.replaceChildren();
+    if (!marks.length) return;
+    const mk = (t, d) => { const b = document.createElement('button'); b.textContent = t; b.title = d > 0 ? '下一处变动' : '上一处变动'; b.onclick = () => { markIdx = (markIdx + d + marks.length) % marks.length; const r = lineEl(marks[markIdx] + 1) || scroll.querySelectorAll('.delmark')[0]; if (r) r.scrollIntoView({ block: 'center' }); }; return b; };
+    el.append(mk('↑', -1), ' ', mk('↓', 1));
+  }
+
+  function info(t, extra, note) {
+    const box = document.createElement('div');
+    box.className = 'info';
+    const rows = [['路径', t.path || t.url], ['类型', t.ext || '（无扩展名）'], ['大小', fmtBytes(t.size)], ['修改', t.mtime || '—']].concat(extra || []);
+    box.innerHTML = `<h2></h2>` + rows.map(() => '<span class="k"></span><span class="v"></span>').join('') + (note ? '<div class="note"></div>' : '');
+    box.querySelector('h2').textContent = t.name || t.path || t.url;
+    const ks = box.querySelectorAll('.k'), vs = box.querySelectorAll('.v');
+    rows.forEach((r, i) => { ks[i].textContent = r[0]; vs[i].textContent = r[1] == null ? '—' : String(r[1]); });
+    if (note) box.querySelector('.note').textContent = note;
+    return box;
+  }
+
+  HBLens.onLoad(async (msg) => {
+    const t = msg.target || {};
+    document.documentElement.toggleAttribute('data-annotate', !!(msg.mode && msg.mode.annotate));
+    const newKey = (t.path || t.url || '') + '';
+    const sameDoc = newKey === key;
+    const keep = sameDoc ? { top: scroll.scrollTop, left: scroll.scrollLeft } : (msg.state && msg.state.key === newKey ? msg.state : null);
+    key = newKey;
+    $('name').textContent = t.name || t.path || t.url || '—';
+    $('meta').textContent = [msg.step && msg.step.n != null ? `第 ${msg.step.n} 步${msg.step.live ? ' · 实时' : ''}` : null, t.size != null ? fmtBytes(t.size) : null].filter(Boolean).join(' · ');
+    $('chg').replaceChildren(); marks = []; markIdx = -1;
+    let result = { kind: 'info' };
+
+    if (t.kind === 'url') {
+      scroll.replaceChildren(info(t, [], '这是一个 URL 目标，通用查看只显示信息；装一个匹配 url 的插件（如 desktop-web）即可直接预览。'));
+    } else if (IMG_EXT.test(t.name || '') && !/\.svg$/i.test(t.name || '')) {
+      const wrap = document.createElement('div'); wrap.className = 'imgwrap';
+      const img = new Image(); img.src = t.url; img.alt = t.name;
+      await img.decode().catch(() => { throw new Error('图像解码失败'); });
+      wrap.appendChild(img);
+      img.addEventListener('click', (e) => {
+        const r = img.getBoundingClientRect();
+        const x = ((e.clientX - r.left) / r.width).toFixed(3), y = ((e.clientY - r.top) / r.height).toFixed(3);
+        HBLens.point({ locator: `xy:${Number(x)},${Number(y)}`, anchor: { x: Number(x), y: Number(y) } });
+      });
+      scroll.replaceChildren(wrap, info(t, [['尺寸', `${img.naturalWidth} × ${img.naturalHeight}`]]));
+      result = { kind: 'image', width: img.naturalWidth, height: img.naturalHeight };
+    } else {
+      const buf = await HBLens.fetchBytes(t.url);
+      const looksText = TEXT_EXT.test(t.name || '') || buf.byteLength < MAX_TEXT;
+      let text = looksText && buf.byteLength <= MAX_TEXT ? decode(buf) : null;
+      if (text == null) {
+        scroll.replaceChildren(info({ ...t, size: t.size ?? buf.byteLength }, [['内容', '二进制']], '没有专用插件能打开这种文件，这里只显示文件信息。'));
+        result = { kind: 'binary', bytes: buf.byteLength };
+      } else {
+        let prevText = null;
+        if (msg.prev && msg.prev.url) { try { const pb = await HBLens.fetchBytes(msg.prev.url); prevText = decode(pb); } catch (e) { prevText = null; } }
+        const changes = renderText(text, prevText);
+        if (changes) {
+          const c = $('chg');
+          c.innerHTML = `<span>对比第 ${msg.prev.step} 步</span> <span class="add">+${changes.added}</span> <span class="chg">~${changes.changed}</span> <span class="del">−${changes.removed}</span>`;
+          nav();
+        }
+        result = { kind: 'text', lines: lines.length, changes: changes || undefined };
+      }
+    }
+    drawPins(msg.annotations);
+    if (keep) { scroll.scrollTop = keep.top || 0; scroll.scrollLeft = keep.left || 0; }
+    return result;
+  });
+  HBLens.onAnnotations(drawPins);
+  HBLens.onFocus((m) => {
+    const r = (m.anchor && m.anchor.line) ? [m.anchor.line] : parseLoc(m.locator);
+    const el = r && lineEl(r[0]);
+    if (!el) return;
+    el.scrollIntoView({ block: 'center' });
+    el.classList.remove('hb-flash'); void el.offsetWidth; el.classList.add('hb-flash');
+  });
+})();
+</script>
+</body>
+</html>

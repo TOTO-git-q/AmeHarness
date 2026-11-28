@@ -1,0 +1,15 @@
+{
+  "id": "three-stage",
+  "name": "3D 场景",
+  "icon": "icon.png",
+  "version": "1.0.0",
+  "entry": "view.html",
+  "priority": 70,
+  "match": {
+    "ext": [".glb", ".gltf", ".obj", ".stl", ".scene.js", ".scene.json"],
+    "glob": [],
+    "url": [],
+    "mime": ["model/gltf-binary", "model/gltf+json", "model/stl"]
+  },
+  "capabilities": ["diff", "annotate", "3d"]
+}

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>desktop-web</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../_sdk/lens.css">
+<link rel="stylesheet" href="view.css">
+<script src="../_sdk/lens.js"></script>
+</head>
+<body>
+<div class="lt-root">
+  <div class="lt-bar">
+    <span class="lt-title" id="title">—</span>
+    <span class="lt-muted" id="step"></span>
+    <span class="lt-sep"></span>
+    <span class="lt-seg" id="shells" title="外壳风格">
+      <button class="lt-btn" data-shell="retro">复古</button>
+      <button class="lt-btn" data-shell="modern">现代</button>
+    </span>
+    <span class="lt-seg" id="devices" title="分辨率">
+      <button class="lt-btn" data-device="desktop" title="Desktop 1440×900">桌面</button>
+      <button class="lt-btn" data-device="tablet" title="Tablet 820×1180">平板</button>
+      <button class="lt-btn" data-device="mobile" title="Mobile 390×844">手机</button>
+    </span>
+    <span class="lt-sep prev-only"></span>
+    <button class="lt-btn prev-only" id="cmp-btn" title="与上一版对比">⇆ 前后对比</button>
+    <span class="lt-seg cmp-only" id="cmp-modes">
+      <button class="lt-btn" data-cmp="side">并排</button>
+      <button class="lt-btn" data-cmp="slider">滑块</button>
+    </span>
+    <span class="lt-sep chg-only"></span>
+    <span class="lt-chg chg-only" id="chg"></span>
+    <span class="dw-res lt-info chg-only" id="res"></span>
+    <button class="lt-btn chg-only" id="hl-btn" title="在页面上框出变动元素">高亮</button>
+    <button class="lt-btn chg-only" id="prev-chg" title="上一处变动 (Shift+F7)">◀ 上一处</button>
+    <button class="lt-btn chg-only" id="next-chg" title="下一处变动 (F7)">下一处 ▶</button>
+    <span class="lt-grow"></span>
+    <button class="lt-btn" id="reload-btn" title="重新加载页面（保持滚动位置）">⟳</button>
+    <span class="lt-muted" id="dims"></span>
+    <span class="lt-muted" id="scale-pct"></span>
+  </div>
+  <div class="dw-stage" id="stage">
+    <div class="dw-row" id="row"></div>
+    <div class="lt-msg" id="msg" hidden></div>
+  </div>
+</div>
+<template id="machine-tpl">
+  <div class="dw-scaler">
+    <div class="dw-machine">
+      <div class="dw-bezel">
+        <div class="dw-screen">
+          <div class="dw-status"><span class="dw-time">09:41</span><span class="dw-notch"></span><span class="dw-icons">▂▄▆ ᯤ ▮▮▮▯</span></div>
+          <div class="dw-window">
+            <div class="dw-titlebar">
+              <span class="dw-appicon"></span><span class="dw-wtitle">—</span>
+              <span class="dw-wbtns"><b class="min">_</b><b class="max">□</b><b class="close">×</b></span>
+            </div>
+            <div class="dw-toolbar">
+              <span class="dw-nav">◀ ▶ ⟳</span><span class="dw-addr"><i>🔒</i><span class="dw-url"></span></span>
+            </div>
+            <div class="dw-viewport">
+              <div class="dw-frames"></div>
+              <div class="dw-boxes"></div>
+              <div class="dw-capture"></div>
+              <div class="dw-rubber"></div>
+              <div class="dw-pins"></div>
+              <div class="dw-split"><i></i></div>
+            </div>
+          </div>
+          <div class="dw-taskbar">
+            <span class="dw-start">开始</span><span class="dw-task"></span><span class="dw-tray"><span class="dw-clock">09:41</span></span>
+          </div>
+          <div class="dw-home"></div>
+        </div>
+      </div>
+      <div class="dw-stand"></div>
+      <div class="dw-label"></div>
+    </div>
+  </div>
+</template>
+<script src="view.js"></script>
+</body>
+</html>

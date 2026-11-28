@@ -1,0 +1,84 @@
+:root {
+  --face: #c9c3b6;
+  --hi: #fffdf6;
+  --lo: #7d776b;
+  --dk: #2b2720;
+  --title: #1d3f8f;
+  --title-2: #4f7ad1;
+  --meter: #1d3f8f;
+}
+body {
+  margin: 0;
+  height: 100vh;
+  display: flex; flex-direction: column;
+  background: #2f6b67;
+  font: 14px/1.5 "Microsoft YaHei UI", sans-serif;
+  image-rendering: pixelated;
+}
+.desk { flex: 1; display: grid; place-items: center; }
+
+/* 1px pixel bevel, no radius, no blur (pin #9) */
+.dlg {
+  width: 420px;
+  background: var(--face);
+  box-shadow: inset -1px -1px 0 var(--dk), inset 1px 1px 0 var(--hi),
+              inset -2px -2px 0 var(--lo), inset 2px 2px 0 #e9e4d8;
+  padding: 3px;
+}
+.dlg-bar {
+  display: flex; align-items: center; gap: 6px;
+  height: 22px; padding: 0 3px 0 5px;
+  background: linear-gradient(90deg, var(--title), var(--title-2));
+  color: #fff; font-weight: 700; font-size: 13px;
+}
+.dlg-icon { width: 14px; height: 14px; background: #f2c94c; box-shadow: inset -2px -2px 0 #b7892a; }
+.dlg-title { flex: 1; white-space: nowrap; }
+.bar-btn {
+  width: 18px; height: 16px; min-width: 0; padding: 0;
+  font: 700 11px/1 monospace; background: var(--face); color: #000; border: 0;
+  box-shadow: inset -1px -1px 0 var(--dk), inset 1px 1px 0 var(--hi);
+}
+.dlg-body { display: flex; gap: 14px; align-items: flex-start; padding: 18px 16px 10px; }
+.glyph {
+  flex: none; width: 34px; height: 34px; display: grid; place-items: center;
+  background: #f2c94c; color: #000; font: 700 22px/1 monospace;
+  clip-path: polygon(50% 0, 100% 100%, 0 100%);
+  padding-top: 8px;
+}
+.dlg-body p { margin: 2px 0 0; }
+
+/* segmented countdown meter */
+.meter {
+  margin: 10px 0 4px; height: 16px; padding: 2px; background: #fff;
+  box-shadow: inset 1px 1px 0 var(--lo), inset -1px -1px 0 var(--hi);
+}
+.meter-fill {
+  height: 100%; width: 100%;
+  background: repeating-linear-gradient(90deg, var(--meter) 0 9px, transparent 9px 11px);
+  transition: width 1s steps(1);
+}
+.hint { font-size: 12px; color: #3d3a33; }
+
+.dlg-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 6px 12px 12px; }
+.dlg-actions button {
+  min-width: 96px; height: 26px; font: inherit; font-size: 13px;
+  background: var(--face); border: 0;
+  box-shadow: inset -1px -1px 0 var(--dk), inset 1px 1px 0 var(--hi), inset -2px -2px 0 var(--lo);
+}
+.dlg-actions button.default { outline: 1px solid #000; outline-offset: -1px; }
+.dlg-actions button:active { box-shadow: inset 1px 1px 0 var(--dk), inset -1px -1px 0 var(--hi); }
+/* keyboard focus must be visible (pin #14) */
+.dlg-actions button:focus-visible, .bar-btn:focus-visible { outline: 1px dotted #000; outline-offset: -5px; }
+
+.taskbar {
+  flex: none; display: flex; align-items: center; gap: 4px; height: 30px; padding: 2px;
+  background: var(--face); box-shadow: inset 0 1px 0 var(--hi);
+}
+.start, .task, .clock { height: 24px; padding: 0 10px; display: inline-flex; align-items: center; font-size: 13px; }
+.start { font-weight: 700; border: 0; background: var(--face); box-shadow: inset -1px -1px 0 var(--dk), inset 1px 1px 0 var(--hi); }
+.task.active { min-width: 150px; box-shadow: inset 1px 1px 0 var(--dk), inset -1px -1px 0 var(--hi); background: #ddd8cc; }
+.clock { margin-left: auto; box-shadow: inset 1px 1px 0 var(--lo), inset -1px -1px 0 var(--hi); }
+
+@media (prefers-reduced-motion: reduce) {
+  .meter-fill { transition: none; }
+}

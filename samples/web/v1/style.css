@@ -1,0 +1,30 @@
+:root { --face:#c0c0c0; --hi:#ffffff; --lo:#808080; --dark:#000; --title1:#000080; --title2:#1084d0; }
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; }
+body { background: #008080; font: 13px/1.4 "Microsoft YaHei UI", "Segoe UI", Tahoma, sans-serif; color: #000; }
+.desk { min-height: 100vh; padding: 48px 16px 40px; display: flex; flex-direction: column; align-items: center; gap: 28px; }
+.icons { position: fixed; left: 14px; top: 14px; display: grid; gap: 18px; }
+.icon { width: 72px; text-align: center; color: #fff; font-size: 12px; text-shadow: 1px 1px 0 #000; }
+.icon i { display: block; width: 34px; height: 30px; margin: 0 auto 4px; background: #ffe58a; border: 1px solid #806000; border-radius: 2px 6px 2px 2px; }
+.icon.pc i { background: linear-gradient(#d8e4f8, #8aa6d6); border-color: #22406e; border-radius: 2px; }
+.win { width: min(520px, 100%); background: var(--face); border: 2px solid; border-color: var(--hi) var(--dark) var(--dark) var(--hi); box-shadow: inset -1px -1px 0 var(--lo), inset 1px 1px 0 #dfdfdf; padding: 3px; }
+.title { display: flex; align-items: center; gap: 6px; height: 24px; padding: 0 3px 0 6px; color: #fff; font-weight: 700; background: linear-gradient(90deg, var(--title1), var(--title2)); }
+.title span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.title b { width: 18px; height: 16px; background: var(--face); color: #000; font: 700 11px/14px Tahoma, sans-serif; text-align: center; border: 1px solid; border-color: var(--hi) var(--dark) var(--dark) var(--hi); }
+.body { display: flex; gap: 14px; padding: 16px 14px 10px; }
+.body .glyph { width: 40px; height: 40px; flex: none; border-radius: 50%; background: radial-gradient(circle at 35% 35%, #fff 0 8%, #2f6fd8 9% 100%); color: #fff; font: 700 24px/40px Georgia, serif; text-align: center; }
+.body > div:last-child { flex: 1; min-width: 0; }
+.body h1 { font-size: 15px; margin: 0 0 6px; }
+.body p { margin: 0 0 8px; }
+.field { display: grid; grid-template-columns: 92px 1fr; gap: 6px 8px; align-items: center; margin: 8px 0; }
+.field > * { min-width: 0; }
+.field input, .field select { max-width: 100%; font: inherit; padding: 2px 4px; border: 2px solid; border-color: var(--lo) var(--hi) var(--hi) var(--lo); background: #fff; }
+.buttons { display: flex; justify-content: flex-end; gap: 8px; padding: 8px 14px 12px; }
+button { min-width: 84px; height: 26px; font: inherit; background: var(--face); border: 2px solid; border-color: var(--hi) var(--dark) var(--dark) var(--hi); box-shadow: inset -1px -1px 0 var(--lo); }
+button:active { border-color: var(--dark) var(--hi) var(--hi) var(--dark); }
+button:disabled { color: var(--lo); text-shadow: 1px 1px 0 var(--hi); }
+.panel { width: min(520px, 100%); background: #fff; border: 2px solid; border-color: var(--lo) var(--hi) var(--hi) var(--lo); padding: 10px 12px; }
+.panel h2 { font-size: 13px; margin: 0 0 6px; }
+.panel table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.panel td, .panel th { padding: 3px 6px; border-bottom: 1px solid #ddd; text-align: left; }
+@media (max-width: 600px) { .icons { display: none; } .desk { padding-top: 20px; } .field { grid-template-columns: 1fr; } }

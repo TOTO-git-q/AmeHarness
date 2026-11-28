@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>media-diff</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../_sdk/lens.css">
+<link rel="stylesheet" href="view.css">
+<script src="../_sdk/lens.js"></script>
+</head>
+<body>
+<div class="lt-root">
+  <div class="lt-bar">
+    <span class="lt-title" id="title">—</span>
+    <span class="lt-muted" id="step"></span>
+    <span class="lt-sep"></span>
+    <span class="lt-seg img-only" id="modes" title="对比模式">
+      <button class="lt-btn" data-mode="swipe" title="滑块卷帘：左为上一版，右为当前">卷帘</button>
+      <button class="lt-btn" data-mode="side" title="左右并排，缩放平移同步">并排</button>
+      <button class="lt-btn" data-mode="fade" title="当前版本叠加在上一版之上，调透明度">叠加</button>
+      <button class="lt-btn" data-mode="heat" title="逐像素差异热图">差异</button>
+      <button class="lt-btn" data-mode="single" title="只看当前版本">当前</button>
+    </span>
+    <input type="range" id="fade" class="img-only" min="0" max="100" value="50" title="当前版本不透明度">
+    <span class="lt-seg txt-only" id="tviews">
+      <button class="lt-btn" data-view="split" title="左右并排 diff">并排</button>
+      <button class="lt-btn" data-view="unified" title="统一 diff">统一</button>
+    </span>
+    <span class="lt-sep chg-only"></span>
+    <span class="lt-chg chg-only" id="chg"></span>
+    <button class="lt-btn chg-only" id="prev-chg" title="上一处变动 (Shift+F7)">◀ 上一处</button>
+    <button class="lt-btn chg-only" id="next-chg" title="下一处变动 (F7)">下一处 ▶</button>
+    <span class="lt-grow"></span>
+    <span class="pdf-only lt-seg">
+      <button class="lt-btn" id="pg-prev" title="上一页">◀</button>
+      <button class="lt-btn" id="pg-label" disabled>1 / 1</button>
+      <button class="lt-btn" id="pg-next" title="下一页">▶</button>
+    </span>
+    <span class="img-only lt-seg">
+      <button class="lt-btn" id="z-fit" title="适应窗口 (0)">适应</button>
+      <button class="lt-btn" id="z-1" title="原始像素 (1)">1:1</button>
+    </span>
+    <span class="img-only lt-muted" id="zoom-pct">100%</span>
+  </div>
+  <div class="md-main" id="main">
+    <div class="md-view" id="view">
+      <div class="md-pane a" id="pane-a"><div class="md-world" id="world-a"></div><span class="md-tag" id="tag-a"></span></div>
+      <div class="md-pane b" id="pane-b"><div class="md-world" id="world-b"></div><span class="md-tag" id="tag-b"></span></div>
+      <div class="md-swipe" id="swipe"><i></i></div>
+      <div class="md-rubber" id="rubber"></div>
+      <div class="md-pins" id="pins"></div>
+    </div>
+    <div class="md-text" id="text"></div>
+    <div class="lt-msg" id="msg" hidden></div>
+  </div>
+</div>
+<script type="module" src="view.js"></script>
+</body>
+</html>

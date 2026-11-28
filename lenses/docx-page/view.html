@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>docx-page</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../_sdk/lens.css">
+<link rel="stylesheet" href="view.css">
+<script src="../_sdk/lens.js"></script>
+<script src="../_vendor/jszip/jszip.min.js"></script>
+<script src="../_vendor/docx-preview/docx-preview.min.js"></script>
+</head>
+<body>
+<div class="lt-root">
+  <div class="lt-bar">
+    <button class="lt-btn" id="outline-btn" title="显示/隐藏标题大纲">☰ 大纲</button>
+    <span class="lt-title" id="title">—</span>
+    <span class="lt-muted" id="step"></span>
+    <span class="lt-sep chg-only"></span>
+    <span class="lt-chg chg-only" id="chg"></span>
+    <button class="lt-btn chg-only" id="prev-chg" title="上一处变动 (Shift+F7)">◀ 上一处</button>
+    <button class="lt-btn chg-only" id="next-chg" title="下一处变动 (F7)">下一处 ▶</button>
+    <span class="lt-grow"></span>
+    <span class="lt-muted" id="page-ind">—</span>
+    <span class="lt-sep"></span>
+    <span class="lt-seg">
+      <button class="lt-btn" id="z-out" title="缩小">－</button>
+      <button class="lt-btn" id="z-fit" title="适合宽度">适宽</button>
+      <button class="lt-btn" id="z-100" title="实际大小">100%</button>
+      <button class="lt-btn" id="z-in" title="放大">＋</button>
+    </span>
+    <span class="lt-muted" id="zoom-pct">100%</span>
+  </div>
+  <div class="dp-body">
+    <nav class="dp-outline" id="outline"><div class="dp-outline-h">标题大纲</div><div id="outline-list"></div></nav>
+    <div class="dp-scroll" id="scroll">
+      <div class="dp-content" id="content"></div>
+      <div class="dp-pins" id="pins"></div>
+    </div>
+    <div class="lt-msg" id="msg" hidden></div>
+  </div>
+</div>
+<div id="stage-prev" class="dp-hidden" aria-hidden="true"></div>
+<div id="stage-next" class="dp-hidden" aria-hidden="true"></div>
+<script src="view.js"></script>
+</body>
+</html>
