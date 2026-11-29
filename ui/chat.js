@@ -225,6 +225,8 @@ export function initChat(root, store, ui) {
     }
     // decisions / pins a reply carried are shown where they belong (topology, pins), not as dots here
     const extra = [];
+    const dv = me ? deliveryOf(e) : null;
+    if (dv) extra.push(h(`div.b-deliv.${dv}`, stateWord(store, 'msg', dv)));
     if (!me && failedOf(e)) extra.push(errBar(e));
     if (isOpenAsk(e)) extra.push(answerField(e));
     const props = proposalsFor(e.seq);
@@ -245,6 +247,17 @@ export function initChat(root, store, ui) {
       h('div.jcol', me && (e.to || []).length && !(e.to || []).includes(store.root) ? h('div.to-mini', (e.to || []).map((t) => h('span.to-tag', { style: { '--seat': seatColor(t) } }, '→ ' + store.label(t)))) : null,
         !me ? h('div.j-who', who) : null, b, extra));
     return row;
+  }
+  /** Where a message of yours stands while the seat it went to is still busy: waiting for that seat's turn to end
+   *  (queued), or already handed to the running turn (injected). What each is called is data (words.msg). */
+  function deliveryOf(e) {
+    if (e.from !== HUMAN) return null;
+    const seqOf = (q) => (q && typeof q === 'object' ? q.seq : q);
+    if ((store.seats || []).some((s) => (s.queue || []).some((q) => seqOf(q) === e.seq))) return 'queued';
+    const running = (x) => x.status === 'running' || x.status === 'queued';
+    if ([...(store.live?.values?.() || [])].some((L) => running(L) && (L.injected || []).includes(e.seq))) return 'injected';
+    if ((store.state?.turns || []).some((t) => running(t) && (t.injected || []).includes(e.seq))) return 'injected';
+    return null;
   }
   // A seat that asks the very same question again (it re-asks when the first went unanswered) shows it once: only
   // the newest copy is open here, and answering it closes the older copies too.
@@ -377,7 +390,7 @@ export function initChat(root, store, ui) {
       const items = store.entries.filter((e) => visible(e) && hasContent(e));
       const active = recipient() || '';
       // the view's name is part of the signature: switching back from 黑板 always repaints, even with no messages
-      const want = 'chat|' + items.map((e) => e.seq + (replyToYou(e) && emptyReply(e) ? '-' : '') + (isOpenAsk(e) ? '?' : '')).join(',') + '|' + propSig() + '|' + active + '|' + (items.length ? '' : modelSig(active)) + '|' + store.archived;
+      const want = 'chat|' + items.map((e) => e.seq + (replyToYou(e) && emptyReply(e) ? '-' : '') + (isOpenAsk(e) ? '?' : '') + (deliveryOf(e) || '')).join(',') + '|' + propSig() + '|' + active + '|' + (items.length ? '' : modelSig(active)) + '|' + store.archived;
       if (flow.dataset.sig === want) return;
       const was = S.atBottom;
       const typing = document.activeElement?.closest?.('.chat-flow .ask-input');
@@ -648,7 +661,7 @@ export function initChat(root, store, ui) {
   store.on('state', all);
   store.on('entry', () => { paintFlow(); paintMode(); });
   store.on('entries', () => { paintFlow(); paintMode(); });
-  store.on('live', rafThrottle(() => { paintLive(); paintHead(); paintSendBtn(); }));
+  store.on('live', rafThrottle(() => { paintLive(); paintHead(); paintSendBtn(); paintFlow(); }));
   all();
   if (store.params?.get('view') === 'board') setMode('board');
   return { paint: all, head };

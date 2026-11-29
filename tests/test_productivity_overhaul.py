@@ -167,7 +167,7 @@ def test_discovery_skips_corrupt_and_unreadable_candidates(tmp_path, monkeypatch
 
 
 def stream_result(monkeypatch, events, rc=0, stderr=b''):
-    def stream(argv, cwd, env, stdin_bytes, td, timeout, on_line, on_start):
+    def stream(argv, cwd, env, stdin_bytes, td, timeout, on_line, on_start, live_in=None):
         for event in events:
             on_line(json.dumps(event))
         with (td / 'stderr.log').open('ab') as f:

@@ -1,7 +1,7 @@
 {
   "_kernel": {
     "default_hub": ".gemini/harness_hub",
-    "step_denial_error": "被拒绝的操作：{names}（agy 后台模式不能弹授权，这一轮没有输出）",
+    "step_denial_error": "被拒绝的操作：{names}（非交互模式下没人能点允许，这一轮没有输出）",
     "stream_parsers": {
       "claude-stream": "MessageStream",
       "codex-jsonl": "ThreadJsonl",
@@ -13,22 +13,22 @@
       "AgyStream": "StepStream"
     }
   },
-  "_doc": "One entry per harness. exe: candidate argv prefixes (first that resolves wins; %VAR%/~ expanded). new/resume/fork: arg templates (fork = first turn of a forked seat: {handle} is the source's handle; without it the fork starts fresh); a nested list is a group dropped when any scalar placeholder in it is empty; a group that uses a list variable ({add_dir} {image} {image_dir} {access_args} {extra_args}) repeats once per element; access_args/extra_args are appended at the end when the template does not place them. access.<any name>: {args:[...], vars:{...}, lock?:'shared'} (shared = no workspace write lock; default exclusive). RULE: only mark a profile lock:'shared' when the harness itself keeps it from writing workspace files (read-only tools / sandbox); a profile that can edit files must stay exclusive, otherwise two turns write the same directory at once. A coordinating profile ('coord' here: read + shell for the blackboard CLI, no file-write tools) exists only where the harness can express exactly that. file_tools: tool names (claude-stream) whose successful result counts as a file write. ctx_window: optional context size hint for the UI. handle: uuid (kernel pre-generates {new_handle}) | stream (parser reports it). A resume template that uses {new_handle} switches the lease to that handle only after a successful turn. resume_fail: regexes on stderr/error text meaning the handle is gone. resume_handle_check: the harness silently starts a new conversation on a dead handle, so a different reported handle means lost. stdin_json: wrap the prompt into one JSON line ('{prompt}' is replaced). models/efforts: optional hint lists (prefer model_discovery over static lists). model_discovery: {kind:'json-file'|'cli-tsv'|'cli-lines'|'cli-json', paths?, items_path?, exclude?, fields?, args?, skip_regex?} discovers models dynamically from local CLI caches or commands. HUB/adapters.json overrides/extends entries by name (shallow merge; null removes a key).",
+  "_doc": "One entry per harness. exe: candidate argv prefixes (first that resolves wins; %VAR%/~ expanded). new/resume/fork: arg templates (fork = first turn of a forked seat: {handle} is the source's handle; without it the fork starts fresh); a nested list is a group dropped when any scalar placeholder in it is empty; a group that uses a list variable ({add_dir} {image} {image_dir} {access_args} {extra_args}) repeats once per element; access_args/extra_args are appended at the end when the template does not place them. access.<any name>: {args:[...], vars:{...}, lock?:'shared'} (shared = no workspace write lock; default exclusive). RULE: only mark a profile lock:'shared' when the harness itself keeps it from writing workspace files (read-only tools / sandbox); a profile that can edit files must stay exclusive, otherwise two turns write the same directory at once. A coordinating profile ('coord' here: read + shell for the blackboard CLI, no file-write tools) exists only where the harness can express exactly that. file_tools: tool names (claude-stream) whose successful result counts as a file write. ctx_window: optional context size hint for the UI. handle: uuid (kernel pre-generates {new_handle}) | stream (parser reports it). A resume template that uses {new_handle} switches the lease to that handle only after a successful turn. resume_fail: regexes on stderr/error text meaning the handle is gone. resume_handle_check: the harness silently starts a new conversation on a dead handle, so a different reported handle means lost. stdin_json: wrap the prompt into one JSON line ('{prompt}' is replaced). live_input: the CLI keeps reading stdin_json lines while it works (needs stdin_json): during a turn the kernel keeps its input open, writes each plain message that arrives for the seat (kit/prompt.inject.md) and closes the input once the CLI has answered; a message that got no answer goes back to the seat queue. models/efforts: optional hint lists (prefer model_discovery over static lists). model_discovery: {kind:'json-file'|'cli-tsv'|'cli-lines'|'cli-json', paths?, items_path?, exclude?, fields?, args?, skip_regex?} discovers models dynamically from local CLI caches or commands. HUB/adapters.json overrides/extends entries by name (shallow merge; null removes a key).",
   "claude": {
     "exe": [
       ["%APPDATA%/npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe"],
       ["claude.exe"],
       ["claude"]
     ],
-    "new": ["-p", "--safe-mode", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+    "new": ["-p", "--safe-mode", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
             ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
             "{access_args}", "{extra_args}",
             "--session-id", "{new_handle}"],
-    "resume": ["-p", "--safe-mode", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+    "resume": ["-p", "--safe-mode", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
                "{access_args}", "{extra_args}",
                "--resume", "{handle}", "--fork-session", "--session-id", "{new_handle}"],
-    "fork": ["-p", "--safe-mode", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+    "fork": ["-p", "--safe-mode", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
              ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
              "{access_args}", "{extra_args}",
              "--resume", "{handle}", "--fork-session", "--session-id", "{new_handle}"],
@@ -44,6 +44,8 @@
     "handle": "uuid",
     "resume_fail": ["No conversation found"],
     "parser": "claude-stream",
+    "stdin_json": {"type": "user", "message": {"role": "user", "content": "{prompt}"}},
+    "live_input": true,
     "vendor": "Anthropic",
     "label": "Claude Code",
     "default_access": "write",
@@ -138,14 +140,16 @@
     "access": {
       "read": {"args": ["--mode", "plan"], "lock": "shared"},
       "coord": {"args": ["--mode", "plan"], "lock": "shared"},
-      "write": {"args": ["--mode", "accept-edits"]},
+      "write": {"args": [], "writes": true},
       "full": {"args": ["--dangerously-skip-permissions"]}
     },
     "stdin_json": {"event": "user", "message": {"content": "{prompt}"}},
+    "live_input": true,
     "clear_env": [],
     "handle": "stream",
     "resume_handle_check": true,
     "parser": "agy-stream",
+    "denied_retry": "上一轮你要执行的操作被拒绝了，那一轮作废：这个席位在非交互模式下做不了需要授权的操作（比如跑命令）。请不用这类操作重新完成上一轮的任务：读文件用读文件工具；非跑命令不可的，在回复里写清楚要跑什么、为什么，交给主控或能跑命令的席位。",
     "vendor": "Google",
     "label": "Antigravity (AGY)",
     "default_access": "write",
@@ -160,7 +164,7 @@
     "access_meta": {
       "read": {"label": "只读审阅", "desc": "plan 模式，仅规划与阅读，不占写锁", "lock": "shared"},
       "coord": {"label": "协调", "desc": "只读工程文件；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "这个席位跑不了任何命令：一跑命令，整轮就作废、没有输出。读文件用你的读文件工具；建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
-      "write": {"label": "读写施工", "desc": "accept-edits 模式，可读写工作区文件"},
+      "write": {"label": "读写施工", "desc": "按你在 agy 里设的权限预设执行（能改文件、能跑命令）"},
       "full": {"label": "完全放权", "desc": "跳过所有工具权限确认"}
     },
     "efforts": [],

@@ -497,7 +497,8 @@ def test_shared_lock_profiles_cannot_write_workspace_files():
                 seen += 1
                 assert not WRITE_CAPABLE.search(json.dumps(spec)), (name, acc, spec)
             else:
-                assert WRITE_CAPABLE.search(json.dumps(spec)), (name, acc)   # the exclusive ones are the writers
+                # the exclusive ones are the writers: by their flags, or declared (agy's default mode has no flag)
+                assert WRITE_CAPABLE.search(json.dumps(spec)) or spec.get('writes') is True, (name, acc)
     assert seen >= 4
     # the coordinating profile: shell for the blackboard CLI, no file-writing tool, no lock
     coord = ads['claude']['access']['coord']

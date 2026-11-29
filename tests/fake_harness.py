@@ -17,6 +17,10 @@ Behaviour is steered by a directive line inside the prompt:  @@fake {"reply": ".
   hold         name -> after write/sleep, block until $HARNESS_BOARD_HUB/fake_store/release/<name> exists (max 120 s);
                with chunks, the block sits before chunk `hold_before_chunk` (default 0).  Tests release it when
                they have checked what must hold while the turn runs — a condition, not a timing guess.
+  absorb       (agy dialect, live input) messages that arrived on stdin before the reply are folded into it, one
+               result (the way one CLI reads them into the running turn); without it each one gets its own result
+               after the first, in the same process (the way another CLI answers them).  A message's own directive
+               supplies its reply.
 The argv the harness received is recorded too, so tests can assert on -i / --add-dir expansion.
 Every call is recorded to $HARNESS_BOARD_HUB/fake_store/calls/<turn>/fake_call.json and $HARNESS_BOARD_HUB/fake_store/calls.jsonl.
 Handles are valid only if $HARNESS_BOARD_HUB/fake_store/<handle> exists (created on a new session).
@@ -26,6 +30,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -38,10 +43,20 @@ def arg(argv, flag):
 def main():
     argv = sys.argv[1:]
     dialect = arg(argv, '--dialect') or 'text'
-    raw = sys.stdin.buffer.read().decode('utf-8')
-    prompt = raw
+    later, later_lock = [], threading.Lock()  # agy dialect: lines that arrive after the first (live input)
+    reader = None
     if dialect == 'agy':
-        prompt = json.loads(raw.splitlines()[0])['message']['content']
+        prompt = json.loads(sys.stdin.buffer.readline().decode('utf-8'))['message']['content']
+
+        def read_rest():
+            for raw_line in iter(sys.stdin.buffer.readline, b''):
+                if raw_line.strip():
+                    with later_lock:
+                        later.append(json.loads(raw_line.decode('utf-8'))['message']['content'])
+        reader = threading.Thread(target=read_rest, daemon=True)
+        reader.start()
+    else:
+        prompt = sys.stdin.buffer.read().decode('utf-8')
     hub = Path(os.environ.get('HARNESS_BOARD_HUB') or '.')
     store = hub / 'fake_store'
     store.mkdir(parents=True, exist_ok=True)
@@ -171,13 +186,27 @@ def main():
                                                   'cached_input_tokens': u['cache_read'],
                                                   'output_tokens': u['output']}})
     elif dialect == 'agy':
+        def own_reply(text):
+            found = re.findall(r'@@fake (\{.*\})', text)
+            return json.loads(found[-1]).get('reply', 'fake reply') if found else 'fake reply'
+
+        def result(text, denied=()):
+            emit({'event': 'result', 'result': {'conversation_id': handle, 'status': 'SUCCESS', 'response': text,
+                                                'denied_actions': list(denied),
+                                                'usage': {'input_tokens': u['input'], 'output_tokens': u['output'],
+                                                          'cache_read_tokens': u['cache_read']}}})
+        answered = 0
+        if directive.get('absorb'):
+            with later_lock:
+                answered = len(later)
+                reply = chr(10).join([reply] + [own_reply(x) for x in later[:answered]])
         if not chunks:
             emit({'event': 'step_update', 'step_update': {'step_index': 2, 'state': 'ACTIVE',
                                                           'step_type': 'agent_response', 'text_delta': reply}})
-        emit({'event': 'result', 'result': {'conversation_id': handle, 'status': 'SUCCESS', 'response': reply,
-                                            'denied_actions': directive.get('denied_actions', []),
-                                            'usage': {'input_tokens': u['input'], 'output_tokens': u['output'],
-                                                      'cache_read_tokens': u['cache_read']}}})
+        result(reply, directive.get('denied_actions', []))
+        reader.join(timeout=120)  # live input: the kernel closes stdin once it has seen the result
+        for text in later[answered:]:
+            result(own_reply(text))
     elif not chunks:
         sys.stdout.write(reply)
         sys.stdout.flush()

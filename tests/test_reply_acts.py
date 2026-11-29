@@ -152,7 +152,8 @@ def test_denied_actions_fail_even_with_success_result(lead, response):
     assert 'protocol_error' in t['signals']
     reply = B.get_log(lead, t['reply_seq'] - 1)[0]
     assert reply['text'] == response and reply['data']['status'] == 'failed'
-    assert reply['data']['error'] == '被拒绝的操作：Bash、Edit（agy 后台模式不能弹授权，这一轮没有输出）'
+    assert reply['data']['error'] == B._KIT_KERNEL['step_denial_error'].format(names='Bash、Edit')
+    assert 'Bash、Edit' in reply['data']['error']
 
 
 def test_harness_change_repicks_access_and_fresh_prompt_includes_note(lead):
@@ -195,3 +196,35 @@ def test_state_names_and_buttons_are_data(lead):
     st = B.get_state(sid)
     assert st['words']['worklog'] == {'states': {'open': 'stands'}, 'ops': {'veto': 'overturn'}}
     assert st['words']['pin']['ops']['accept']['label']  # kinds the session does not name keep the defaults
+
+
+def test_a_denied_turn_is_retried_once_with_the_adapters_nudge(lead, hub):
+    # the person: "why does it run in a mode where commands get denied?" — a denial no longer wastes the turn: the
+    # seat is told what happened (adapter `denied_retry`, data) and runs once more; a retry is never retried
+    import json as _json
+
+    def set_nudge(text):
+        ads = _json.loads((hub / 'adapters.json').read_text(encoding='utf-8'))
+        ads['fake-agy']['denied_retry'] = text
+        (hub / 'adapters.json').write_text(_json.dumps(ads), encoding='utf-8')
+
+    sid = lead
+    denied = [{'action': 'command', 'display_name': 'Bash'}]
+    # the fake obeys the last directive in its prompt, so the nudge carries the "redo it without commands" one
+    set_nudge('NUDGE: no commands here, redo the task without them. ' + directive(reply='redone'))
+    t = B.start_turn(sid, 'lead', text=directive(reply='', denied_actions=denied))
+    assert t['status'] == 'failed' and 'retry:denied' in t['signals']
+    retry = wait_for(lambda: next((x for x in B.list_turns(B.sdir(sid)) if x.get('retry_of') == t['id']
+                                   and x['status'] == 'done'), None), timeout=60)
+    assert retry['seat'] == 'lead' and retry['reply_to'] == ['you']
+    nudge = next(e for e in B.get_log(sid) if e['seq'] == retry['trigger'])
+    assert nudge['text'].startswith('NUDGE') and nudge['to'] == ['lead']
+    assert any(e['from'] == 'lead' and e['text'] == 'redone' for e in B.get_log(sid))
+    # a retry that is denied again is reported, not retried
+    set_nudge('NUDGE again ' + directive(reply='', denied_actions=denied))
+    t2 = B.start_turn(sid, 'lead', text=directive(reply='', denied_actions=denied))
+    r2 = wait_for(lambda: next((x for x in B.list_turns(B.sdir(sid)) if x.get('retry_of') == t2['id']
+                                and x['status'] not in ('queued', 'running')), None), timeout=60)
+    assert r2['status'] == 'failed' and 'retry:denied' not in r2['signals']
+    wait_for(lambda: runners_gone(sid), timeout=30)
+    assert len([x for x in B.list_turns(B.sdir(sid)) if x.get('retry_of')]) == 2

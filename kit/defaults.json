@@ -39,6 +39,9 @@
   "targets": {"page": 200},
   "words": {
     "_doc": "What the workbench calls each entry state and which marks it offers as buttons, per entry kind. states: state -> word; states sharing a word read as one to the person, and the first listed state's word needs no tag. ops: op -> button {label, tip, icon (pin | veto | check), run (the seat that wrote the entry redoes its work), reason (ask why first), on (only in these states)}; an op not listed is never a button (the lead can still use it). A button appears only where the kernel's transitions allow that op from the entry's state.",
+    "msg": {
+      "states": {"queued": "排队中", "injected": "已送达"}
+    },
     "worklog": {
       "states": {
         "open": "有效",

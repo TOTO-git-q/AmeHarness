@@ -921,3 +921,7 @@ body.archived #board::after { content: ''; position: absolute; left: 10px; botto
 
 /* offscreen captures: entrance animations rest at their final frame */
 html.still .bb-row.ngo-shake, html.still .ngo-open, html.still .ngo-pop, html.still .ngo-shake, html.still .sticky, html.still .mini-pin, html.still .bang, html.still .ref-n:not(:empty), html.still #inspector, html.still .badge.pinned-out { animation: none !important; }
+
+/* a message of yours the seat has not answered yet: waiting for its turn to end, or already in the running turn */
+.b-deliv { align-self: flex-end; padding-right: 2px; font-size: 12px; line-height: 14px; margin-top: 2px; color: var(--ngo-muted); }
+.b-deliv.injected { color: var(--ngo-ink-purple); }

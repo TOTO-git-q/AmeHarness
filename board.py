@@ -1538,7 +1538,7 @@ class StepStream(_JsonParser):
             if isinstance(denied, list) and denied:
                 names = '、'.join(str(item.get('display_name') or item.get('action') or '')
                                  for item in denied if isinstance(item, dict))
-                out.append(('error', _KIT_KERNEL['step_denial_error'].format(names=names), {'terminal': True}))
+                out.append(('error', _KIT_KERNEL['step_denial_error'].format(names=names), {'terminal': True, 'signal': 'denied'}))
                 if body.get('response'):
                     out.append(('final', body['response'], {}))
             elif body.get('status') == 'SUCCESS':
@@ -2157,7 +2157,9 @@ def build_prompt(sid, seat, mode, rows=None, seats=None) -> tuple:
         by = {e['seq']: e for e in rows}
         delta = [_f(F, 'pin_added', entry=render_entry(by[s], cwd, F)) for s in sorted(now - was)]
         delta += [_f(F, 'pin_removed', entry=render_entry(by[s], cwd, F)) for s in sorted(was - now)]
-        new = [e for e in rel if e['seq'] > since and e.get('from') != me and e.get('kind') != 'pin']
+        seen = set((seat.get('lease') or {}).get('seen') or []) if mode == 'resume' else set()
+        new = [e for e in rel if e['seq'] > since and e.get('from') != me and e.get('kind') != 'pin'
+               and e['seq'] not in seen]
         v = {'me': me, 'pin_changes': '\n'.join(delta), 'new': '\n\n'.join(render_entry(e, cwd, F) for e in new),
              'open_items': open_items(rows, st, me, sess, cwd, F)}
         text = render_template(kit_text('prompt.resume.md'), v, RESUME_VARS)
@@ -3427,7 +3429,7 @@ def _origin(sid, trig):
 
 
 def _new_turn(d: Path, seat: dict, trigger, trigger_from, model=None, effort=None, fresh=False, timeout=None,
-              parent_turn=None, hop=0, relay=False, reply_to=None, drained=None) -> str:
+              parent_turn=None, hop=0, relay=False, reply_to=None, drained=None, retry_of=None) -> str:
     """Create turns/<tid>/turn.json (status running) for `seat`; caller holds the seats lock.
     The single place a turn comes into being — user start, queue continuation and relay alike.  It happens under
     the session lock, where archive_session decides: an archived session gets no new turn (409), and a turn being
@@ -3446,6 +3448,7 @@ def _new_turn(d: Path, seat: dict, trigger, trigger_from, model=None, effort=Non
              'effort': None if effort == '' else effort, 'trigger': trigger, 'trigger_from': trigger_from or HUMAN,
              'reply_to': list(reply_to or [trigger_from or HUMAN]), 'parent_turn': parent_turn,
              'hop': int(hop or 0), 'relay': bool(relay), 'drained': list(drained or []), 'fresh': bool(fresh),
+             **({'retry_of': retry_of} if retry_of else {}),
              'timeout_sec': timeout, 'mode': None, 'lease_before': seat.get('lease'), 'lease_after': None,
              'pid': None, 'pid_ctime': None, 'runner_pid': None, 'runner_ctime': None, 'started': now_iso(),
              'ended': None, 'status': 'running', 'waiting_on': None, 'exit_code': None, 'usage': None,
@@ -3481,14 +3484,15 @@ def _create_from(d, seat, q, ex, opts, src, trig) -> str:
     return _new_turn(d, seat, trig, src.get('from'), model=ex.get('model') or opts['model'],
                      effort=opts['effort'] if effort is None else effort, fresh=bool(ex.get('fresh') or opts['fresh']),
                      timeout=ex.get('timeout'), parent_turn=src.get('parent_turn'), hop=src.get('hop') or 0,
-                     relay=bool(src.get('relay')), reply_to=src.get('reply_to'),
+                     relay=bool(src.get('relay')), reply_to=src.get('reply_to'), retry_of=src.get('retry_of'),
                      drained=[i['seq'] for i in q if i.get('seq') is not None])
 
 
 def start_turn(sid, seat_id, text=None, model=None, effort=None, fresh=False, trigger=None, detach=False,
                timeout=None, refs=None, from_=None, parent_turn=None, hop=None, relay=False, reply_to=None,
-               internal=False, re_=None) -> dict:
-    """Start a turn, or — when the seat is busy — queue the trigger and return {queued:true, seat, trigger}."""
+               internal=False, re_=None, retry_of=None) -> dict:
+    """Start a turn, or — when the seat is busy — queue the trigger and return {queued:true, seat, trigger}.
+    reply_to without relay: where the reply goes (a retry answers whoever the failed turn answered)."""
     d = sdir(sid)
     if not internal:
         check_active(sid)
@@ -3508,10 +3512,15 @@ def start_turn(sid, seat_id, text=None, model=None, effort=None, fresh=False, tr
         cur = (read_json(d / 'turns' / rt / 'turn.json', {}) or {}) if rt else {}
         item = {'seq': trigger, 'from': frm, 'ts': now_iso(), 'hop': hop, 'parent_turn': parent_turn,
                 **({'model': model} if model else {}), **({'effort': effort} if effort is not None else {}),
-                **({'fresh': True} if fresh else {}), **({'relay': True, 'reply_to': reply_to} if relay else {})}
+                **({'fresh': True} if fresh else {}), **({'relay': True} if relay else {}),
+                **({'reply_to': reply_to} if reply_to else {}), **({'retry_of': retry_of} if retry_of else {})}
         if cur.get('status') in BUSY:
-            seat.setdefault('queue', []).append(item)
-            queued = {'queued': True, 'seat': seat_id, 'trigger': trigger}
+            same_way = not reply_to or list(reply_to) == list(cur.get('reply_to') or [cur.get('trigger_from') or HUMAN])
+            if same_way and try_inject(d, rt, item, trig):  # the running CLI reads it now (§8.16)
+                queued = {'queued': True, 'injected': True, 'seat': seat_id, 'trigger': trigger, 'turn': rt}
+            else:
+                seat.setdefault('queue', []).append(item)
+                queued = {'queued': True, 'seat': seat_id, 'trigger': trigger}
         else:
             if trigger is not None or not seat.get('queue'):
                 explicit = {**item, 'trigger': trigger, 'timeout': timeout}
@@ -3920,9 +3929,89 @@ class _Prober:
         self.th.join(timeout=30)
 
 
-def _stream(argv, cwd, env, stdin_bytes, td: Path, timeout, on_line, on_start):
+# ---- live input (§8.16).  A CLI whose adapter says `live_input` reads more messages on its open stdin while it works
+# (one reads them into the running turn, another answers them right after, in the same process).  While such a turn
+# runs, a plain message to its seat goes into td/inbox.jsonl instead of the seat queue; the runner writes it to the
+# CLI and closes the input once the CLI has answered.  Anything that did not get an answer (written too late, turn
+# failed or stopped) goes back to the seat queue at close, so nothing is lost.
+
+def _injectable(item, entry) -> bool:
+    if not entry or item.get('seq') is None:
+        return False
+    if any(item.get(k) for k in ('relay', 'model', 'fresh', 'retry_of')) or item.get('effort') is not None:
+        return False  # a call that asks for its own turn (other model, fresh lease, relay bookkeeping) gets one
+    return not any(ref_images(entry))  # images travel as CLI arguments, which a running process cannot take
+
+
+def try_inject(d: Path, tid: str, item: dict, entry) -> bool:
+    """Hand `item` to the running turn `tid` if its input is still open.  Caller holds the seat lock."""
+    if not tid or not _injectable(item, entry):
+        return False
+    td = d / 'turns' / tid
+    with file_lock(td / '.inbox.lock'):
+        if not (read_json(td / 'turn.json', {}) or {}).get('input_open'):
+            return False
+        append_jsonl(td / 'inbox.jsonl', item)
+    return True
+
+
+class _LiveInput:
+    """The runner's side of a turn's open input: writes inbox messages to the CLI until it has answered."""
+
+    def __init__(self, sid, td, ad, cwd, live):
+        self.sid, self.td, self.ad, self.cwd, self.live = sid, td, ad, cwd, live
+        self.answered = threading.Event()
+        self.sent = len(read_jsonl(td / 'inbox.jsonl'))  # a second attempt does not resend the first one's
+        self.injected = []
+
+    def _take(self):
+        rows = read_jsonl(self.td / 'inbox.jsonl')
+        new, self.sent = rows[self.sent:], len(rows)
+        return new
+
+    def _write(self, p, item):
+        sess = load_session(self.sid)
+        e = next((x for x in load_entries(sdir(self.sid)) if x['seq'] == item['seq']), None)
+        if not e:
+            return
+        text = render_template(kit_text('prompt.inject.md'), {'new': render_entry(e, self.cwd, formats_of(sess))},
+                               ('new',))
+        p.stdin.write(stdin_payload(self.ad, text))
+        p.stdin.flush()
+        self.injected.append(item['seq'])
+        update_turn(self.td, injected=list(self.injected))
+        self.live('inject', '', {'seq': item['seq'], 'from': item.get('from')})
+
+    def run(self, p):
+        """Feed thread body once the prompt went in; always ends with the input closed."""
+        try:
+            with file_lock(self.td / '.inbox.lock'):
+                update_turn(self.td, input_open=True)
+            while True:
+                closing = self.answered.is_set() or p.poll() is not None or (self.td / 'stop').exists()
+                with file_lock(self.td / '.inbox.lock'):
+                    if closing:
+                        update_turn(self.td, input_open=False)
+                    rows = self._take()
+                for item in rows:
+                    self._write(p, item)
+                if closing:
+                    return
+                self.answered.wait(0.25)
+        except (OSError, ValueError):
+            pass  # the CLI is gone: what was not written is re-queued at close
+        finally:
+            with contextlib.suppress(Exception):
+                with file_lock(self.td / '.inbox.lock'):
+                    update_turn(self.td, input_open=False)
+            with contextlib.suppress(OSError, ValueError):
+                p.stdin.close()
+
+
+def _stream(argv, cwd, env, stdin_bytes, td: Path, timeout, on_line, on_start, live_in=None):
     """Run argv, feed stdin, tee stdout to events.jsonl and on_line, stderr to stderr.log.
-    Returns (rc, timed_out, stopped).  Timeout/stop kill the exact PID tree.  timeout None = no limit."""
+    Returns (rc, timed_out, stopped).  Timeout/stop kill the exact PID tree.  timeout None = no limit.
+    live_in (a _LiveInput): stdin stays open after the prompt and it feeds the CLI until the CLI has answered."""
     if (td / 'stop').exists():
         return None, False, True
     try:
@@ -3937,9 +4026,15 @@ def _stream(argv, cwd, env, stdin_bytes, td: Path, timeout, on_line, on_start):
     abort = threading.Event()
 
     def feed():
-        with contextlib.suppress(OSError):
+        if live_in is None:
+            with contextlib.suppress(OSError):
+                p.stdin.write(stdin_bytes)
+                p.stdin.close()
+            return
+        with contextlib.suppress(OSError, ValueError):
             p.stdin.write(stdin_bytes)
-            p.stdin.close()
+            p.stdin.flush()
+        live_in.run(p)
 
     def pump_out():
         with open(td / 'events.jsonl', 'ab') as f:
@@ -3982,7 +4077,7 @@ def _stream(argv, cwd, env, stdin_bytes, td: Path, timeout, on_line, on_start):
                     p.kill()
                     rc = p.wait()
                 break
-    for th in threads[1:]:
+    for th in threads if live_in is not None else threads[1:]:  # live input: its inbox is settled before close
         th.join(timeout=20)
     stopped = stopped or (td / 'stop').exists()
     return rc, timed_out, stopped
@@ -4109,6 +4204,13 @@ def execute_turn(sid, tid) -> dict:
                     if res['new_handle']:
                         lease['handle'] = res['new_handle']
                     lease['cursor'] = res['cursor']
+                    # messages it already read mid-turn are not "new" in its next prompt (live input, §8.16)
+                    seen = sorted(s for s in {*(lease.get('seen') or []), *res['injected']}
+                                  if s > int(res['cursor'] or 0))
+                    if seen:
+                        lease['seen'] = seen
+                    else:
+                        lease.pop('seen', None)
                     lease['turns'] = int(lease.get('turns') or 0) + 1
                     seat['lease'] = lease if lease.get('handle') else None
                     for k in ('input', 'cache_read', 'cache_write', 'output'):
@@ -4120,7 +4222,7 @@ def execute_turn(sid, tid) -> dict:
                 elif mode == 'fork':  # the fork never took: the next turn tries the fork again
                     seat['lease'] = None
                 m['last_active'] = now_iso()
-            update_turn(td, lease_after=get_seat(sid, seat_id).get('lease'))
+            update_turn(td, lease_after=get_seat(sid, seat_id).get('lease'), injected=res['injected'])
     except Exception as ex:
         if prober:
             with contextlib.suppress(Exception):
@@ -4199,9 +4301,10 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
     specs = marker_specs(load_session(sid), include_acts=True)
     scanner = MarkerScanner(specs)
     reply_to = list(t.get('reply_to') or [t.get('trigger_from') or HUMAN])
-    st = {'final': None, 'texts': [], 'errors': [], 'terminal_error': False, 'usage': None, 'call': None,
+    st = {'finals': [], 'texts': [], 'errors': [], 'terminal_error': False, 'usage': None, 'call': None,
           'compacted': False,
           'handle': None, 'lost': False, 'acted': False, 'tools': {}}
+    live_in = _LiveInput(sid, td, ad, cwd, live) if ad.get('live_input') and ad.get('stdin_json') is not None else None
 
     def post_marks(found):
         for name, body in found:
@@ -4231,12 +4334,18 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
                     update_turn(td, lease_after={'handle': text})
                 continue
             if ev == 'final':
-                st['final'] = text
+                st['finals'].append(text)  # a CLI with live input answers a late message with a second final
+                if live_in:
+                    live_in.answered.set()
                 continue
             if ev == 'error':
                 st['errors'].append(text)
-                if data.get('terminal') or not st['final']:
+                if data.get('signal') and data['signal'] not in notes:
+                    notes.append(data['signal'])  # e.g. denied: the turn may be retried with the adapter's nudge
+                if data.get('terminal') or not st['finals']:
                     st['terminal_error'] = True
+                if live_in and data.get('terminal'):
+                    live_in.answered.set()
                 live('text', text, {'error': True})
                 continue
             if ev == 'compact':
@@ -4275,7 +4384,8 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
         f.write((json.dumps({'_board': 'attempt', 'mode': mode, 'ts': now_iso()}) + '\n').encode('utf-8'))
     err_off = (td / 'stderr.log').stat().st_size if (td / 'stderr.log').exists() else 0
     timeout = t.get('timeout_sec') or seat.get('timeout_sec') or ad.get('timeout_sec') or dflt('turn', 'timeout_sec')
-    rc, timed_out, stopped = _stream(argv, cwd, env, stdin_payload(ad, prompt), td, timeout, on_line, on_start)
+    rc, timed_out, stopped = _stream(argv, cwd, env, stdin_payload(ad, prompt), td, timeout, on_line, on_start,
+                                     live_in)
     consume(parser.finish())
     if not st['lost']:
         post_marks(scanner.flush())
@@ -4290,7 +4400,7 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
         pats = ad.get('resume_fail') or []
         diagnostics = '\n'.join([errtext, *st['errors']])
         st['lost'] = any(re.search(p, diagnostics, re.I) for p in pats) if pats else True
-    reply = st['final']
+    reply = '\n\n'.join(f for f in st['finals'] if f.strip()) if st['finals'] else None
     if reply is None:
         parts, prev = [], None
         separators = {'delta': '', 'line': '\n'}
@@ -4308,7 +4418,8 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
     return {'rc': rc, 'timed_out': timed_out, 'stopped': stopped, 'reply': reply or '', 'usage': usage, 'ctx': ctx,
             'cursor': cursor, 'new_handle': new_handle if mode == 'resume' else None, 'handle_lost': st['lost'],
             'compacted': st['compacted'], 'notes': notes, 'errors': list(st['errors']),
-            'terminal_error': bool(st['terminal_error']), 'stderr_tail': errtext[-1200:]}
+            'terminal_error': bool(st['terminal_error']), 'stderr_tail': errtext[-1200:],
+            'injected': list(live_in.injected) if live_in else []}
 
 
 def _close_turn(sid, td, seat_id, status, rc, reply, usage, signals, error, live, marks=None) -> dict:
@@ -4323,7 +4434,13 @@ def _close_turn(sid, td, seat_id, status, rc, reply, usage, signals, error, live
     hop = int(t.get('hop') or 0)
     relay_to = None
     signals = list(signals)
-    if status in ('done', 'failed', 'timeout') and active:
+    # a turn the CLI abandoned on a denied permission (its adapter says how to nudge it) is run once more with that
+    # nudge instead of being reported back as a failure; a retry is never retried
+    nudge = (load_adapters().get(t.get('harness')) or {}).get('denied_retry')
+    retry = bool(status == 'failed' and 'denied' in signals and nudge and not t.get('retry_of') and active)
+    if retry:
+        signals.append('retry:denied')
+    if status in ('done', 'failed', 'timeout') and active and not retry:
         tgt = next((x for x in to if x in seat_ids and x != seat_id), None)
         if tgt:
             auto = session_auto(sess)
@@ -4355,15 +4472,26 @@ def _close_turn(sid, td, seat_id, status, rc, reply, usage, signals, error, live
             signals.append(f'act_failed:{failures}')
     t = update_turn(td, status=status, ended=now_iso(), exit_code=rc, usage=usage, reply_seq=msg['seq'],
                     signals=signals, waiting_on=None)
+    # live input (§8.16): what went into this turn but got no answer waits in the queue again, ahead of later arrivals
+    answered = set(t.get('injected') or []) if status == 'done' else set()
+    back = [i for i in read_jsonl(td / 'inbox.jsonl') if i.get('seq') not in answered]
     next_tid = None
     with contextlib.suppress(BoardError):
         with seat_txn(sid, seat_id) as (_, seat):
+            if back and seat.get('running_turn') == t['id']:
+                seat['queue'] = back + list(seat.get('queue') or [])
             next_tid = _settle_seat(sid, d, seat, t['id'], status != 'stopped' and active)
     live('end', status, {'status': status, 'exit_code': rc, 'reply_seq': msg['seq'], 'signals': signals,
                          **({'next_turn': next_tid} if next_tid else {})})
     save_state(sid)
     if next_tid:
         spawn_runner(sid, next_tid)
+    if retry and not next_tid:
+        with contextlib.suppress(BoardError):
+            note = append_entry(sid, {'kind': 'msg', 'from': act_policy(sess).get('sender') or HUMAN, 'to': [seat_id],
+                                      're': msg['seq'], 'text': nudge})
+            start_turn(sid, seat_id, trigger=note['seq'], detach=True, parent_turn=t.get('parent_turn'), hop=hop,
+                       reply_to=to, internal=True, retry_of=t['id'])
     if relay_to:
         parent = read_json(d / 'turns' / str(t.get('parent_turn')) / 'turn.json') if t.get('parent_turn') else None
         back = (parent.get('reply_to') or [parent.get('trigger_from') or HUMAN]) if isinstance(parent, dict) \

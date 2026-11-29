@@ -156,6 +156,7 @@ export class Store extends Bus {
       case 'tool': L.tools.push({ id: d.id ?? L.tools.length, name: d.name || d.tool || '', text: ev.text || '', done: false }); break;
       case 'tool_end': { const t = L.tools.find((x) => x.id === d.id && !x.done) || L.tools.find((x) => !x.done); if (t) t.done = true; break; }
       case 'wait': L.status = 'queued'; L.waiting_on = d.waiting_on || d; break;
+      case 'inject': (L.injected ||= []).push(d.seq); break;
       case 'start': L.status = 'running'; break;
       case 'end': L.status = d.status || ev.text || 'done'; L.ended = ev.ts; break;
       default: break;
