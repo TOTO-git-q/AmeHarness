@@ -635,7 +635,7 @@ function openPinsAndLedgerWin(store, ui, origin, opts, name) {
     return [
       h('div.ngo-toolbar.ledger-bar',
         h('div.ngo-seg', h('button', { 'aria-checked': String(!F.seat), onclick: () => { F.seat = null; paint(); } }, '全部'), seats.map((s) => h('button', { 'aria-checked': String(F.seat === s), onclick: () => { F.seat = s; paint(); } }, h('i.dot', { style: { background: seatColor(s) } }), store.label(s)))),
-        h('div.ngo-seg', [['open', '未决'], ['pinned', '已钉'], ['vetoed', '已否']].map(([k, l]) => h('button', { 'aria-checked': String(F.state === k), onclick: () => { F.state = F.state === k ? null : k; paint(); } }, l)))),
+        h('div.ngo-seg', [['open', '未决'], ['pinned', '已钉'], ['vetoed', '已否'], ['acked', '已阅']].map(([k, l]) => h('button', { 'aria-checked': String(F.state === k), onclick: () => { F.state = F.state === k ? null : k; paint(); } }, l)))),
       h('div.ledger-rows', rows.map((x) => h(`div.lg-row.s-${x.state}${opts.seq === x.seq ? '.flash' : ''}`, { style: { '--seat': seatColor(x.from) } },
         h('span.b-bar'), h('div.lg-text', x.text),
         h('div.lg-acts',

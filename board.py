@@ -970,7 +970,8 @@ TRANSITIONS = {
     'pin': {'accept': (('proposed',), 'active'), 'unpin': (('active', 'proposed'), 'removed'),
             'dismiss': (('active', 'proposed'), 'removed'), 'veto': (('proposed',), 'removed')},
     'ask': {'resolve': (('open',), 'resolved'), 'done': (('open',), 'resolved'), 'dismiss': (('open',), 'resolved')},
-    'worklog': {'pin': (('open', 'vetoed'), 'pinned'), 'veto': (('open', 'pinned'), 'vetoed')},
+    'worklog': {'pin': (('open', 'vetoed', 'acked'), 'pinned'), 'veto': (('open', 'pinned', 'acked'), 'vetoed'),
+                'ack': (('open',), 'acked')},
     'note': {'resolve': (('open',), 'resolved'), 'done': (('open',), 'resolved'), 'dismiss': (('open',), 'dismissed')},
 }
 PROPOSE_OPS = {'done': 'done', 'dismiss': 'dismissed', 'veto': 'dismissed'}
@@ -2069,8 +2070,21 @@ def _mount_text(path, sess):
     return None
 
 
-FRESH_VARS = ('convention', 'seats', 'access_note', 'mounts', 'pins', 'discussion', 'pending')
-RESUME_VARS = ('pin_changes', 'new')
+FRESH_VARS = ('convention', 'seats', 'access_note', 'mounts', 'pins', 'discussion', 'pending', 'open_items')
+RESUME_VARS = ('pin_changes', 'new', 'open_items')
+OPEN_ITEMS_MAX = 40
+
+
+def open_items(rows, st, me, sess, cwd, F) -> str:
+    """For a seat that may act (it can mark entries): what is still waiting to be tidied — its own questions to the
+    person still open, pin proposals not yet accepted, decisions nobody has pinned, vetoed or acknowledged. Newest
+    last, at most OPEN_ITEMS_MAX. Empty for every other seat."""
+    if me not in acting_seats(sess):
+        return ''
+    keep = [e for e in rows if (e.get('kind') == 'ask' and e.get('from') == me and st.get(e['seq']) == 'open')
+            or (e.get('kind') == 'pin' and st.get(e['seq']) == 'proposed')
+            or (e.get('kind') == 'worklog' and st.get(e['seq']) == 'open')]
+    return '\n'.join(render_entry(e, cwd, F) for e in keep[-OPEN_ITEMS_MAX:])
 
 
 def build_prompt(sid, seat, mode, rows=None, seats=None) -> tuple:
@@ -2118,7 +2132,8 @@ def build_prompt(sid, seat, mode, rows=None, seats=None) -> tuple:
              'access_note': access_meta.get('prompt'),
              'mounts': '\n\n'.join(mounts), 'pins': '\n'.join(render_entry(e, cwd, F) for e in pins),
              'discussion': '\n\n'.join(render_entry(e, cwd, F) for e in disc),
-             'pending': '\n\n'.join(render_entry(e, cwd, F) for e in pending)}
+             'pending': '\n\n'.join(render_entry(e, cwd, F) for e in pending),
+             'open_items': open_items(rows, st, me, sess, cwd, F)}
         text = render_template(kit_text('prompt.fresh.md'), v, FRESH_VARS)
         feed = pending
     else:
@@ -2133,7 +2148,8 @@ def build_prompt(sid, seat, mode, rows=None, seats=None) -> tuple:
         delta = [_f(F, 'pin_added', entry=render_entry(by[s], cwd, F)) for s in sorted(now - was)]
         delta += [_f(F, 'pin_removed', entry=render_entry(by[s], cwd, F)) for s in sorted(was - now)]
         new = [e for e in rel if e['seq'] > since and e.get('from') != me and e.get('kind') != 'pin']
-        v = {'me': me, 'pin_changes': '\n'.join(delta), 'new': '\n\n'.join(render_entry(e, cwd, F) for e in new)}
+        v = {'me': me, 'pin_changes': '\n'.join(delta), 'new': '\n\n'.join(render_entry(e, cwd, F) for e in new),
+             'open_items': open_items(rows, st, me, sess, cwd, F)}
         text = render_template(kit_text('prompt.resume.md'), v, RESUME_VARS)
         feed = new
     images = list(dict.fromkeys(p for e in feed for p in ref_images(e)))
@@ -3099,7 +3115,9 @@ def post_entry(sid, body: dict) -> dict:
     check_active(sid)
     body = dict(body or {})
     body.setdefault('from', _caller(sid))
-    return append_entry(sid, body)
+    e = append_entry(sid, body)
+    settle_own_pin(sid, e)
+    return e
 
 
 def _caller(sid) -> str:
@@ -3110,6 +3128,19 @@ def _caller(sid) -> str:
     if os.environ.get('HARNESS_BOARD_SEAT') and os.environ.get('HARNESS_BOARD_SESSION') == sid:
         return os.environ['HARNESS_BOARD_SEAT']
     return HUMAN
+
+
+def settle_own_pin(sid, e, sess=None):
+    """A pin written by a seat that may act for the session (the lead) takes effect at once: the same seat accepts
+    it right away, as a mark, so the log shows who did it and the person can still unpin it. Pins from other seats
+    stay proposals for the lead or the person; pins from before this rule keep their state (no retroactive change)."""
+    if not isinstance(e, dict) or e.get('kind') != 'pin':
+        return
+    sess = sess or load_session(sid)
+    frm = e.get('from')
+    if frm in (sess.get('trust') or [HUMAN]) or frm not in acting_seats(sess):
+        return
+    append_entry(sid, {'kind': 'mark', 'from': frm, 'to': [], 're': e['seq'], 'text': '', 'data': {'op': 'accept'}})
 
 
 def mark(sid, body: dict) -> dict:
@@ -3131,6 +3162,7 @@ def mark(sid, body: dict) -> dict:
         out['pin'] = append_entry(sid, {'kind': 'pin', 'from': frm, 'to': ['*'], 're': tgt['seq'],
                                         'text': body.get('text') or tgt.get('text') or '',
                                         'data': {'source': tgt['seq']}})
+        settle_own_pin(sid, out['pin'])
     if op == 'veto' and body.get('run') and tgt.get('from') in {s['id'] for s in load_seats(d)}:
         out['turn'] = start_turn(sid, tgt['from'], trigger=m['seq'], detach=body.get('detach', True))
     return out
@@ -4161,7 +4193,7 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
             e = marker_entry(name, body, seat_id, reply_to, t.get('trigger'), specs)
             e['data'] = {**(e.get('data') or {}), 'turn': tid, 'live': True}
             with contextlib.suppress(BoardError):
-                append_entry(sid, e)
+                settle_own_pin(sid, append_entry(sid, e))
                 marks[(name, body)] = marks.get((name, body), 0) + 1
 
     tool_chars = dflt('turn', 'live_tool_chars', 0)
@@ -4301,7 +4333,7 @@ def _close_turn(sid, td, seat_id, status, rc, reply, usage, signals, error, live
         if left.get((name, body)):
             left[(name, body)] -= 1
             continue
-        append_entry(sid, marker_entry(name, body, seat_id, to, msg['seq'], specs))
+        settle_own_pin(sid, append_entry(sid, marker_entry(name, body, seat_id, to, msg['seq'], specs)), sess)
     if acts:
         failures = _run_reply_acts(sid, sess, t, msg['seq'], acts)
         if failures:
@@ -4681,12 +4713,20 @@ class _ActParser(argparse.ArgumentParser):
         self.error(self.format_usage().strip())
 
 
+def act_policy(sess) -> dict:
+    policy = (sess or {}).get('act')
+    return policy if isinstance(policy, dict) else (dflt('act', fallback={}) or {})
+
+
+def acting_seats(sess) -> set:
+    """The seats whose reply acts run (defaults / session `act.seats`; "$lead" = the session lead)."""
+    return {(sess or {}).get('lead') if s == '$lead' else s for s in act_policy(sess).get('seats') or []}
+
+
 def _run_reply_acts(sid, sess, turn, reply_seq, acts):
-    policy = sess.get('act')
-    if not isinstance(policy, dict):
-        policy = dflt('act', fallback={}) or {}
+    policy = act_policy(sess)
     seat = turn['seat']
-    allowed = seat in {sess.get('lead') if s == '$lead' else s for s in policy.get('seats') or []}
+    allowed = seat in acting_seats(sess)
     commands, denied = set(policy.get('commands') or []), set(policy.get('deny_flags') or [])
 
     def same_session(ref):

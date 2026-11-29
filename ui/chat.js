@@ -296,7 +296,7 @@ export function initChat(root, store, ui) {
   /* ---------------------------------------------------------------- 黑板: the log itself, in seq order */
   const boardItems = () => store.entries.filter((e) => e.kind !== 'mark');
   // state names of §2's reductions, as words (anything else is shown as it comes)
-  const STATE_WORD = { open: '未决', pinned: '已钉', vetoed: '已否', active: '生效', proposed: '提议', removed: '已摘', resolved: '已决', dismissed: '已撤', done: '已办' };
+  const STATE_WORD = { open: '未决', pinned: '已钉', vetoed: '已否', acked: '已阅', active: '生效', proposed: '提议', removed: '已摘', resolved: '已决', dismissed: '已撤', done: '已办' };
   function boardStates() {
     const m = new Map();
     for (const k of ['pins', 'asks', 'worklog', 'notes', 'proposals']) for (const x of store.state?.[k] || []) m.set(x.seq, x.propose_state || x.state || m.get(x.seq) || null);

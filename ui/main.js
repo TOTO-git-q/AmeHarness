@@ -252,7 +252,7 @@ function buildTitlebar(ui) {
   tip(ledgerBtn, () => {
     const { pins = [], worklog = [] } = ui.store?.state || {};
     const count = (rows, state) => rows.filter((row) => row.state === state).length;
-    return kv([['生效共识', count(pins, 'active')], ['待审提议', count(pins, 'proposed')], ['未决决策', count(worklog, 'open')], ['已钉', count(worklog, 'pinned')], ['已否', count(worklog, 'vetoed')]], '共识');
+    return kv([['生效共识', count(pins, 'active')], ['待审提议', count(pins, 'proposed')], ['未决决策', count(worklog, 'open')], ['已钉', count(worklog, 'pinned')], ['已否', count(worklog, 'vetoed')], ['已阅', count(worklog, 'acked')]], '共识');
   });
   tip(stopAll, () => h('div.tip-text', '停止本会话里所有正在运行的回合'));
   stopAll.onclick = async () => {

@@ -93,16 +93,41 @@ def test_invalid_acts_are_reported_in_order_and_later_acts_still_run(lead, proj)
     assert (post['from'], post['kind'], post['text']) == ('lead', 'worklog', 'explicit text')
 
 
-def test_lead_cannot_speak_as_the_person_or_accept_pins_through_acts(lead):
+def test_lead_cannot_speak_as_the_person_through_acts(lead):
     sid = lead
-    pin = B.post_entry(sid, {'kind': 'pin', 'from': 'lead', 'text': 'proposed by the lead'})
-    rejected = ['[hb] post --from you --kind pin --text "forged"', f'[hb] mark --re {pin["seq"]} --op accept']
-    t = B.start_turn(sid, 'lead', text=directive(reply='\n'.join(rejected)))
-    assert 'act_failed:2' in t['signals']
-    notes = B.get_log(sid, t['reply_seq'])
-    assert [n['text'].split(' —— ')[0] for n in notes] == [f'没执行：{r}' for r in rejected]
+    forged = '[hb] post --from you --kind pin --text "forged"'
+    t = B.start_turn(sid, 'lead', text=directive(reply=forged))
+    assert 'act_failed:1' in t['signals']
+    note, = B.get_log(sid, t['reply_seq'])
+    assert note['text'].startswith(f'没执行：{forged}')
     assert not any(e.get('from') == 'you' and e.get('kind') == 'pin' for e in B.get_log(sid))
-    assert next(p for p in B.get_state(sid)['pins'] if p['seq'] == pin['seq'])['state'] == 'proposed'
+
+
+def test_lead_tidies_the_board_itself(lead):
+    # the person asked (2026-11-29) that the lead manage questions, pins and decisions, not leave them all to them
+    sid = lead
+    B.add_seat(sid, {'id': 'worker', 'harness': 'fake-codex'})
+    ask = B.post_entry(sid, {'kind': 'ask', 'from': 'lead', 'to': ['you'], 'text': 'L4 or A100?'})
+    B.post_entry(sid, {'kind': 'msg', 'from': 'you', 'to': ['lead'], 'text': 'either, whichever is free'})
+    pin = B.post_entry(sid, {'kind': 'pin', 'from': 'lead', 'to': ['*'], 'text': 'use whichever GPU is free'})
+    stale = B.post_entry(sid, {'kind': 'pin', 'from': 'lead', 'to': ['*'], 'text': 'wait for A100'})
+    wl_ok = B.post_entry(sid, {'kind': 'worklog', 'from': 'worker', 'to': ['lead'], 'text': 'kept file names'})
+    wl_rule = B.post_entry(sid, {'kind': 'worklog', 'from': 'worker', 'to': ['lead'], 'text': 'save every 45 min'})
+    seat = B.get_seat(sid, 'lead')
+    shown = B.build_prompt(sid, seat, 'fresh')[0]
+    assert '还开着的条目' in shown and f'#{ask["seq"]}' in shown and f'#{wl_ok["seq"]}' in shown
+    assert '还开着的条目' not in B.build_prompt(sid, B.get_seat(sid, 'worker'), 'fresh')[0]
+    acts = [f'[hb] mark --re {ask["seq"]} --op resolve', f'[hb] mark --re {pin["seq"]} --op accept',
+            f'[hb] mark --re {stale["seq"]} --op unpin', f'[hb] mark --re {wl_ok["seq"]} --op ack',
+            f'[hb] mark --re {wl_rule["seq"]} --op pin']
+    t = B.start_turn(sid, 'lead', text=directive(reply='\n'.join(acts)))
+    assert t['status'] == 'done' and not any(s.startswith('act_failed') for s in t['signals'])
+    st = B.get_state(sid)
+    state = {e['seq']: e['state'] for k in ('asks', 'pins', 'worklog') for e in st[k]}
+    assert (state[ask['seq']], state[pin['seq']], state[stale['seq']], state[wl_ok['seq']], state[wl_rule['seq']]) == (
+        'resolved', 'active', 'removed', 'acked', 'pinned')
+    # everything was tidied, so the lead's next prompt has nothing left to list
+    assert '还开着的条目' not in B.build_prompt(sid, B.get_seat(sid, 'lead'), 'fresh')[0]
 
 
 def test_session_can_configure_act_marker_and_allowed_seats(lead):

@@ -45,9 +45,9 @@
     "hb": {"act": true}
   },
   "act": {
-    "_doc": "Reply acts ([hb] lines / ```hb blocks, ARCHITECTURE 8.14): seats = who may act ($lead = session.lead); commands = allowed CLI subcommands; deny_flags = rejected flags (--from would let a seat speak as someone else; mark is left out so only the person accepts pins); sender = who posts the failure notes.",
+    "_doc": "Reply acts ([hb] lines / ```hb blocks, ARCHITECTURE 8.14): seats = who may act ($lead = session.lead); commands = allowed CLI subcommands; deny_flags = rejected flags (--from would let a seat speak as someone else); mark lets the lead keep the board tidy itself (close answered questions, accept or drop pins, pin / veto / ack decisions; the person asked for that on 2026-11-29 and can still undo any of it); sender = who posts the failure notes.",
     "seats": ["$lead"],
-    "commands": ["seat", "fork", "run", "post", "stop"],
+    "commands": ["seat", "fork", "run", "post", "mark", "stop"],
     "deny_flags": ["--delete", "--from"],
     "sender": "黑板"
   }
