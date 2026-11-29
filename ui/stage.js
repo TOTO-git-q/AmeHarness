@@ -113,9 +113,7 @@ export function initStage(root, store, ui) {
   wideBtn.onclick = () => ui.layout?.setWide(!ui.layout.wide);
   const stageBar = h('div.stage-bar', { hidden: true }, nameEl, h('span.grow'), lensBtn, annBtn, wideBtn);
   const railList = h('div.art-list');
-  const moreBtn = h('button.art.art-more', { hidden: true }, icon('fsearch', 16), h('span.art-more-l', '打开文件'));
-  tip(moreBtn, () => h('div.tip-text', '搜索并打开工作区里的任意文件'));
-  const rail = h('div.art-rail', railList, moreBtn);
+  const rail = h('div.art-rail', railList);
   const frameHost = h('div.frame-host');
   const skel = h('div.stage-skel', h('i'), h('i'), h('i'));
   const pinKey = h('button.pin-key', { hidden: true }, icon('bookmark', 16), h('span', '引用'));
@@ -157,8 +155,10 @@ export function initStage(root, store, ui) {
   }
   const stateKey = (lid) => `${S.target?.key}|${lid}`;
 
-  /* ---------- artifact rail */
-  function artifacts() {
+  /* ---------- artifact rail: files by the work that made them (任务), or by folder (目录); a search box over both */
+  // Every file the board knows a turn changed or wrote (kernel: topology.artifacts ∪ targets, scratch already left
+  // out by the kit's `rail` policy), plus the file on stage if it came from a search.
+  function fileItems() {
     const T = store.topology.artifacts || [];
     const byPath = new Map(T.map((a) => [pathKey(a.path), a]));
     const out = [];
@@ -169,64 +169,125 @@ export function initStage(root, store, ui) {
       if (k) byPath.delete(k);
     }
     for (const a of byPath.values()) out.push({ t: normTarget({ kind: 'file', path: a.path, name: a.name }), a, raw: a });
-    // a file opened from "open another file" stays on the rail while it is on stage
-    if (S.target && !out.some((x) => x.t.key === S.target.key)) out.push({ t: S.target, a: null, raw: S.target, extra: true });
     return out;
   }
-  function paintRail() {
-    const items = artifacts();
+  const R = { view: localStorage.getItem('hb.rail.view') || 'task', q: '', openTasks: new Map(), openDirs: new Map(), far: null, farQ: '' };
+  const qIn = h('input.rail-q', { spellcheck: false, type: 'search' });
+  const tabTask = h('button', { dataset: { view: 'task' } }, h('span', '任务'));
+  const tabDir = h('button', { dataset: { view: 'dir' } }, h('span', '目录'));
+  const railHead = h('div.rail-head', h('label.rail-qbox', icon('fsearch', 16), qIn), h('div.ngo-seg.rail-tabs', { role: 'radiogroup' }, tabTask, tabDir));
+  rail.prepend(railHead);
+  for (const b of [tabTask, tabDir]) b.onclick = () => { R.view = b.dataset.view; localStorage.setItem('hb.rail.view', R.view); paintRail(); };
+  qIn.addEventListener('input', () => { R.q = qIn.value.trim(); paintRail(); farSearch(); });
+  qIn.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { qIn.value = ''; R.q = ''; paintRail(); } });
+
+  function fileRow({ t, a }, { dir = true } = {}) {
+    const lens = candidates(lensList(), t)[0];
     const turns = store.state?.turns || [];
-    const dup = new Map();
-    for (const { t } of items) dup.set(t.name, (dup.get(t.name) || 0) + 1);
-    fill(railList, items.map(({ t, a, raw }) => {
-      const lens = candidates(lensList(), t)[0];
-      const liveT = a?.live_turn ? turns.find((x) => x.id === a.live_turn) : null;
-      const liveSeat = liveT?.seat || (a?.live_turn ? store.live.get(a.live_turn)?.seat : null);
-      const seats = (a?.seats || []).map((x) => x.seat);
-      const chip = h(`button.art${S.target && S.target.key === t.key ? '.cur' : ''}${liveSeat ? '.live' : ''}${S.hintSeat && seats.includes(S.hintSeat) ? '.hint' : ''}`,
-        { dataset: { key: t.key, path: t.path || t.src || '' }, style: liveSeat ? { '--seat': seatColor(liveSeat) } : {} },
-        lensIcon(lens, 32), h('span.art-name', breakable(shortName(t.name, 22))), dup.get(t.name) > 1 && t.path ? h('span.art-dir', shortName(t.path.split('/').slice(-2, -1)[0] || '', 10)) : null,
-        null); // who made it is shown by the wires (live / focused seat), not by unlabeled colour dots
-      tip(chip, () => kv([['path', t.path || t.src], ['lens', lens ? `${lens.id}` : '—'], ['last_step', raw.last_step ?? '—'], ['size', fmtBytes(t.size)], a?.live_turn ? ['live_turn', a.live_turn] : null,
-        ...(a?.seats || []).map((x) => [store.label(x.seat), `${x.steps} steps · last ${x.last_step}`])]));
-      chip.onclick = () => open(t, { step: null });
-      return chip;
-    }));
-    rail.classList.toggle('empty', !items.length);
-    moreBtn.hidden = !canBrowse || (!items.length && !S.target);
+    const liveSeat = a?.live_turn ? (turns.find((x) => x.id === a.live_turn)?.seat || store.live.get(a.live_turn)?.seat) : null;
+    const own = t.path ? t.path.match(/\/turns\/(t-\d+)\/out\/[^/]*$/) : null; // a turn's product: say which turn
+    const parent = own ? own[1] : t.path ? t.path.split('/').slice(-2, -1)[0] || '' : '';
+    const row = h(`button.art-f${S.target && S.target.key === t.key ? '.cur' : ''}${liveSeat ? '.live' : ''}`,
+      { dataset: { key: t.key, path: t.path || t.src || '' }, style: liveSeat ? { '--seat': seatColor(liveSeat) } : {} },
+      lensIcon(lens, 16), h('span.af-name', t.name), dir && parent ? h('span.af-dir', parent) : null);
+    tip(row, () => kv([['path', t.path || t.src], ['lens', lens ? lens.id : '—'], ['size', fmtBytes(t.size)], a?.last_step != null ? ['last_step', a.last_step] : null,
+      ...(a?.seats || []).map((x) => [store.label(x.seat), x.steps ? `${x.steps} steps · last ${x.last_step}` : '—'])]), { delay: 500 });
+    row.onclick = () => open(t, { step: null });
+    return row;
+  }
+  /** One piece of work: who did it, what it was asked, how many files; click opens it, click again folds it. */
+  function taskCard(k, items, i) {
+    const key = k.turn || '';
+    const open = R.openTasks.has(key) ? R.openTasks.get(key) : (k.live || i === 0);
+    const who = k.seat ? store.label(k.seat) : '';
+    const when = (k.ended || k.started || k.last_ts) ? fmtTime(k.ended || k.started || k.last_ts).slice(-8, -3) : '';
+    const head = h(`button.task-h${k.live ? '.live' : ''}${open ? '.open' : ''}${S.hintSeat && k.seat === S.hintSeat ? '.hint' : ''}`,
+      { dataset: { turn: key, seat: k.seat || '' }, style: { '--seat': k.seat ? seatColor(k.seat) : 'var(--ngo-muted)' } },
+      h('span.task-top', h('span.task-who', who || '—'), h('span.task-when', when), h('span.task-n', String(items.length))),
+      h('span.task-title', k.title || k.label || ''));
+    tip(head, () => kv([['turn', k.turn || '—'], ['seat', who || '—'], ['status', k.status || '—'], k.from ? ['from', store.label(k.from)] : null, k.trigger != null ? ['trigger', '#' + k.trigger] : null]), { delay: 700 });
+    head.onclick = () => { R.openTasks.set(key, !open); paintRail(); };
+    return h('div.task', head, open ? h('div.task-files', items.map((it) => fileRow(it, { dir: false }))) : null);
+  }
+  /** Folders as a tree: the project's own files under its folder name, a turn's products under that turn. */
+  function dirTree(items) {
+    const cwd = normPath(store.state?.session?.cwd || '');
+    const top = new Map();
+    for (const it of items) {
+      const p = it.t.path;
+      if (!p) continue;
+      let rootName, rest;
+      const m = p.match(/\/turns\/(t-\d+)\/out\/(.*)$/);
+      if (cwd && samePath(p.slice(0, cwd.length), cwd) && p[cwd.length] === '/') { rootName = basename(cwd); rest = p.slice(cwd.length + 1); }
+      else if (m) { rootName = m[1]; rest = m[2]; }
+      else { const parts = p.split('/'); rest = parts.pop(); rootName = parts.slice(-2).join('/'); }
+      if (!top.has(rootName)) top.set(rootName, { name: rootName, dirs: new Map(), files: [], turn: m && !(cwd && p.startsWith(cwd + '/')) ? Number(m[1].slice(2)) : null });
+      let node = top.get(rootName);
+      const segs = rest.split('/');
+      for (const s of segs.slice(0, -1)) {
+        if (!node.dirs.has(s)) node.dirs.set(s, { name: s, dirs: new Map(), files: [] });
+        node = node.dirs.get(s);
+      }
+      node.files.push(it);
+    }
+    const count = (n) => n.files.length + [...n.dirs.values()].reduce((a, d) => a + count(d), 0);
+    const rows = [];
+    const walk = (n, path, depth) => {
+      const key = path;
+      const open = R.openDirs.has(key) ? R.openDirs.get(key) : depth === 0 && !n.turn; // a turn's own folder starts folded
+      const head = h(`button.dir-h${open ? '.open' : ''}`, { style: { '--depth': depth } }, h('span.dir-chev'), h('span.dir-name', n.name), h('span.task-n', String(count(n))));
+      head.onclick = () => { R.openDirs.set(key, !open); paintRail(); };
+      rows.push(head);
+      if (!open) return;
+      for (const d of [...n.dirs.values()].sort((a, b) => a.name.localeCompare(b.name))) walk(d, key + '/' + d.name, depth + 1);
+      for (const it of n.files.sort((a, b) => a.t.name.localeCompare(b.t.name))) { const r = fileRow(it, { dir: false }); r.style.setProperty('--depth', depth + 1); rows.push(r); }
+    };
+    // the project's folders first, then each turn's products, newest turn on top
+    for (const n of [...top.values()].sort((a, b) => (a.turn == null ? -1 : b.turn == null ? 1 : b.turn - a.turn))) walk(n, n.name, 0);
+    return rows;
+  }
+  function paintRail() {
+    const items = fileItems();
+    const byKey = new Map(items.filter((x) => x.t.path).map((x) => [pathKey(x.t.path), x]));
+    for (const b of [tabTask, tabDir]) b.setAttribute('aria-checked', String(R.view === b.dataset.view));
+    const sel = ui.topo?.selected || null;
+    let body;
+    if (R.q) {
+      const q = R.q.toLowerCase();
+      const hits = items.filter((x) => (x.t.path || x.t.src || '').toLowerCase().includes(q));
+      const seen = new Set(hits.map((x) => x.t.key));
+      const far = R.farQ === R.q ? (R.far || []).map((x) => ({ t: normTarget(x), a: null, raw: x })).filter((x) => !seen.has(x.t.key)) : [];
+      body = [...hits.map((x) => fileRow(x)), far.length ? h('div.rail-sep') : null, ...far.map((x) => fileRow(x))];
+    } else if (R.view === 'dir') {
+      body = dirTree(items);
+    } else {
+      const tasks = (store.topology.tasks || []).filter((k) => !sel || k.seat === sel);
+      const used = new Set();
+      body = tasks.map((k, i) => {
+        const its = k.files.map((p) => byKey.get(pathKey(p))).filter(Boolean);
+        its.forEach((x) => used.add(x.t.key));
+        return its.length ? taskCard(k, its, i) : null;
+      });
+      // files the kernel offers that no turn made (session URLs, a file opened by search) stay reachable
+      const loose = sel ? [] : items.filter((x) => !used.has(x.t.key));
+      if (loose.length) body.unshift(h('div.task-files.loose', loose.map((x) => fileRow(x))));
+    }
+    if (S.target && ![...items].some((x) => x.t.key === S.target.key)) body.unshift(fileRow({ t: S.target, a: null }));
+    fill(railList, body);
+    rail.classList.toggle('empty', !items.length && !S.target && !canBrowse);
     ui.wires();
   }
-  /* "open another file": every known file, searched by substring. Hidden until the kernel answers ?all=1. */
+  /* the search also reaches every file of the workspace (the kernel's ?all=1 listing), not only the rail's own */
   let canBrowse = false;
-  const filePopup = anchoredPopup();
+  const farSearch = debounce(async () => {
+    const q = R.q;
+    if (!canBrowse || q.length < 2) { R.far = null; R.farQ = ''; return; }
+    const r = await api.targetsAll(q, 40).catch(() => null);
+    if (q !== R.q) return;
+    R.far = r ? r.targets : null; R.farQ = q;
+    paintRail();
+  }, 200);
   (async () => { const r = await api.targetsAll('', 1).catch(() => null); canBrowse = !!r; paintRail(); if (!S.target) load(); ui.wires(); })();
-  moreBtn.onclick = () => openFilePop(moreBtn);
-  function openFilePop(anchor) {
-    if (filePopup.toggleClose(anchor)) return;
-    if (!canBrowse) { toast('这个内核不支持浏览全部文件', 'warn'); return; }
-    const inp = h('input.ngo-input.op-in', { spellcheck: false, placeholder: '按文件名搜索…' });
-    const list = h('div.op-list');
-    const pop = h('div.open-pop.ngo-box.ngo-pop', h('div.op-row', icon('fsearch', 16), inp), list);
-    const run = debounce(async () => {
-      const r = await api.targetsAll(inp.value.trim(), 40).catch(() => null);
-      if (!r) { fill(list); return; }
-      fill(list, r.targets.map((x) => {
-        const t = normTarget(x);
-        const it = h('button.op-item', lensIcon(candidates(lensList(), t)[0], 16), h('span.op-name', t.name), h('span.op-dir', shortName((t.path || '').split('/').slice(-2, -1)[0] || '', 16)));
-        tip(it, () => kv([['path', t.path || t.src]]));
-        it.onclick = () => { close(); open(t, { step: null }); };
-        return it;
-      }), r.total > r.targets.length ? h('div.op-more', Array.from({ length: 3 }, () => h('i'))) : null);
-    }, 160);
-    inp.addEventListener('input', run);
-    document.body.append(pop);
-    const r = anchor.getBoundingClientRect();
-    pop.style.left = clamp(r.right + 8, 6, window.innerWidth - 346) + 'px';
-    pop.style.top = clamp(r.top - 120, 40, window.innerHeight - 380) + 'px';
-    const close = filePopup.track(anchor, pop);
-    run();
-    inp.focus();
-  }
   /** Empty stage: a quiet pixel glyph with zero tutorial prose. */
   function emptyCard() {
     return h('div.stage-empty', icon('folderopen', 32));

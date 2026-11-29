@@ -411,7 +411,7 @@ body.offline #board { filter: grayscale(.6); }
 
 /* ================================================================ 舞台 */
 #stage { flex-direction: row; background: transparent; }
-.art-rail { flex: none; display: flex; flex-direction: column; gap: 6px; width: 84px; padding: 8px 6px; overflow-y: auto; overflow-x: hidden; border-right: var(--ngo-bw) solid var(--ngo-ink-purple); scrollbar-width: none; }
+.art-rail { flex: none; display: flex; flex-direction: column; gap: 6px; width: 184px; padding: 8px 6px; overflow-y: auto; overflow-x: hidden; border-right: var(--ngo-bw) solid var(--ngo-ink-purple); scrollbar-width: none; }
 .art-rail.empty { display: none; }
 .art-rail::-webkit-scrollbar { display: none; }
 .art-list { display: flex; flex-direction: column; gap: 6px; }
@@ -914,7 +914,7 @@ body.archived #board::after { content: ''; position: absolute; left: 10px; botto
 
 /* small screens: keep everything inside, no horizontal scrollbars */
 @media (max-width: 1440px) {
-  .art-rail { width: 80px; }
+  .art-rail { width: 160px; }
   .sticky { width: 128px; }
   .root-node { margin-right: 10px; }
 }
@@ -925,3 +925,41 @@ html.still .bb-row.ngo-shake, html.still .ngo-open, html.still .ngo-pop, html.st
 /* a message of yours the seat has not answered yet: waiting for its turn to end, or already in the running turn */
 .b-deliv { align-self: flex-end; padding-right: 2px; font-size: 12px; line-height: 14px; margin-top: 2px; color: var(--ngo-muted); }
 .b-deliv.injected { color: var(--ngo-ink-purple); }
+
+/* file rail: a search box over everything, then the files by the work that made them (任务) or by folder (目录) */
+.rail-head { flex: none; display: flex; flex-direction: column; gap: 6px; position: sticky; top: -8px; z-index: 2; margin: -8px -6px 0; padding: 8px 6px 6px; background: var(--ngo-body); border-bottom: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.rail-qbox { display: flex; align-items: center; gap: 4px; height: 26px; padding: 0 4px; border: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-field, #fff); }
+.rail-qbox .px-ico { flex: none; }
+.rail-q { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: none; font: inherit; font-size: 13px; color: var(--ngo-ink); }
+.rail-q::-webkit-search-cancel-button { cursor: pointer; }
+.rail-tabs { display: flex; }
+.rail-tabs > button { flex: 1 1 0; min-width: 0; font-size: 13px; }
+.task { display: flex; flex-direction: column; }
+.task-h { position: relative; display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 4px 6px 5px 10px; text-align: left; background: var(--ngo-body); border: var(--ngo-bw) solid var(--ngo-ink-purple); cursor: pointer; font: inherit; color: var(--ngo-ink); }
+.task-h::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 5px; background: var(--seat); }
+.task-h:hover { background: var(--ngo-panel); }
+.task-h.open { border-bottom-style: dashed; }
+.task-h.live { box-shadow: 0 0 0 3px var(--seat); animation: hb-livebox 1s steps(2, end) infinite; }
+.task-h.hint { outline: 3px solid var(--ngo-mark); outline-offset: 0; }
+.task-top { display: flex; align-items: center; gap: 4px; font-size: 12px; line-height: 14px; }
+.task-who { flex: 1; min-width: 0; color: var(--ngo-ink-purple); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.task-when { flex: none; color: var(--ngo-muted); }
+.task-n { flex: none; min-width: 18px; padding: 0 3px; text-align: center; font-size: 12px; line-height: 14px; color: var(--ngo-on-dark); background: var(--ngo-ink-purple); }
+.task-title { font-size: 12px; line-height: 15px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.task-files { display: flex; flex-direction: column; border: var(--ngo-bw) solid var(--ngo-ink-purple); border-top: 0; background: var(--ngo-body); }
+.task-files.loose { border-top: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.art-f { display: flex; align-items: center; gap: 5px; width: 100%; min-height: 24px; padding: 2px 4px 2px calc(4px + var(--depth, 0) * 10px); border: 0; background: none; text-align: left; cursor: pointer; font: inherit; font-size: 12px; color: var(--ngo-ink); }
+.art-f:hover { background: var(--ngo-ink-purple); color: var(--ngo-on-dark); }
+.art-f.cur { background: var(--ngo-panel); box-shadow: inset 4px 0 0 var(--ngo-ink-purple); }
+.art-f.live { box-shadow: inset 4px 0 0 var(--seat); }
+.art-f .lens-ico { flex: none; }
+.af-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.af-dir { flex: none; max-width: 40%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ngo-muted); font-size: 11px; }
+.af-dir::before { content: '/'; }
+.art-f:hover .af-dir { color: var(--ngo-rail); }
+.dir-h { display: flex; align-items: center; gap: 4px; width: 100%; min-height: 24px; padding: 2px 4px 2px calc(2px + var(--depth, 0) * 10px); border: 0; background: none; text-align: left; cursor: pointer; font: inherit; font-size: 12px; color: var(--ngo-ink-purple); }
+.dir-h:hover { background: var(--ngo-panel); }
+.dir-chev { flex: none; width: 0; height: 0; border-style: solid; border-width: 4px 0 4px 6px; border-color: transparent transparent transparent var(--ngo-ink-purple); }
+.dir-h.open .dir-chev { border-width: 6px 4px 0 4px; border-color: var(--ngo-ink-purple) transparent transparent transparent; }
+.dir-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rail-sep { flex: none; height: 0; margin: 4px 0; border-top: 2px dashed var(--ngo-ink-purple); }

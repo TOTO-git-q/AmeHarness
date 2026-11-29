@@ -248,6 +248,7 @@ export function normTopology(t) {
     seats: list(t, 'seats').map((s) => ({ queue: [], leases: [], open_asks: [], worklog_open: [], ...s })),
     edges: list(t, 'edges'),
     artifacts: list(t, 'artifacts'),
+    tasks: list(t, 'tasks'),
     derived: false,
   };
 }

@@ -2268,6 +2268,31 @@ def _ignored(rel: str, pats) -> bool:
     return bool((name_rx and any(name_rx.match(x) for x in rel.split('/'))) or (path_rx and path_rx.match(rel)))
 
 
+def scan_shallow(root, depth):
+    """(path, size, mtime_ns) of files at most `depth` levels under root (1 = root's own files); 0 = everything."""
+    if not depth:
+        yield from scan_stats(root, ())
+        return
+    stack = [(norm_path(root), 1)]
+    while stack:
+        here, lvl = stack.pop()
+        try:
+            it = os.scandir(here)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        if lvl < depth:
+                            stack.append((norm_path(e.path), lvl + 1))
+                    elif e.is_file(follow_symlinks=False):
+                        st_ = e.stat()
+                        yield norm_path(e.path), st_.st_size, st_.st_mtime_ns
+                except OSError:
+                    continue
+
+
 def scan_stats(root, ignore, skip_dirs=()):
     """Yield (path, size, mtime_ns) for files under root.  os.scandir: on Windows the sizes and times come with the
     directory listing, so no per-file stat call.  Symlinked directories are not followed (as os.walk)."""
@@ -2790,6 +2815,50 @@ def fs_locate(sid, step, path) -> str:
     return f
 
 
+def rail_filter(d: Path):
+    """What the file rail shows (defaults.json `rail`): not a scratch file (`rail.ignore`, gitignore-flavoured, matched
+    on every path component), and from a turn's own out/ folder only what sits within `rail.out_depth` levels (the
+    report it wrote, not the test temp, caches and code copies it worked in).  Returns path -> bool."""
+    pats = tuple(str(p) for p in dflt('rail', 'ignore', []) or [])
+    depth = int(dflt('rail', 'out_depth', 0) or 0)
+    turns_root = norm_path(d / 'turns') + '/'
+    rx = _ignore_rx(pats)
+    # patterns apply inside the folders the board watches (as probe.ignore does), never to the folders above them
+    sess = load_session(d.name) if (d / 'session.json').exists() else {}
+    roots = {norm_path(x) for x in [sess.get('cwd')] + [r for s in load_seats(d)
+                                                        for r in [s.get('cwd'), *(s.get('add_dirs') or [])]] if x}
+    roots = sorted((r.rstrip('/') + '/' for r in roots), key=len, reverse=True)
+
+    def ok(path: str) -> bool:
+        p = str(path).replace('\\', '/')
+        if p.startswith(turns_root) and '/out/' in p[len(turns_root):]:
+            inner = p[len(turns_root):].split('/out/', 1)[1]
+            if depth and inner.count('/') >= depth:
+                return False
+            p = inner
+        else:
+            root = next((r for r in roots if pathkey_eq_prefix(p, r)), None)
+            p = p[len(root):] if root else p.rsplit('/', 1)[-1]
+        name_rx, path_rx = rx
+        return not ((name_rx and any(name_rx.match(x) for x in p.split('/'))) or (path_rx and path_rx.match(p)))
+    return ok
+
+
+def pathkey_eq_prefix(path: str, prefix: str) -> bool:
+    return path.lower().startswith(prefix.lower()) if IS_WIN else path.startswith(prefix)
+
+
+def task_title(text) -> str:
+    """The first line of what asked for the work, as plain words (markdown links, emphasis and list marks dropped)."""
+    for line_ in str(text or '').splitlines():
+        line_ = re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', line_)
+        line_ = re.sub(r'\*\*|__|`|(?<![\w*])\*(?=\S)|(?<=\S)\*(?![\w*])', '', line_)  # emphasis, not snake_case
+        line_ = re.sub(r'^\s*(?:#+|[-*+]|\d+[.)])\s*', '', line_).strip()
+        if line_:
+            return clip(line_, int(dflt('rail', 'title_chars', 0) or 0))
+    return ''
+
+
 def targets(sid, all_=False, q=None, limit=None) -> dict:
     """{targets, total}.  Default: files changed by non-baseline steps (most recent change first) + turn out/
     products + session.targets URLs — never the whole baseline.  all_: every known file (steps ∪ manifest),
@@ -2812,7 +2881,7 @@ def targets(sid, all_=False, q=None, limit=None) -> dict:
             t.update(last_step=s['n'], change=f.get('change'), size=f.get('size'))
     outs = norm_path(d / 'turns')
     for od in sorted((d / 'turns').glob('t-*/out')):  # products not probed yet (or written outside a probe)
-        for p, size, _ in scan_stats(od, ()):
+        for p, size, _ in scan_shallow(od, int(dflt('rail', 'out_depth', 0) or 0)):
             t = rec(p)
             t['turn'] = p[len(outs) + 1:].split('/', 1)[0]
             if t['size'] is None:
@@ -2821,7 +2890,8 @@ def targets(sid, all_=False, q=None, limit=None) -> dict:
         for p, r in ((read_json(d / 'probe.json', {}) or {}).get('files') or {}).items():
             if p not in files:
                 rec(p).update(size=r[0] if r else None)
-    out = list(files.values())
+    shown = rail_filter(d)  # scratch (test temp, caches, a turn's working copies) is never offered as a file
+    out = [t for t in files.values() if shown(t['path'])]
     if q:
         ql = str(q).lower()
         out = [t for t in out if ql in t['path'].lower()]
@@ -3160,25 +3230,67 @@ def topology(sid) -> dict:
         for q in s.get('queue') or []:
             edge('dispatch', q.get('from') or HUMAN, s['id'], q.get('seq'), None, q.get('ts'), live=True)
     running = {t['id'] for t in turns if t.get('status') == 'running'}
-    arts = {}
+    shown = rail_filter(d)
+    by_turn = {t['id']: t for t in turns}
+    text_of = {e['seq']: e.get('text') for e in rows}
+    arts, tasks = {}, {}
+
+    def art(path):
+        return arts.setdefault(path, {'path': path, 'name': path.rsplit('/', 1)[-1], 'last_step': None,
+                                      'last_ts': None, 'seats': {}, 'live_turn': None, 'turn': None})
+
+    def task(tid, seat, label=''):
+        """Files grouped by the piece of work that made them: one per turn (§8.19); changes no turn made share one."""
+        k = tasks.get(tid or '')
+        if k is None:
+            t = by_turn.get(tid) or {}
+            title = task_title(text_of.get(t.get('trigger'))) if tid else str(dflt('rail', 'untracked_title', '') or '')
+            k = tasks[tid or ''] = {'turn': tid, 'seat': t.get('seat') or seat, 'status': t.get('status'),
+                                   'started': t.get('started'), 'ended': t.get('ended'), 'from': t.get('trigger_from'),
+                                   'trigger': t.get('trigger'), 'title': title, 'label': label, 'files': {},
+                                   'last_step': None, 'last_ts': None, 'live': tid in running}
+        return k
+
     for s in load_steps(d):
         if s.get('baseline'):
             continue
         for f in s.get('files') or []:
-            a = arts.setdefault(f['path'], {'path': f['path'], 'name': f['path'].rsplit('/', 1)[-1], 'last_step': None,
-                                            'last_ts': None, 'seats': {}, 'live_turn': None})
-            a['last_step'], a['last_ts'] = s['n'], s.get('ts')
+            if not shown(f['path']):
+                continue
+            a = art(f['path'])
+            a['last_step'], a['last_ts'], a['turn'] = s['n'], s.get('ts'), s.get('turn') or a['turn']
             if s.get('seat'):
                 x = a['seats'].setdefault(s['seat'], {'seat': s['seat'], 'steps': 0, 'last_step': None})
                 x['steps'] += 1
                 x['last_step'] = s['n']
             if s.get('turn') in running:
                 a['live_turn'] = s['turn']
+            k = task(s.get('turn'), s.get('seat'), s.get('label') or '')
+            k['files'][f['path']] = s['n']
+            k['last_step'], k['last_ts'] = s['n'], s.get('ts')
+    depth = int(dflt('rail', 'out_depth', 0) or 0)
+    for t in turns:  # what a turn put in its own out/ that no probe has seen yet still belongs to that turn
+        od = d / 'turns' / t['id'] / 'out'
+        if not od.is_dir():
+            continue
+        for p, _size, _ in scan_shallow(od, depth):
+            if not shown(p):
+                continue
+            a = art(p)
+            a['turn'] = a['turn'] or t['id']
+            a['seats'].setdefault(t['seat'], {'seat': t['seat'], 'steps': 0, 'last_step': None})
+            if t['id'] in running:
+                a['live_turn'] = t['id']
+            k = task(t['id'], t['seat'])
+            k['files'].setdefault(p, None)
+            k['last_ts'] = k['last_ts'] or t.get('ended') or t.get('started')
     artifacts = sorted(({**a, 'seats': list(a['seats'].values())} for a in arts.values()),
                        key=lambda a: (-(a['last_step'] or 0), a['path']))
+    task_list = sorted(({**k, 'files': list(k['files'])} for k in tasks.values() if k['files']),
+                       key=lambda k: (str(k['last_ts'] or k['started'] or ''), k['last_step'] or 0), reverse=True)
     return {'root': sess.get('lead'), 'auto': session_auto(sess), 'seats': nodes,
             'edges': sorted(edges.values(), key=lambda e: (str(e['last_ts'] or ''), e['kind'])),
-            'artifacts': artifacts}
+            'artifacts': artifacts, 'tasks': task_list}
 
 
 # ----------------------------------------------------------------------------------------------------------------------

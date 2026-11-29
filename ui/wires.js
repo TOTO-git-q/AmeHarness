@@ -6,7 +6,8 @@
 //   · a fork leaves its source's trunk on a stepped diagonal with a big diamond at the branch point;
 //   · you talking straight to a worker = a green lane from the chat edge (green = your own bubbles);
 //   · a parked relay = a stopped block on the return lane, and that block is the "continue" key;
-//   · waiting on a workspace lock = amber dashed line to the holder; a node making an artefact = a line into its chip.
+//   · waiting on a workspace lock = amber dashed line to the holder; a node at work = a line into the card of that work
+//     on the file rail (the files it made hang under the card).
 // Everything comes from DOM rects + store.topology; nothing knows what a seat "is".
 import { h, fill, HUMAN, seatHex, cssVar, pathKey } from './util.js';
 import { tip } from './tip.js';
@@ -268,21 +269,17 @@ export function initWires(board, store, ui) {
       }
     }
 
-    // ---------------------------------------------------------------- node -> the artefact it is making (live always; the focused seat: all of its own)
+    // ---------------------------------------------------------------- node -> the work card its files hang under (live always; the focused seat: all of its own)
     if (rail) {
-      const chips = new Map();
-      for (const el of ui.stage.rail.querySelectorAll('.art')) if (el.dataset.path) chips.set(pathKey(el.dataset.path), rel(el));
-      const turns = store.state?.turns || [];
       const bySeat = new Map();
-      for (const a of T.artifacts || []) {
-        const chip = chips.get(pathKey(a.path));
-        if (!chip || chip.b < rail.y || chip.y > rail.b) continue;
-        const liveSeat = a.live_turn ? (turns.find((t) => t.id === a.live_turn)?.seat || store.live.get(a.live_turn)?.seat) : null;
-        const touch = (a.seats || []).map((x) => x.seat);
-        const who = liveSeat || (focus && touch.includes(focus) ? focus : null);
-        if (!who) continue;
+      for (const el of ui.stage.rail.querySelectorAll('.task-h')) {
+        const who = el.dataset.seat;
+        const live = el.classList.contains('live');
+        if (!who || !(live || focus === who)) continue;
+        const chip = rel(el);
+        if (chip.b < rail.y || chip.y > rail.b) continue;
         const g = bySeat.get(who) || { live: false, chips: [] };
-        g.live = g.live || !!liveSeat; g.chips.push(chip);
+        g.live = g.live || live; g.chips.push(chip);
         bySeat.set(who, g);
       }
       let alane = 0;
@@ -306,7 +303,7 @@ export function initWires(board, store, ui) {
     // a hovered decision -> the artefact it points at (its numbered pin is drawn there by the lens)
     if (rail && ui.anchorLink) {
       const be = ui.topo.tree.querySelector(`.badge[data-seq="${ui.anchorLink.seq}"]`);
-      const ce = [...ui.stage.rail.querySelectorAll('.art')].find((el) => el.dataset.path && pathKey(el.dataset.path) === pathKey(ui.anchorLink.path || ''));
+      const ce = [...ui.stage.rail.querySelectorAll('[data-path]')].find((el) => el.dataset.path && pathKey(el.dataset.path) === pathKey(ui.anchorLink.path || ''));
       if (be && ce) {
         const b = rel(be), c = rel(ce);
         const pink = cssVar('--ngo-pink-d');

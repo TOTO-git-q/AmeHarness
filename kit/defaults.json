@@ -8,6 +8,14 @@
     "inline_bytes": 1048576,
     "inline_budget_bytes": 268435456
   },
+  "rail": {
+    "_doc": "What the file rail offers. ignore: scratch that is never a deliverable (gitignore-flavoured, matched on every path component). out_depth: from a turn's own out/ folder only files this many levels down (1 = what it put at the top; the test temp, caches and code copies it worked in stay out). title_chars: a task card's title length. untracked_title: the card for changes no turn made (someone edited files by hand, a merge).",
+    "ignore": [".pytest_cache/", "pytest-of-*/", "pytest-*/", "__pycache__/", "*.pyc", "tmp????????/", ".ipynb_checkpoints/",
+               "numba-cache/", ".mypy_cache/", ".ruff_cache/", "*.tmp", "*~"],
+    "out_depth": 1,
+    "title_chars": 80,
+    "untracked_title": "外部改动"
+  },
   "prompt": {
     "recent": 40,
     "excerpt_chars": 400,
