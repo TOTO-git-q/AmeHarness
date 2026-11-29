@@ -80,15 +80,22 @@ def main() -> None:
     parser.add_argument('--python', type=Path, default=Path(sys.base_prefix))
     parser.add_argument('--locales', default='en-US,zh-CN,zh-TW,ja',
                         help='Chromium UI locales to keep (comma-separated); the others are dropped to save ~40 MB')
+    parser.add_argument('--out', default='',
+                        help='sub-folder of release/ to build into (default: release/ itself). Use it while a '
+                             'Harness.exe from release/Harness is running: its folder is locked and would be torn down')
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parent.parent
     version = json.loads((root / 'package.json').read_text(encoding='utf-8'))['version']
-    release = root / 'release'
+    base = root / 'release'
+    release = (base / args.out).resolve() if args.out else base
+    if release != base and base not in release.parents:
+        raise SystemExit(f'--out must stay under {base}')
     target = release / 'Harness'
     archive = release / f'Harness-{version}-win-x64.zip'
     if target.resolve() != target or archive.parent != release or archive.resolve() != archive:
         raise SystemExit(f'Release output must stay under {release}')
+    release.mkdir(parents=True, exist_ok=True)
 
     electron = args.electron.resolve()
     source_python = args.python.resolve()
@@ -114,6 +121,7 @@ def main() -> None:
             pak.unlink()
     app = resources / 'app'
     copy_app(root, app)
+    shutil.copy2(root / 'kit' / 'README_PORTABLE.txt', target / '使用说明.txt')  # next to Harness.exe, for whoever unzips it
     runtime = app / 'runtime' / 'python'
     bundle_python(source_python, runtime, abi)
     smoke_check(app, runtime)

@@ -127,7 +127,12 @@ def actor_adapters():
     fork = [['--model', '{model}'], ['--effort', '{effort}'], '--resume', '{handle}', '--fork-session', '--session-id', '{new_handle}']
     access = {'read': {'args': [], 'lock': 'shared'}, 'write': {'args': []}, 'full': {'args': []}}
     one = {'exe': [ACTOR], 'new': new, 'resume': resume, 'fork': fork, 'access': access, 'handle': 'uuid', 'parser': 'claude-stream',
-           'clear_env': [], 'timeout_sec': 900, 'model_discovery': None}
+           'clear_env': [], 'timeout_sec': 900, 'model_discovery': None,
+           # HUB/adapters.json merges over the kit's entry key by key: what only a real CLI does (read stdin while it
+           # works, keep a session record, report running totals, be nudged after a denial) is switched off here, or
+           # the scripted actor would inherit it — it reads its whole stdin before it starts, so open input would stall it
+           'stdin_json': None, 'live_input': None, 'resume_partial': None, 'usage_cumulative': None,
+           'session_log': None, 'denied_retry': None}
     # The lead seat's profile, as in kit/adapters.json: reads and calls the blackboard CLI, writes no workspace file,
     # so it takes no write lock. (HUB/adapters.json replaces `access` whole, so it has to be spelled out here — without
     # it the lead would run under an unknown profile, i.e. hold the exclusive lock its own workers are waiting for.)
