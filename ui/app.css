@@ -27,7 +27,7 @@ body {
 
 input, textarea, [contenteditable],
 .bubble, .live-text, .live-err, .be-text, .md-pre, .md-table, .md-ic,
-.bb-text, .b-text, .ask-text, .st-text, .in-pre, .in-table, .wt-stat, .kv td, .tip-text,
+.bb-text, .b-text, .st-text, .in-pre, .in-table, .wt-stat, .kv td, .tip-text,
 .tt-text, .tt-reply, .sh-why, .dlg-text, .dd-name, .lg-text {
   -webkit-user-select: text; user-select: text;
 }
@@ -269,16 +269,10 @@ body.offline #board { filter: grayscale(.6); }
 #chat[data-mode="board"] .chat-flow { gap: 6px; }
 
 /* reply tray: questions for you as a stack — the top one open, the others an edge each with the asker's colour */
-.ask-tray { flex: none; display: flex; flex-direction: column; padding: 8px 10px; background: var(--ngo-body); border-top: var(--ngo-bw) solid var(--ngo-ink-purple); }
-.ask-edges { display: flex; flex-direction: column; margin: 0 6px; }
-.ask-edge { position: relative; display: block; height: 8px; margin: 0 calc((3 - var(--k)) * 3px); padding: 0; background: var(--ngo-ice); border: var(--ngo-bw) solid var(--ngo-ink-purple); border-bottom: 0; cursor: pointer; }
-.ask-edge > i { position: absolute; left: 6px; top: 0; width: 18px; height: 6px; background: var(--seat); }
-.ask-edge:hover { background: var(--ngo-rail); }
-.ask-card { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px; background: var(--ngo-ice); border: var(--ngo-bw) solid var(--ngo-ink-purple); box-shadow: var(--ngo-shadow-sm); animation: ngo-pop .2s steps(8, end) both; }
-.ask-q { display: flex; align-items: flex-start; gap: 6px; }
-.ask-text { font: 13px/1.5 var(--ngo-font-text); color: var(--ngo-ink); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
-.ask-who { margin-right: 4px; font-weight: 400; color: var(--ngo-ink-purple); font-family: var(--ngo-font-pixel); font-size: 12px; }
-.ask-a { display: flex; gap: 6px; }
+.ask-a { display: flex; gap: 6px; max-width: 560px; margin-top: 6px; }
+/* the count of open questions, in the composer bar; the questions themselves stay in the conversation */
+.ask-chip { gap: 5px; }
+.ask-chip .bang.sm { position: static; }
 .ask-input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-body); font: 13px var(--ngo-font-text); color: var(--ngo-ink); outline: none; }
 .ask-send { min-height: 28px; padding: 0 10px; gap: 5px; }
 .ask-send .px-ico { width: 16px; height: 16px; filter: brightness(0) invert(1); }
@@ -918,4 +912,4 @@ body.archived #board::after { content: ''; position: absolute; left: 10px; botto
 }
 
 /* offscreen captures: entrance animations rest at their final frame */
-html.still .bb-row.ngo-shake, html.still .ngo-open, html.still .ngo-pop, html.still .ngo-shake, html.still .sticky, html.still .mini-pin, html.still .ask-card, html.still .bang, html.still .ref-n:not(:empty), html.still #inspector, html.still .badge.pinned-out { animation: none !important; }
+html.still .bb-row.ngo-shake, html.still .ngo-open, html.still .ngo-pop, html.still .ngo-shake, html.still .sticky, html.still .mini-pin, html.still .bang, html.still .ref-n:not(:empty), html.still #inspector, html.still .badge.pinned-out { animation: none !important; }

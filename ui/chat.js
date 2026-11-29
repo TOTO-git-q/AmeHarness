@@ -2,7 +2,7 @@
 // tree root by default, or any seat you picked (the "发给" chip, a topology card's 对话 key); it carries that seat's
 // model (one click to switch vendor / model / effort), its gauges, and a stop key while it works.
 // Bubbles are JINE style (me right/green, seats left/ice); a seat's reply is read as Markdown (code blocks with a copy
-// key); a failed / timed-out / stopped turn says so in red under its bubble. Open asks to `you` sit in the reply tray.
+// key); a failed / timed-out / stopped turn says so in red under its bubble. Open asks to `you` keep an answer field.
 // The same column has a second reading of the same log, one click away: 黑板 = the whole board as it really is, every
 // entry in seq order (who -> whom, delegations and reports between seats, decisions with their state and keys, pins,
 // asks). 沟通 is the filtered view (what concerns `you`); 黑板 is the log itself minus the bookkeeping `mark` entries.
@@ -43,7 +43,8 @@ export function initChat(root, store, ui) {
   const toBottom = h('button.to-bottom', { hidden: true, onclick: () => stick(true) }, h('img', { src: '/ui/ngo/img/JINE_button_tobottom.png', width: 30, height: 30, alt: '' }));
   tip(toBottom, () => h('div.tip-text', '回到最新消息'));
   scroll.append(flow, liveBox);
-  const tray = h('div.ask-tray');
+  // open questions to you: one small key by the model pill; the questions themselves stay in the conversation
+  const askChip = h('button.comp-pill.ask-chip', { type: 'button', hidden: true });
   const dirBar = h('div.comp-dir', { hidden: true });
   const quotes = h('div.quote-chips', { hidden: true });
   const fileIn = h('input', { type: 'file', multiple: true, hidden: true });
@@ -54,12 +55,12 @@ export function initChat(root, store, ui) {
   const input = h('textarea.comp-input', { rows: 1, spellcheck: false, placeholder: '发消息…' });
   const sendBtn = h('button.send-btn', { type: 'button' }, icon('send', 16));
   const compBox = h('div.comp-box', dirBar, quotes, input,
-    h('div.comp-bar', addBtn, modelBtn, effortBtn, h('span.grow'), sendBtn, fileIn));
+    h('div.comp-bar', addBtn, modelBtn, effortBtn, askChip, h('span.grow'), sendBtn, fileIn));
   const comp = h('div.composer', compBox);
-  root.append(head, modeBar, h('div.chat-mid', scroll, toBottom), tray, comp);
+  root.append(head, modeBar, h('div.chat-mid', scroll, toBottom), comp);
 
   const lastSeq = () => (store.entries.length ? store.entries[store.entries.length - 1].seq : 0);
-  const S = { to: null, refs: [], atBottom: true, mode: 'chat', boardSeen: lastSeq(), boardLimit: 300, open: new Set(), sending: false, states: null, liveRows: new Map() };
+  const S = { to: null, refs: [], atBottom: true, mode: 'chat', boardSeen: lastSeq(), boardLimit: 300, open: new Set(), sending: false, states: null, liveRows: new Map(), askDrafts: new Map() };
   ui.chat = { addRef, attachFiles, setRecipient, focus: () => input.focus(), get recipient() { return recipient(); }, get activeId() { return recipient(); }, input, refs: () => S.refs, setMode, get mode() { return S.mode; },
     reveal: (seq) => flashRow(seq), paintHead: () => paintHead() };
   chatTab.onclick = () => setMode('chat');
@@ -153,8 +154,11 @@ export function initChat(root, store, ui) {
   const visible = (e) => {
     if (isProposal(e)) return false;
     if (!STATEFUL.has(e.kind)) return e.from === HUMAN || (e.to || []).includes(HUMAN) || (e.to || []).includes('*');
-    // an ask to you stays in the reply tray while open; answered (or dismissed) it joins the conversation
-    if (e.kind === 'ask' && (e.to || []).includes(HUMAN)) { const st = stateOf(e); return !!st && st !== 'open'; }
+    // an ask to you stays where it was asked; while open it carries its own answer field (see bubble)
+    if (e.kind === 'ask' && (e.to || []).includes(HUMAN)) {
+      const st = stateOf(e);
+      return !!st && (st !== 'open' || newestOpenAsks().get(askKey(e))?.seq === e.seq); // an older open copy stays out
+    }
     return false;
   };
   // a proposal is a one-click button under the reply of the turn that proposed it (its `re` may point at the trigger)
@@ -203,9 +207,10 @@ export function initChat(root, store, ui) {
       if (refs.length) b.append(h('div.b-refs', refs.map((r) => refChip(r, false))));
       tip(b, () => kv([['seq', e.seq], ['from', e.from], ['to', (e.to || []).join(', ')], ['kind', e.kind], ['ts', fmtTime(e.ts)], e.re != null ? ['re', '#' + e.re] : null, e.data?.turn ? ['turn', e.data.turn] : null]), { delay: 900 });
     }
-    // decisions / asks / pins a reply carried are shown where they belong (topology, tray, pins), not as dots here
+    // decisions / pins a reply carried are shown where they belong (topology, pins), not as dots here
     const extra = [];
     if (!me && failedOf(e)) extra.push(errBar(e));
+    if (isOpenAsk(e)) extra.push(answerField(e));
     const props = proposalsFor(e.seq);
     if (props.length) extra.push(h('div.props', props.map((p) => {
       const pr = p.data.propose;
@@ -224,6 +229,38 @@ export function initChat(root, store, ui) {
       h('div.jcol', me && (e.to || []).length && !(e.to || []).includes(store.root) ? h('div.to-mini', (e.to || []).map((t) => h('span.to-tag', { style: { '--seat': seatColor(t) } }, '→ ' + store.label(t)))) : null,
         !me ? h('div.j-who', who) : null, b, extra));
     return row;
+  }
+  // A seat that asks the very same question again (it re-asks when the first went unanswered) shows it once: only
+  // the newest copy is open here, and answering it closes the older copies too.
+  const askKey = (e) => e.from + ' ' + String(e.text || '').trim();
+  const openAsksToYou = () => (store.state?.asks || []).filter((a) => a.state === 'open' && a.from !== HUMAN && (a.to || []).includes(HUMAN));
+  function newestOpenAsks() {
+    const m = new Map();
+    for (const a of openAsksToYou()) { const k = askKey(a); if (!m.has(k) || m.get(k).seq < a.seq) m.set(k, a); }
+    return m;
+  }
+  const isOpenAsk = (e) => e.kind === 'ask' && e.from !== HUMAN && (e.to || []).includes(HUMAN) && stateOf(e) === 'open' &&
+    newestOpenAsks().get(askKey(e))?.seq === e.seq;
+  /** The answer field under an open question. What is typed survives repaints (kept per question in S.askDrafts),
+   *  and sending answers the asker as a reply to that question. */
+  function answerField(e) {
+    const inp = h('input.ask-input', { spellcheck: false, disabled: store.archived, value: S.askDrafts.get(e.seq) || '',
+      placeholder: '回答这个问题，回车发送', dataset: { seq: e.seq } });
+    const go = async () => {
+      const text = inp.value.trim();
+      if (!text) { inp.focus(); return; }
+      inp.disabled = true;
+      try {
+        await store.api.say({ to: [e.from], text, re: e.seq });
+        S.askDrafts.delete(e.seq); inp.value = '';
+        for (const old of openAsksToYou()) if (old.seq < e.seq && askKey(old) === askKey(e)) await store.api.mark({ re: old.seq, op: 'dismiss' });
+      }
+      catch (err) { toast(err.message, 'bad'); }
+      inp.disabled = store.archived;
+    };
+    inp.addEventListener('input', () => { if (inp.value) S.askDrafts.set(e.seq, inp.value); else S.askDrafts.delete(e.seq); });
+    inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); go(); } });
+    return h('div.ask-a', inp, h('button.ngo-btn.primary.ask-send', { onclick: go, disabled: store.archived }, icon('send', 16), h('span', '回答')));
   }
   /** Who wrote a reply, as of the turn that wrote it. A seat whose name only mirrors its model is shown under the
    *  model that actually answered that turn, so switching models later does not rename earlier replies. */
@@ -329,11 +366,14 @@ export function initChat(root, store, ui) {
       const items = store.entries.filter((e) => visible(e) && hasContent(e));
       const active = recipient() || '';
       // the view's name is part of the signature: switching back from 黑板 always repaints, even with no messages
-      const want = 'chat|' + items.map((e) => e.seq + (replyToYou(e) && emptyReply(e) ? '-' : '')).join(',') + '|' + propSig() + '|' + active + '|' + (items.length ? '' : modelSig(active));
+      const want = 'chat|' + items.map((e) => e.seq + (replyToYou(e) && emptyReply(e) ? '-' : '') + (isOpenAsk(e) ? '?' : '')).join(',') + '|' + propSig() + '|' + active + '|' + (items.length ? '' : modelSig(active)) + '|' + store.archived;
       if (flow.dataset.sig === want) return;
       const was = S.atBottom;
+      const typing = document.activeElement?.closest?.('.chat-flow .ask-input');
+      const caret = typing ? [typing.dataset.seq, typing.selectionStart, typing.selectionEnd] : null;
       fill(flow, items.length ? items.map(bubble) : emptyChat());
       flow.dataset.sig = want;
+      if (caret) { const again = flow.querySelector(`.ask-input[data-seq="${caret[0]}"]`); if (again) { again.focus(); again.setSelectionRange(caret[1], caret[2]); } }
       if (was) stick();
     } finally { S.states = null; }
   }
@@ -407,40 +447,25 @@ export function initChat(root, store, ui) {
     if (S.atBottom) stick();
   }
 
-  /* ---------------------------------------------------------------- reply tray: open asks to `you` */
-  // A stack: only the top question is open (with its answer field); the others show one edge each with the asker's
-  // colour block. Answering the top one lets the next slide up; clicking an edge brings that question to the top.
-  function paintTray() {
-    const asks = (store.state?.asks || []).filter((a) => a.state === 'open' && (a.to || []).includes(HUMAN));
-    tray.hidden = !asks.length;
-    if (!asks.length) { fill(tray); S.topAsk = null; tray.dataset.sig = ''; return; }
-    const top = asks.find((a) => a.seq === S.topAsk) || asks[0];
-    S.topAsk = top.seq;
-    const sig = `${top.seq}|${asks.map((a) => a.seq).join(',')}|${store.archived}`;
-    if (tray.dataset.sig === sig) return; // never rebuild under someone typing an answer
-    tray.dataset.sig = sig;
-    const under = asks.filter((a) => a !== top);
-    const draft = tray.querySelector(`.ask-card[data-seq="${top.seq}"] .ask-input`)?.value || '';
-    const inp = h('input.ask-input', { spellcheck: false, disabled: store.archived, value: draft, placeholder: '输入回答，回车发送' });
-    const go = async () => {
-      const text = inp.value.trim();
-      if (!text) { inp.focus(); return; }
-      inp.disabled = true;
-      try { await store.api.say({ to: [top.from], text, re: top.seq }); inp.value = ''; S.topAsk = null; }
-      catch (err) { toast(err.message, 'bad'); }
-      inp.disabled = false;
+  /* ---------------------------------------------------------------- open questions to `you` */
+  // Each question stays where it was asked, with its answer field under it (bubble). The composer bar only carries a
+  // one-line key with the count; clicking it brings the oldest open question into view and puts the caret in it.
+  function paintAskChip() {
+    const asks = [...newestOpenAsks().values()].sort((x, y) => x.seq - y.seq);
+    askChip.hidden = !asks.length;
+    if (!asks.length) return;
+    const label = `${asks.length} 个问题待回答`;
+    if (askChip.textContent !== label) fill(askChip, h('span.bang.sm', '!'), h('span', label));
+    askChip.onclick = () => {
+      if (S.mode !== 'chat') setMode('chat');
+      requestAnimationFrame(() => {
+        const field = flow.querySelector(`.ask-input[data-seq="${asks[0].seq}"]`);
+        if (!field) return;
+        S.atBottom = false; toBottom.hidden = false; // a deliberate jump: the view stops following the newest entry
+        field.closest('.jrow')?.scrollIntoView({ block: 'center' });
+        field.focus();
+      });
     };
-    inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); go(); } });
-    const edges = h('div.ask-edges', under.slice(0, 4).map((a, i) => {
-      const e = h('button.ask-edge', { style: { '--seat': seatColor(a.from), '--k': i }, dataset: { seq: a.seq } }, h('i'));
-      tip(e, () => h('div.tip-text', `${store.label(a.from)}：${a.text}`));
-      e.onclick = () => { S.topAsk = a.seq; paintTray(); };
-      return e;
-    }));
-    const card = h('div.ask-card', { dataset: { seq: top.seq } },
-      h('div.ask-q', avatarFor(top.from), h('span.bang.sm', '!'), h('div.ask-text', h('b.ask-who', store.label(top.from) + ' 问你：'), top.text)),
-      h('div.ask-a', inp, h('button.ngo-btn.primary.ask-send', { onclick: go, disabled: store.archived }, icon('send', 16), h('span', '回答'))));
-    fill(tray, under.length ? edges : null, card);
   }
 
   /* ---------------------------------------------------------------- composer */
@@ -613,7 +638,7 @@ export function initChat(root, store, ui) {
   const ro = new ResizeObserver(() => { if (S.atBottom) stick(); });
   ro.observe(scroll); ro.observe(flow); ro.observe(liveBox);
 
-  const all = () => { paintHead(); paintFlow(); paintLive(); paintTray(); paintComposer(); paintMode(); };
+  const all = () => { paintHead(); paintFlow(); paintLive(); paintAskChip(); paintComposer(); paintMode(); };
   store.on('state', all);
   store.on('entry', () => { paintFlow(); paintMode(); });
   store.on('entries', () => { paintFlow(); paintMode(); });
