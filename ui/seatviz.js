@@ -52,15 +52,17 @@ export const swatch = thermo;
 export function typing() { return h('span.typing', h('i'), h('i'), h('i')); }
 
 /** A turn's tool calls as a strip that never outgrows its line: at most `max` cells; past that each cell stands for
- *  several consecutive calls (filled = all done, blinking = one still running). `ahead` empty cells follow while the
+ *  several consecutive calls (filled = done, blinking = the newest call, still running). `ahead` empty cells follow while the
  *  turn is still going. Hover: the call itself for a one-call cell, else which calls the cell covers. */
 export function toolCells(tools, { max = 24, ahead = 0, tipFor = null } = {}) {
   const list = tools || [];
   const per = Math.max(1, Math.ceil(list.length / max));
+  // only the newest call can still be running; an older one without an end event is simply over
+  const running = list.length && !list[list.length - 1].done ? list.length - 1 : -1;
   const cells = [];
   for (let i = 0; i < list.length; i += per) {
     const group = list.slice(i, i + per);
-    const sq = h(`i${group.some((x) => !x.done) ? '.run' : '.done'}`);
+    const sq = h(`i${running >= i && running < i + per ? '.run' : '.done'}`);
     tip(sq, () => (group.length === 1 && tipFor ? tipFor(group[0])
       : kv([['调用', `${i + 1}–${i + group.length}`], ['工具', [...new Set(group.map((x) => x.name).filter(Boolean))].join(' · ') || '—']])));
     cells.push(sq);

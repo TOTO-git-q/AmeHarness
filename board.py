@@ -1891,6 +1891,9 @@ def seat_view(d: Path, seat: dict, adapters: dict) -> dict:
     t = read_json(d / 'turns' / rt / 'turn.json') if rt else None
     st = t.get('status') if isinstance(t, dict) else None
     v['running'] = st == 'running'
+    if v['running'] and v['cache'] != 'none':
+        # a turn in progress is using its conversation's cache right now; idle time counts again from when it ends
+        v['idle_sec'], v['cache'] = 0, 'hot'
     v['status'] = st if st in ('running', 'queued') else 'idle'
     v['waiting_on'] = t.get('waiting_on') if st == 'queued' else None
     v['queue'] = list(seat.get('queue') or [])

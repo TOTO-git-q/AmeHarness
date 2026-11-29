@@ -61,6 +61,21 @@ export function initChat(root, store, ui) {
 
   const lastSeq = () => (store.entries.length ? store.entries[store.entries.length - 1].seq : 0);
   const S = { to: null, refs: [], atBottom: true, mode: 'chat', boardSeen: lastSeq(), boardLimit: 300, open: new Set(), sending: false, states: null, liveRows: new Map(), askDrafts: new Map() };
+  // Unsent words survive the page re-fetching itself (a stale handshake token, see api.js): kept for this window only
+  // (sessionStorage), put back once, then forgotten.
+  const DRAFT_KEY = 'hb-unsent:' + (store.session.id || new URLSearchParams(location.search).get('session') || '');
+  try {
+    const kept = JSON.parse(sessionStorage.getItem(DRAFT_KEY) || 'null');
+    sessionStorage.removeItem(DRAFT_KEY);
+    if (kept) {
+      if (kept.text) input.value = kept.text;
+      for (const [seq, text] of kept.asks || []) S.askDrafts.set(seq, text);
+    }
+  } catch { /* storage unavailable: nothing to restore */ }
+  window.addEventListener('hb:stale-token', () => {
+    try { sessionStorage.setItem(DRAFT_KEY, JSON.stringify({ text: input.value, asks: [...S.askDrafts] })); } catch { /* best effort */ }
+    location.reload();
+  }, { once: true });
   ui.chat = { addRef, attachFiles, setRecipient, focus: () => input.focus(), get recipient() { return recipient(); }, get activeId() { return recipient(); }, input, refs: () => S.refs, setMode, get mode() { return S.mode; },
     reveal: (seq) => flashRow(seq), paintHead: () => paintHead() };
   chatTab.onclick = () => setMode('chat');

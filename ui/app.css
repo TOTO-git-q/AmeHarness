@@ -600,6 +600,7 @@ body.offline #board { filter: grayscale(.6); }
 .st-graph > i.click { cursor: pointer; }
 .st-graph > i.click:hover { background: var(--ngo-ink-purple); }
 .st-count { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
+.st-stale { opacity: .55; }
 .st-bar { flex: 1; height: 10px; }
 .st-envs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-height: 40px; padding: 4px 6px; background: var(--ngo-graph-track); border: 1px solid var(--ngo-bevel-lo); }
 .st-env { position: relative; width: 22px; height: 16px; background: var(--ngo-body); border: var(--ngo-bw) solid var(--ngo-ink-purple); border-left: 6px solid var(--seat); }

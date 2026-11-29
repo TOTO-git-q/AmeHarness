@@ -51,6 +51,9 @@ export class Api {
       const msg = (data && data.error) || (typeof data === 'string' && data.slice(0, 200)) || res.statusText;
       const err = new ApiError(msg, res.status, data);
       if (quiet404 && res.status === 404) return null;
+      // a write refused for the handshake token means this page outlived the server's token (another data folder,
+      // an old server): the page re-fetches itself; whoever listens saves unsent text first (chat.js)
+      if (res.status === 403 && /handshake token/i.test(msg)) window.dispatchEvent(new CustomEvent('hb:stale-token'));
       throw err;
     }
     return data;

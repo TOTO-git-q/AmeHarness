@@ -24,7 +24,23 @@ import board as B
 
 LOOPBACK = {'127.0.0.1', 'localhost', '::1', '[::1]'}
 WRITE_METHODS = {'POST', 'PUT', 'PATCH', 'DELETE'}
-TOKEN = secrets.token_urlsafe(32)  # new on every process start; handed out only inside the top-level index page
+def _load_token() -> str:
+    """One handshake token per data folder, kept across restarts (HUB/.hb_token), so a workbench window left open
+    keeps working when the server is restarted. Keeping it is no weaker than minting one per start: local callers
+    never need it (they send no Origin) and a page from another origin cannot read the file."""
+    with contextlib.suppress(OSError):
+        p = B.hub() / '.hb_token'
+        old = p.read_text(encoding='ascii').strip() if p.is_file() else ''
+        if len(old) >= 32:
+            return old
+        tok = secrets.token_urlsafe(32)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(tok, encoding='ascii')
+        return tok
+    return secrets.token_urlsafe(32)
+
+
+TOKEN = _load_token()  # handed out only inside the top-level index page
 TOKEN_HEADER = 'X-HB-Token'
 TOKEN_META = 'hb-token'
 BODY_LIMIT = 4 << 20        # JSON bodies

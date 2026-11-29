@@ -47,3 +47,16 @@ def test_missing_git_reads_as_not_a_git_folder(tmp_path, monkeypatch):
     r = B.run_git(['--version'], tmp_path)
     assert r.returncode == 127
     assert B.git_toplevel(tmp_path) is None
+
+
+def test_a_running_seat_reads_as_hot_cache(tmp_path):
+    # the seat window showed 冷 for a seat 26 minutes into a turn: idle time counted from the previous turn's end
+    turn = tmp_path / 'turns' / 't-4'
+    turn.mkdir(parents=True)
+    (turn / 'turn.json').write_text('{"id": "t-4", "status": "running"}', encoding='utf-8')
+    seat = {'id': 'sol', 'harness': 'h', 'lease': {'handle': 'x'}, 'running_turn': 't-4',
+            'metrics': {'last_active': '2026-01-01T00:00:00+09:00'}}
+    v = B.seat_view(tmp_path, seat, {'h': {'cache_ttl_sec': 300}})
+    assert (v['running'], v['cache'], v['idle_sec']) == (True, 'hot', 0)
+    idle = B.seat_view(tmp_path, {**seat, 'running_turn': None}, {'h': {'cache_ttl_sec': 300}})
+    assert idle['cache'] == 'cold' and idle['idle_sec'] > 300

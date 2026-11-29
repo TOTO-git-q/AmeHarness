@@ -82,10 +82,15 @@ function statusPanel(store, ui, id) {
   const inspect = (k) => turns[k] && ui.inspectTurn(turns[k].id, 'usage');
   const running = (k) => turns[k]?.status === 'running' || turns[k]?.status === 'queued';
 
-  const ctxRow = statusRow(pxImg('/ui/img/database.png', 32), '上下文', fmtNum(L.ctx), cap ? ' / ' + fmtNum(cap) : null,
+  // while a turn runs, the context number is the one the last finished turn left (most CLIs report usage when a turn
+  // ends): shown paler, with the reason on hover, so it is not read as live
+  const seatBusy = !!s.running;
+  const ctxVal = h(`span${seatBusy ? '.st-stale' : ''}`, fmtNum(L.ctx));
+  if (seatBusy) tip(ctxVal, () => h('div.tip-text', '上一轮结束时的数，这一轮跑完更新'));
+  const ctxRow = statusRow(pxImg('/ui/img/database.png', 32), '上下文', ctxVal, cap ? ' / ' + fmtNum(cap) : null,
     barGraph(turns.map((x) => (x.usage ? turnLoad(x) : null)), { tips: (k) => turnTip(k, (x) => [['tokens', fmtNum(turnLoad(x))]])(), onClick: inspect, hot: running }));
   const left = T.left ?? null;
-  const cacheVal = T.bucket === 'none' ? '—' : left != null ? fmtDur(left) : s.cache === 'hot' ? '热' : '冷';
+  const cacheVal = T.bucket === 'none' ? '—' : seatBusy ? '热' : left != null ? fmtDur(left) : s.cache === 'hot' ? '热' : '冷';
   // the row's own clock icon already says "cache"; the bar alone shows how much warmth is left
   const countdown = T.bucket === 'none' ? null : h('div.st-count', h('div.ngo-progress.st-bar', h('i', { style: { width: Math.round((T.warm || 0) * 100) + '%', background: `var(${tempVar(T.bucket)})` } })));
   const cacheRow = statusRow(icon('clock', 32), '缓存 · 距变冷', cacheVal, T.ttl ? ' / ' + fmtDur(T.ttl) : null,
@@ -131,7 +136,8 @@ function trackTab(page, store, ui, id) {
     const L = store.live.get(t.id);
     const tools = L ? L.tools : (t._tools || null);
     const repBody = rep ? store.shown(rep.text, rep.from) || rep.text : '';
-    const liveBody = L ? store.shown(L.text, L.seat) : '';
+    // a running turn's card shows the newest thing it said (its last paragraph), not the opening lines
+    const liveBody = L ? (store.shown(L.text, L.seat).split(/\n{2,}/).filter((x) => x.trim()).pop() || '') : '';
     const steps = (t.steps || []).map((n) => store.steps.find((s) => s.n === n)).filter(Boolean);
     const card = h(`div.tt${t.status === 'running' ? '.running' : ''}${t.status === 'queued' ? '.queued' : ''}`, { dataset: { turn: t.id } },
       h('div.tt-trig', trig ? avatar(trig.from, store.label(trig.from), { size: 20 }) : h('span.av.ghost'), h('div.tt-text', trig ? store.shown(trig.text, trig.from) || trig.text : '—')),
