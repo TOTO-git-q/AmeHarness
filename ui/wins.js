@@ -2,7 +2,7 @@
 // third-level inspector. Windows take their content's size (capped) and open next to what was clicked.
 import { h, fill, HUMAN, seatColor, seatHex, cssVar, icon, fmtNum, fmtBytes, fmtTime, fmtDur, tsMs, basename, glyph, pxImg } from './util.js';
 import { openWindow, findWin, menu, workWidth, toggleWindow, inlineNickname, seatNickname } from './windows.js';
-import { avatar, kv, loadFrac, cacheTemp, thermo, tempVar, capOf, barGraph, statusRow, turnLoad, turnHit } from './seatviz.js';
+import { avatar, kv, loadFrac, cacheTemp, thermo, tempVar, capOf, barGraph, statusRow, turnLoad, turnHit, toolCells } from './seatviz.js';
 import { tip } from './tip.js';
 import { toast } from './toast.js';
 import { turnNum, reduceTopology, Api } from './api.js';
@@ -136,8 +136,8 @@ function trackTab(page, store, ui, id) {
     const card = h(`div.tt${t.status === 'running' ? '.running' : ''}${t.status === 'queued' ? '.queued' : ''}`, { dataset: { turn: t.id } },
       h('div.tt-trig', trig ? avatar(trig.from, store.label(trig.from), { size: 20 }) : h('span.av.ghost'), h('div.tt-text', trig ? store.shown(trig.text, trig.from) || trig.text : '—')),
       h('div.tt-mid',
-        h('span.work-strip', { style: { '--seat': seatColor(id) } }, h('span.ws-cells', (tools || []).map((x) => h(`i${x.done ? '.done' : ''}`)))),
-        h('span.diamonds', steps.map((s) => { const d = h('button.diamond', { style: { '--seat': seatColor(id) } }); tip(d, () => kv([['step', s.n], ['label', s.label], ...(s.files || []).slice(0, 4).map((f) => [f.change, basename(f.path)])])); d.onclick = () => ui.stage.review(s.n); return d; })),
+        h('span.work-strip', { style: { '--seat': seatColor(id) } }, toolCells(tools || [], { tipFor: toolTip })),
+        diamonds(steps, id, ui),
         h('span.grow'),
         h('button.ngo-btn.text.tt-id', { onclick: () => ui.inspectTurn(t.id, 'prompt') }, t.id)),
       rep ? h(`div.tt-reply${repBody.length > 90 ? '.reading' : ''}`, repBody) : L ? h('div.tt-reply.live', liveBody || h('span.typing', h('i'), h('i'), h('i'))) : null);
@@ -151,7 +151,21 @@ async function loadTools(store, t, card) {
   const evs = await store.api.turnLive(t.id).catch(() => []);
   t._tools = evs.filter((e) => e.ev === 'tool').map((e) => ({ name: e.data?.name, text: e.text, done: true }));
   const row = card.querySelector('.ws-cells');
-  if (row) fill(row, t._tools.map((x) => { const sq = h('i.done'); tip(sq, () => kv([['tool', x.name || '—'], ['', x.text || '']])); return sq; }));
+  if (row) row.replaceWith(toolCells(t._tools, { tipFor: toolTip }));
+}
+const toolTip = (x) => kv([['tool', x.name || '—'], ['', x.text || '']]);
+/** The steps a turn wrote, newest last: the last 8 as diamonds (click = review that step), older ones as "+N" (click =
+ *  the relay timeline, where every step is), so a turn that touched many files keeps to one line. */
+function diamonds(steps, id, ui) {
+  const shown = steps.slice(-8);
+  const older = steps.length - shown.length;
+  const more = older > 0 ? h('button.ngo-btn.text.dia-more', { onclick: (ev) => ui.openWindow('relay', ev.currentTarget) }, `+${older}`) : null;
+  return h('span.diamonds', more, shown.map((s) => {
+    const d = h('button.diamond', { style: { '--seat': seatColor(id) } });
+    tip(d, () => kv([['step', s.n], ['label', s.label], ...(s.files || []).slice(0, 4).map((f) => [f.change, basename(f.path)])]));
+    d.onclick = () => ui.stage.review(s.n);
+    return d;
+  }));
 }
 
 /** 班次: the lease handover chain. One section per lease, one cell per turn it ran (click = that turn's inspector);

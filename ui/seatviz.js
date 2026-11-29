@@ -51,6 +51,24 @@ export const swatch = thermo;
 
 export function typing() { return h('span.typing', h('i'), h('i'), h('i')); }
 
+/** A turn's tool calls as a strip that never outgrows its line: at most `max` cells; past that each cell stands for
+ *  several consecutive calls (filled = all done, blinking = one still running). `ahead` empty cells follow while the
+ *  turn is still going. Hover: the call itself for a one-call cell, else which calls the cell covers. */
+export function toolCells(tools, { max = 24, ahead = 0, tipFor = null } = {}) {
+  const list = tools || [];
+  const per = Math.max(1, Math.ceil(list.length / max));
+  const cells = [];
+  for (let i = 0; i < list.length; i += per) {
+    const group = list.slice(i, i + per);
+    const sq = h(`i${group.some((x) => !x.done) ? '.run' : '.done'}`);
+    tip(sq, () => (group.length === 1 && tipFor ? tipFor(group[0])
+      : kv([['调用', `${i + 1}–${i + group.length}`], ['工具', [...new Set(group.map((x) => x.name).filter(Boolean))].join(' · ') || '—']])));
+    cells.push(sq);
+  }
+  for (let k = Math.max(0, Math.min(ahead, max - cells.length)); k > 0; k--) cells.push(h('i'));
+  return h('span.ws-cells', cells);
+}
+
 export function envelopes(n) {
   if (!n) return null;
   const k = Math.min(n, 4);

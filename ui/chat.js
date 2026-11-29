@@ -7,7 +7,7 @@
 // entry in seq order (who -> whom, delegations and reports between seats, decisions with their state and keys, pins,
 // asks). 沟通 is the filtered view (what concerns `you`); 黑板 is the log itself minus the bookkeeping `mark` entries.
 import { h, fill, HUMAN, seatColor, fmtTime, icon, rafThrottle, basename } from './util.js';
-import { avatar, meters, typing, envelopes, seatTip, kv, asksForYou } from './seatviz.js';
+import { avatar, meters, typing, envelopes, seatTip, kv, asksForYou, toolCells } from './seatviz.js';
 import { modelDisplay, modelName, modelOf, effortsOf, effortOfModel, openModelPickerPopover, labelFollowsModel } from './modelpicker.js';
 import { renderMarkdown } from './md.js';
 import { tip } from './tip.js';
@@ -232,7 +232,7 @@ export function initChat(root, store, ui) {
   }
   // A seat that asks the very same question again (it re-asks when the first went unanswered) shows it once: only
   // the newest copy is open here, and answering it closes the older copies too.
-  const askKey = (e) => e.from + ' ' + String(e.text || '').trim();
+  const askKey = (e) => JSON.stringify([e.from, String(e.text || '').trim()]);
   const openAsksToYou = () => (store.state?.asks || []).filter((a) => a.state === 'open' && a.from !== HUMAN && (a.to || []).includes(HUMAN));
   function newestOpenAsks() {
     const m = new Map();
@@ -426,17 +426,12 @@ export function initChat(root, store, ui) {
       if (R.err !== (L.error || '')) { R.err = L.error || ''; R.errHost.textContent = R.err; R.errHost.hidden = !R.err; }
       const avKey = queued ? 'q' : 'r';
       if (R.av !== avKey) { R.av = avKey; fill(R.avHost, avatar(L.seat, whoOf(L.seat, L.id), { size: 28, running: !queued })); }
-      // the turn's work so far as a progress track: one slot per tool call (filled = done, blinking = running), empty
-      // slots ahead, then the typing dots; waiting for the workspace = an hourglass and the word for it
-      const slots = Math.max(6, L.tools.length + 2);
+      // the turn's work so far as a progress track (tool calls: filled = done, blinking = running; capped so a long
+      // turn never runs past the bubble), empty slots ahead, then the typing dots; waiting for the workspace = an
+      // hourglass and the word for it
       R.strip.style.setProperty('--seat', seatColor(L.seat));
       fill(R.strip,
-        queued ? null : h('span.ws-cells', Array.from({ length: slots }, (_, i) => {
-          const t = L.tools[i];
-          const sq = h(`i${t ? (t.done ? '.done' : '.run') : ''}`);
-          if (t) tip(sq, () => kv([['tool', t.name || '—'], ['', t.text || '']]));
-          return sq;
-        })),
+        queued ? null : toolCells(L.tools, { ahead: Math.max(2, 6 - L.tools.length), tipFor: (t) => kv([['tool', t.name || '—'], ['', t.text || '']]) }),
         queued ? [icon('hourglass', 16), h('span.ws-wait', '排队等待中')] : typing());
       R.stop.disabled = store.archived;
       want.push(R.el);
