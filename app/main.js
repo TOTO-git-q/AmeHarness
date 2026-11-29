@@ -237,6 +237,14 @@ async function interactive() {
     win.webContents.once('did-fail-load', reveal);
     setTimeout(reveal, 8000);
   }
+  // The app has no menu, so the usual reload keys are wired here: F5 / Ctrl+R pick up a new workbench without
+  // closing the window (the server and its turns keep running either way).
+  win.webContents.on('before-input-event', (ev, input) => {
+    if (input.type === 'keyDown' && (input.key === 'F5' || (input.control && !input.shift && input.key.toLowerCase() === 'r'))) {
+      ev.preventDefault();
+      win.webContents.reload();
+    }
+  });
   const fail = (msg) => win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(
     `<body style="background:#fff8ff;color:#4d23cf;font:14px 'Microsoft YaHei UI';display:grid;place-items:center;height:100vh;margin:0"><pre style="white-space:pre-wrap;border:2px solid #e75252;padding:16px;max-width:620px">${msg.replace(/</g, '&lt;')}</pre></body>`));
   let base = await findLiveFacade();
