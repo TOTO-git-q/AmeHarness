@@ -100,3 +100,51 @@ def test_no_live_input_without_the_adapter_flag(sess):
     release('W')
     wait_for(lambda: runners_gone(sid) and len(_turns(sid)) == 2
              and all(x['status'] == 'done' for x in _turns(sid)), timeout=60)
+
+
+# §8.17 — the person stopped the lead after 46 minutes and the next turn had forgotten all of it: the lease stayed on
+# the record from before that turn.  A CLI whose record of a stopped turn can be resumed (adapter `resume_partial`)
+# now goes on from there.
+
+def _claude_seat(sess, hub, keep):
+    ads = json.loads((hub / 'adapters.json').read_text(encoding='utf-8'))
+    ads['fake-claude']['resume_partial'] = keep
+    (hub / 'adapters.json').write_text(json.dumps(ads), encoding='utf-8')
+    sid = sess['id']
+    B.add_seat(sid, {'id': 'c', 'harness': 'fake-claude'})
+    assert B.start_turn(sid, 'c', text=directive(reply='ok'))['status'] == 'done'
+    return sid
+
+
+def _stop_mid_work(sid, text):
+    t = B.start_turn(sid, 'c', text=text + ' ' + directive(chunks=['working', 'more'], hold='S', hold_before_chunk=1),
+                     detach=True)
+    wait_for(lambda: any(e['ev'] == 'text' and 'working' in e['text'] for e in B.turn_live(sid, t['id'])), timeout=60)
+    B.stop(sid, 'c')
+    release('S')
+    return wait_for(lambda: (v := B.get_turn(sid, t['id']))['status'] == 'stopped' and v, timeout=60)
+
+
+def _session_id(turn):
+    return turn['argv'][turn['argv'].index('--session-id') + 1]
+
+
+def test_a_stopped_turn_is_where_the_next_one_goes_on(sess, hub):
+    sid = _claude_seat(sess, hub, True)
+    stopped = _stop_mid_work(sid, 'long job')
+    assert 'kept_partial' in stopped['signals']
+    lease = B.get_seat(sid, 'c')['lease']
+    assert lease['handle'] == _session_id(stopped) and lease['turns'] == 2
+    nxt = B.start_turn(sid, 'c', text='what now ' + directive(reply='going on'))
+    assert nxt['status'] == 'done' and nxt['mode'] == 'resume'
+    assert nxt['argv'][nxt['argv'].index('--resume') + 1] == _session_id(stopped)
+    prompt = (B.sdir(sid) / 'turns' / nxt['id'] / 'prompt.md').read_text(encoding='utf-8')
+    assert 'what now' in prompt and 'long job' not in prompt  # the stopped turn's own input is in its record
+
+
+def test_without_the_flag_a_stopped_turn_leaves_the_lease_alone(sess, hub):
+    sid = _claude_seat(sess, hub, False)
+    before = B.get_seat(sid, 'c')['lease']
+    stopped = _stop_mid_work(sid, 'long job')
+    assert 'kept_partial' not in stopped['signals']
+    assert B.get_seat(sid, 'c')['lease'] == before

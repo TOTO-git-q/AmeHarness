@@ -4200,26 +4200,33 @@ def execute_turn(sid, tid) -> dict:
                 if res['compacted'] or (mode == 'resume' and ctx and m.get('ctx_tokens') and ctx < int(m['ctx_tokens'])):
                     signals.append('ctx_dropped')
                     m['compacted'] = True
-                if status == 'done':
+                # a CLI whose record keeps what a stopped turn did (adapter `resume_partial`) goes on from there next
+                # time instead of from before it: the person stopping a long turn must not wipe its memory (§8.17)
+                kept = status in ('stopped', 'timeout') and bool(ad.get('resume_partial')) and res['acted'] \
+                    and bool(res['new_handle'] or mode in ('fresh', 'fork'))
+                if status == 'done' or kept:
                     if res['new_handle']:
                         lease['handle'] = res['new_handle']
                     lease['cursor'] = res['cursor']
-                    # messages it already read mid-turn are not "new" in its next prompt (live input, §8.16)
-                    seen = sorted(s for s in {*(lease.get('seen') or []), *res['injected']}
-                                  if s > int(res['cursor'] or 0))
+                    # messages it already answered mid-turn are not "new" in its next prompt (live input, §8.16)
+                    answered = res['injected'] if status == 'done' else []
+                    seen = sorted(s for s in {*(lease.get('seen') or []), *answered} if s > int(res['cursor'] or 0))
                     if seen:
                         lease['seen'] = seen
                     else:
                         lease.pop('seen', None)
                     lease['turns'] = int(lease.get('turns') or 0) + 1
                     seat['lease'] = lease if lease.get('handle') else None
+                    if kept:
+                        signals.append('kept_partial')
+                if status == 'done':
                     for k in ('input', 'cache_read', 'cache_write', 'output'):
                         m[k] = int(usage.get(k) or 0)
                     if ctx:
                         m['ctx_tokens'] = ctx
                     if not res['compacted'] and mode in ('fresh', 'fork'):
                         m['compacted'] = False
-                elif mode == 'fork':  # the fork never took: the next turn tries the fork again
+                elif mode == 'fork' and not kept:  # the fork never took: the next turn tries the fork again
                     seat['lease'] = None
                 m['last_active'] = now_iso()
             update_turn(td, lease_after=get_seat(sid, seat_id).get('lease'), injected=res['injected'])
@@ -4419,7 +4426,7 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
             'cursor': cursor, 'new_handle': new_handle if mode == 'resume' else None, 'handle_lost': st['lost'],
             'compacted': st['compacted'], 'notes': notes, 'errors': list(st['errors']),
             'terminal_error': bool(st['terminal_error']), 'stderr_tail': errtext[-1200:],
-            'injected': list(live_in.injected) if live_in else []}
+            'injected': list(live_in.injected) if live_in else [], 'acted': bool(st['acted'] or st['finals'])}
 
 
 def _close_turn(sid, td, seat_id, status, rc, reply, usage, signals, error, live, marks=None) -> dict:
