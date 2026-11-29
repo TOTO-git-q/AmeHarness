@@ -99,7 +99,7 @@ PowerShell  & $env:HARNESS_BOARD_PY $env:HARNESS_BOARD_SCRIPT run --seat sol --t
 - `scope`：`addressed`（只收到发给它或它参与过的讨论串的条目）或 `all`（看全板，主控席位用）。
 - 派生指标（只读，随 state 返回）：`idle_sec`、`cache`（`none` 无租约 / `hot` 闲置 < 适配器 `cache_ttl_sec` / `cold`）、
   `cache_hit = cache_read /(input+cache_read+cache_write)`、`running`。**内核只亮指标，不替人做主**；
-  仅当席位显式写了 `lease_policy:{max_ctx_tokens?,max_idle_sec?}` 才在回合前自动换租约。
+  回合前按席位的 `lease_policy:{rotate_on_compact?,max_ctx_tokens?,max_ctx_ratio?,max_idle_sec?}` 自动换租约；席位没写就用 kit `defaults.json` 的 `seat.lease_policy`，写 `{}` 表示从不自动换（8.18）。
 - **租约语义**：有 `lease.handle` 就续跑，只喂游标之后的增量；没有（新席位 / `release` / 续跑失败）就起新句柄并喂当前黑板状态。
   句柄一出现立即落盘；`lease.cursor` 只在回合有效完成时推进，取**组装 prompt 那一刻**的 seq。顶层 Session 不因换句柄断代。
 
@@ -439,3 +439,11 @@ worktree 的去留跟着会话生命周期：**归档**原样保留；**永久�
 ### 8.17 停掉的一轮不丢记忆（2026-11-29）
 
 作者把跑了 46 分钟的主控停掉，下一轮从那一轮之前的对话记录接着走，那 46 分钟做过什么全忘了。原因：claude 每轮 `--fork-session` 到新 id，只有成功的一轮才把租约挪过去。适配器写了 `resume_partial` 的 CLI（现在只有 claude，实测过被强停的记录能 resume、记得停前做到哪），一轮被停或超时、且已经干过活时，租约照样挪到这一轮的记录、游标挪到这一轮的提示词，信号记 `kept_partial`；下一轮从停下的地方接着走。没干过活就停的、没写这个标记的 CLI，租约不动（和以前一样）。送进这一轮但没答到的消息照旧退回队列。
+
+### 8.18 工人按真实上下文换班（2026-11-29）
+
+作者："施工agent的轮换没生效，一直都是那一个工人在干活"。施工席位从 13:21 起一直续同一个 Codex 线程：席位没有换班规则；Codex 每轮报的是整条线程的累计 token（一轮报 8670 万），界面上下文条恒满，Codex 自己压缩上下文也只记在它自己的会话记录里，黑板看不到。现在：
+
+- 适配器 `usage_cumulative`：内核把累计数换成这一轮的增量（租约上记 `usage_total`）。
+- 适配器 `session_log`：回合结束后读 CLI 自己的会话记录（glob 带 `{handle}`，只读本轮新增的部分），取最近一次的上下文大小、窗口和压缩记录；有就以它为准，窗口记进 `metrics.ctx_window`，压缩记成 `compacted`。
+- 换班规则默认值是数据：`seat.lease_policy = {rotate_on_compact: true, max_ctx_ratio: 0.6}`，即 CLI 压缩过、或上下文超过窗口六成，下一轮就换新工人（主控模板仍是自己的 `rotate_on_compact`）。

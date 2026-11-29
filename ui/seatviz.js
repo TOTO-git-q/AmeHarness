@@ -7,7 +7,8 @@ import { tip } from './tip.js';
 
 export const CELLS = 8;
 
-/** 0..1 context load: ctx_tokens against the adapter's ctx_window or the seat's lease_policy cap; else a log scale. */
+/** 0..1 context load: ctx_tokens against the seat's lease_policy cap, the window the CLI itself reported, or the
+ *  adapter's ctx_window; else a log scale. */
 export function loadFrac(seat, adapters) {
   const ctx = Number(seat?.metrics?.ctx_tokens || 0);
   const cap = capOf(seat, adapters);
@@ -15,7 +16,7 @@ export function loadFrac(seat, adapters) {
   if (cap > 0) return { frac: clamp(ctx / cap, 0, 1), ctx, cap, scale: 'cap' };
   return { frac: clamp(Math.log10(Math.max(ctx, 1000) / 1000) / 3, 0.04, 1), ctx, cap: null, scale: 'log' };
 }
-export function capOf(seat, adapters) { return Number(seat?.lease_policy?.max_ctx_tokens || adapters?.[seat?.harness]?.ctx_window || 0) || null; }
+export function capOf(seat, adapters) { return Number(seat?.lease_policy?.max_ctx_tokens || seat?.metrics?.ctx_window || adapters?.[seat?.harness]?.ctx_window || 0) || null; }
 
 /** Cache temperature: bucket 0 (hot) .. 4 (cold), 'none' without a lease; `warm` = 1..0 share of the TTL left. */
 export function cacheTemp(seat, adapters) {

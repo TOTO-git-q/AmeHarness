@@ -1315,6 +1315,48 @@ def expand_args(tpl, vars_: dict) -> list:
     return out
 
 
+def session_log_path(ad, handle):
+    """The CLI's own record of a conversation (adapter `session_log.glob`, `{handle}` filled in), newest match."""
+    spec = (ad or {}).get('session_log') or {}
+    if not spec or not handle:
+        return None
+    for pat in spec.get('glob') or []:
+        pat = os.path.expanduser(os.path.expandvars(str(pat).replace('{handle}', str(handle))))
+        hits = glob.glob(pat, recursive=True)
+        if hits:
+            return max(hits, key=lambda p: os.path.getmtime(p))
+    return None
+
+
+def _dig(obj, path):
+    for k in path or []:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(k)
+    return obj
+
+
+def read_session_log(ad, path, offset=0) -> dict:
+    """What that record says from byte `offset` on: the last context size and window it reports, and whether the
+    CLI compacted the conversation (`session_log.ctx` / `.window` are key paths, `.compacted` key path -> value)."""
+    spec = (ad or {}).get('session_log') or {}
+    out = {'ctx': None, 'window': None, 'compacted': False}
+    try:
+        rows, _ = read_jsonl_from(path, offset)
+    except OSError:
+        return out
+    marks = list((spec.get('compacted') or {}).items())
+    for r in rows:
+        v, w = _dig(r, spec.get('ctx')), _dig(r, spec.get('window'))
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            out['ctx'] = int(v)
+        if isinstance(w, (int, float)) and not isinstance(w, bool):
+            out['window'] = int(w)
+        if marks and all(_dig(r, k.split('.')) == val for k, val in marks):
+            out['compacted'] = True
+    return out
+
+
 def resume_switches_handle(ad) -> bool:
     return '{new_handle}' in json.dumps(ad.get('resume') or [])
 
@@ -1916,8 +1958,20 @@ def fork_pending(seat) -> bool:
         and not seat.get('past_leases')
 
 
+def lease_policy_of(seat) -> dict:
+    """The seat's own lease_policy; a seat that never set one follows the kit's (defaults.json `seat.lease_policy`,
+    the lead its own template's).  {} on the seat means: never rotate on its own."""
+    pol = seat.get('lease_policy')
+    return pol if isinstance(pol, dict) else (dflt('seat', 'lease_policy') or {})
+
+
+def ctx_window_of(seat, ad=None):
+    m = seat.get('metrics') or {}
+    return int(m.get('ctx_window') or (ad or {}).get('ctx_window') or 0) or None
+
+
 def plan_mode(seat, fresh=False, ad=None):
-    """('fresh'|'resume'|'fork', reason).  lease_policy only acts when explicitly set on the seat."""
+    """('fresh'|'resume'|'fork', reason).  Rotation follows lease_policy_of(seat)."""
     lease = seat.get('lease') or {}
     if lease.get('harness') and lease['harness'] != seat.get('harness'):
         return 'fresh', 'config_changed'
@@ -1931,12 +1985,15 @@ def plan_mode(seat, fresh=False, ad=None):
         return 'fresh', None
     if not lease.get('turns'):
         return 'fresh', 'incomplete'
-    pol = seat.get('lease_policy') or {}
+    pol = lease_policy_of(seat)
     m = seat.get('metrics') or {}
     if pol.get('rotate_on_compact') and m.get('compacted'):
         return 'fresh', 'policy:compacted'
     if pol.get('max_ctx_tokens') and int(m.get('ctx_tokens') or 0) > int(pol['max_ctx_tokens']):
         return 'fresh', 'policy:max_ctx_tokens'
+    window = ctx_window_of(seat, ad)
+    if pol.get('max_ctx_ratio') and window and int(m.get('ctx_tokens') or 0) > float(pol['max_ctx_ratio']) * window:
+        return 'fresh', 'policy:max_ctx_ratio'
     last = parse_iso(m.get('last_active'))
     if pol.get('max_idle_sec') and last and time.time() - last > float(pol['max_idle_sec']):
         return 'fresh', 'policy:max_idle_sec'
@@ -4197,7 +4254,18 @@ def execute_turn(sid, tid) -> dict:
                 m = seat.setdefault('metrics', {})
                 lease = seat.get('lease') or {}
                 usage = res['usage'] or {}
+                if ad.get('usage_cumulative') and usage:
+                    # the CLI reports its whole conversation's running total: this turn is the difference to the last
+                    # total seen on this lease (a new lease starts from zero)
+                    prev = (lease.get('usage_total') or {}) if mode == 'resume' else {}
+                    lease['usage_total'] = {k: int(usage.get(k) or 0) for k in ('input', 'cache_read', 'cache_write',
+                                                                                'output')}
+                    usage = {**usage, **{k: max(0, int(usage.get(k) or 0) - int(prev.get(k) or 0))
+                                         for k in lease['usage_total']}}
+                    res['usage'] = usage
                 ctx = res['ctx']
+                if res.get('ctx_window'):
+                    m['ctx_window'] = res['ctx_window']
                 if res['compacted'] or (mode == 'resume' and ctx and m.get('ctx_tokens') and ctx < int(m['ctx_tokens'])):
                     signals.append('ctx_dropped')
                     m['compacted'] = True
@@ -4392,9 +4460,15 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
         f.write((json.dumps({'_board': 'attempt', 'mode': mode, 'ts': now_iso()}) + '\n').encode('utf-8'))
     err_off = (td / 'stderr.log').stat().st_size if (td / 'stderr.log').exists() else 0
     timeout = t.get('timeout_sec') or seat.get('timeout_sec') or ad.get('timeout_sec') or dflt('turn', 'timeout_sec')
+    log0 = session_log_path(ad, handle) if mode == 'resume' else None  # only what this turn appends counts
+    log_off = os.path.getsize(log0) if log0 else 0
     rc, timed_out, stopped = _stream(argv, cwd, env, stdin_payload(ad, prompt), td, timeout, on_line, on_start,
                                      live_in)
     consume(parser.finish())
+    log_path = session_log_path(ad, st['handle'] or new_handle or handle)
+    log_info = read_session_log(ad, log_path, log_off if log_path == log0 else 0) if log_path else {}
+    if log_info.get('compacted'):
+        st['compacted'] = True
     if not st['lost']:
         post_marks(scanner.flush())
     try:
@@ -4423,7 +4497,10 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
     usage = st['usage'] or st['call']
     call = st['call'] or st['usage']
     ctx = sum(int(call.get(k) or 0) for k in ('input', 'cache_read', 'cache_write', 'output')) if call else None
+    if log_info.get('ctx') is not None:  # the CLI's own record knows the real context size better than a total
+        ctx = log_info['ctx']
     return {'rc': rc, 'timed_out': timed_out, 'stopped': stopped, 'reply': reply or '', 'usage': usage, 'ctx': ctx,
+            'ctx_window': log_info.get('window'),
             'cursor': cursor, 'new_handle': new_handle if mode == 'resume' else None, 'handle_lost': st['lost'],
             'compacted': st['compacted'], 'notes': notes, 'errors': list(st['errors']),
             'terminal_error': bool(st['terminal_error']), 'stderr_tail': errtext[-1200:],

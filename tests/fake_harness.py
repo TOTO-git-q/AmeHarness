@@ -17,6 +17,7 @@ Behaviour is steered by a directive line inside the prompt:  @@fake {"reply": ".
   hold         name -> after write/sleep, block until $HARNESS_BOARD_HUB/fake_store/release/<name> exists (max 120 s);
                with chunks, the block sits before chunk `hold_before_chunk` (default 0).  Tests release it when
                they have checked what must hold while the turn runs — a condition, not a timing guess.
+  log          [obj, …] -> appended as JSON lines to fake_store/logs/<handle>.jsonl (the CLI's own session record)
   absorb       (agy dialect, live input) messages that arrived on stdin before the reply are folded into it, one
                result (the way one CLI reads them into the running turn); without it each one gets its own result
                after the first, in the same process (the way another CLI answers them).  A message's own directive
@@ -99,6 +100,11 @@ def main():
         handle = None
     if handle:
         (store / handle).touch()
+    if handle and directive.get('log'):  # the CLI's own record of the conversation (adapter session_log)
+        (store / 'logs').mkdir(parents=True, exist_ok=True)
+        with open(store / 'logs' / f'{handle}.jsonl', 'a', encoding='utf-8') as f:
+            for row in directive['log']:
+                f.write(json.dumps(row) + '\n')
 
     if dialect == 'claude':
         emit({'type': 'system', 'subtype': 'init', 'session_id': handle})

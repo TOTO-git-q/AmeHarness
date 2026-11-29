@@ -30,7 +30,8 @@
     }
   },
   "auto": {"relay": true, "max_hops": 8},
-  "seat": {"access": "write", "scope": "addressed", "worktree": false},
+  "seat": {"access": "write", "scope": "addressed", "worktree": false,
+           "lease_policy": {"rotate_on_compact": true, "max_ctx_ratio": 0.6}},
   "lead_mounts": ["kit/lead.md", "kit/harnesses.md"],
   "lead_seat": {"id": "lead", "label": "Lead", "scope": "all", "lease_policy": {"rotate_on_compact": true},
                 "access_prefer": ["coord", "read"], "effort_prefer": []},
