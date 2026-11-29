@@ -10,6 +10,7 @@ import { h, fill, HUMAN, seatColor, fmtTime, icon, rafThrottle, basename } from 
 import { avatar, meters, typing, envelopes, seatTip, kv, asksForYou, toolCells } from './seatviz.js';
 import { modelDisplay, modelName, modelOf, effortsOf, effortOfModel, openModelPickerPopover, labelFollowsModel } from './modelpicker.js';
 import { renderMarkdown } from './md.js';
+import { stateWord, opsFor, opKey } from './words.js';
 import { tip } from './tip.js';
 import { toast } from './toast.js';
 import { seatNickname, toggleWindow } from './windows.js';
@@ -295,8 +296,6 @@ export function initChat(root, store, ui) {
     (e.refs || []).length || markersOf(e).length || proposalsFor(e.seq).length;
   /* ---------------------------------------------------------------- 黑板: the log itself, in seq order */
   const boardItems = () => store.entries.filter((e) => e.kind !== 'mark');
-  // state names of §2's reductions, as words (anything else is shown as it comes)
-  const STATE_WORD = { open: '未决', pinned: '已钉', vetoed: '已否', acked: '已阅', active: '生效', proposed: '提议', removed: '已摘', resolved: '已决', dismissed: '已撤', done: '已办' };
   function boardStates() {
     const m = new Map();
     for (const k of ['pins', 'asks', 'worklog', 'notes', 'proposals']) for (const x of store.state?.[k] || []) m.set(x.seq, x.propose_state || x.state || m.get(x.seq) || null);
@@ -316,15 +315,12 @@ export function initChat(root, store, ui) {
     const liveNow = e.data?.live && store.turnById(e.data.turn)?.status === 'running';
     const textEl = h(`div.bb-text${S.open.has(e.seq) ? '.full' : ''}`, text);
     textEl.onclick = () => { if (String(getSelection?.() || '')) return; if (S.open.has(e.seq)) S.open.delete(e.seq); else S.open.add(e.seq); textEl.classList.toggle('full'); };
-    const keys = [];
-    const act = (cls, kids, body, title) => {
-      const b = h(`button.bk.${cls}`, { disabled: store.archived }, kids);
-      tip(b, () => h('div.tip-text', title));
-      b.onclick = async (ev) => { ev.stopPropagation(); b.disabled = true; try { await store.api.mark(body); } catch (err) { toast(err.message, 'bad'); b.disabled = store.archived; } };
-      return b;
-    };
-    if (kind === 'worklog' && st === 'open') keys.push(act('bk-pin', [h('span.mini-sticky.k'), '钉'], { re: e.seq, op: 'pin' }, '钉为共识'), act('bk-veto', [h('span.x'), '否'], { re: e.seq, op: 'veto', run: true }, '推翻重做'));
-    if (kind === 'pin' && st === 'proposed') keys.push(act('bk-pin', [icon('check', 16), '采纳'], { re: e.seq, op: 'accept' }, '接受为共识'), act('bk-veto', [h('span.x'), '否'], { re: e.seq, op: 'veto' }, '不采纳'));
+    // a proposal's state is its own (open / done / dismissed); everything else is named by its kind (words.js)
+    const wk = e.data?.propose ? 'propose' : kind;
+    const keys = opsFor(store, wk, st).map((o) => opKey(o, async (op, b) => {
+      b.disabled = true;
+      try { await store.api.mark({ re: e.seq, op: op.op, ...(op.run ? { run: true } : {}) }); } catch (err) { toast(err.message, 'bad'); b.disabled = store.archived; }
+    }, { disabled: store.archived }));
     const refs = (e.refs || []).filter(Boolean);
     const reBtn = e.re != null ? h('button.bb-link', '↩ #' + e.re) : null;
     if (reBtn) reBtn.onclick = () => flashRow(e.re);
@@ -339,7 +335,7 @@ export function initChat(root, store, ui) {
         to.length ? h('span.bb-arrow', '→') : null,
         to.map((t) => h('span.to-tag', { style: { '--seat': t === '*' ? 'var(--ngo-ink-purple)' : seatColor(t) } }, t === '*' ? '全场' : store.label(t))),
         // kind + state travel together: on a narrow column they wrap as one unit, still right-aligned
-        kind !== 'msg' || st || failed ? h('span.bb-tags', kind !== 'msg' ? h('span.bb-kind', kind) : null, st ? h(`span.bb-state.s-${st}`, STATE_WORD[st] || st) : null,
+        kind !== 'msg' || st || failed ? h('span.bb-tags', kind !== 'msg' ? h('span.bb-kind', kind) : null, st ? h(`span.bb-state.s-${st}`, stateWord(store, wk, st)) : null,
           failed ? h('span.bb-state.s-failed', STATUS_WORD[e.data?.status] || '出错') : null) : null),
       textEl, foot);
   }

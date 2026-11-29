@@ -7,6 +7,7 @@ import { tip } from './tip.js';
 import { toast } from './toast.js';
 import { turnNum, reduceTopology, Api } from './api.js';
 import { createModelPicker, catalogOf, modelOf, effortsOf, modelName, modelDisplay, accessOf, labelFollowsModel } from './modelpicker.js';
+import { stateWord, plainWord, stateGroups, opsFor, opKey } from './words.js';
 
 export function open(name, store, ui, origin, opts = {}) {
   if (name === 'pins' || name === 'ledger') return openPinsAndLedgerWin(store, ui, origin, opts, name);
@@ -614,43 +615,48 @@ function openPinsAndLedgerWin(store, ui, origin, opts, name) {
   const w = openWindow({ id: 'pins', title: '共识', icon: 'bookmark', cls: 'note-win', noClose: true, body, origin, fit: true, minW: 360, maxW: 520, maxH: window.innerHeight - 90, at: origin ? 'below-right' : 'work' });
   const { pins = [], worklog = [] } = store.state || {};
   let curTab = opts.tab ?? (name === 'ledger' || opts.seq != null || opts.seat != null || (!pins.length && worklog.length) ? 'ledger' : 'pins');
-  const F = { seat: opts.seat ?? null, state: null };
+  const F = { seat: opts.seat ?? null, word: null };
 
+  // names, sections, filters and buttons all come from the `words` policy and the kernel's transitions (words.js)
+  const markWith = (seq) => (o, b) => { b.disabled = true; guard(store.api.mark({ re: seq, op: o.op, ...(o.run ? { run: true } : {}) })); };
   function pinsPane(pins) {
-    const row = (p) => h(`div.pin-row.s-${p.state}`, h(`div.sticky${p.state === 'proposed' ? '.proposed' : ''}${p.state === 'removed' ? '.removed' : ''}`, h('span.st-text', p.text)),
+    const row = (p) => h(`div.pin-row.s-${p.state}`, h(`div.sticky.s-${p.state}${p.state === 'proposed' ? '.proposed' : ''}${p.state === 'removed' ? '.removed' : ''}`, h('span.st-text', p.text)),
       h('div.pin-acts',
-        p.state === 'proposed' ? h('button.ngo-btn.primary', { disabled: store.archived, onclick: () => guard(store.api.mark({ re: p.seq, op: 'accept' })) }, icon('check', 16), '采纳') : null,
-        p.state !== 'removed' ? h('button.ngo-btn', { disabled: store.archived, onclick: () => guard(store.api.mark({ re: p.seq, op: p.state === 'proposed' ? 'veto' : 'unpin' })) }, p.state === 'proposed' ? '不采纳' : '摘除') : null,
+        opsFor(store, 'pin', p.state).map((o) => opKey(o, markWith(p.seq), { disabled: store.archived })),
         h('button.ngo-btn.text', { onclick: () => ui.inspectJSON(`共识 › #${p.seq}`, p) }, '#' + p.seq)));
-    const sections = [['active', '生效'], ['proposed', '提议'], ['removed', '已摘除']].flatMap(([state, label]) => {
-      const rows = pins.filter((p) => p.state === state);
-      return rows.length ? [sec(label, rows.map(row))] : [];
+    const sections = stateGroups(store, 'pin').flatMap(([word, states]) => {
+      const rows = pins.filter((p) => states.includes(p.state));
+      return rows.length ? [sec(word, rows.map(row))] : [];
     });
-    return h('div.pin-cols', sections.length ? sections : h('div.w-empty', '暂无共识'));
+    return h('div.pin-cols', sections.length ? sections : h('div.w-empty'));
   }
 
   function ledgerPane(all) {
     const seats = [...new Set(all.map((x) => x.from))];
-    const rows = all.filter((x) => (!F.seat || x.from === F.seat) && (!F.state || x.state === F.state)).slice().reverse();
+    const groups = stateGroups(store, 'worklog');
+    const inGroup = (x) => !F.word || (groups.find(([w]) => w === F.word)?.[1] || []).includes(x.state);
+    const rows = all.filter((x) => (!F.seat || x.from === F.seat) && inGroup(x)).slice().reverse();
+    const plain = plainWord(store, 'worklog');
     return [
       h('div.ngo-toolbar.ledger-bar',
         h('div.ngo-seg', h('button', { 'aria-checked': String(!F.seat), onclick: () => { F.seat = null; paint(); } }, '全部'), seats.map((s) => h('button', { 'aria-checked': String(F.seat === s), onclick: () => { F.seat = s; paint(); } }, h('i.dot', { style: { background: seatColor(s) } }), store.label(s)))),
-        h('div.ngo-seg', [['open', '未决'], ['pinned', '已钉'], ['vetoed', '已否'], ['acked', '已阅']].map(([k, l]) => h('button', { 'aria-checked': String(F.state === k), onclick: () => { F.state = F.state === k ? null : k; paint(); } }, l)))),
-      h('div.ledger-rows', rows.map((x) => h(`div.lg-row.s-${x.state}${opts.seq === x.seq ? '.flash' : ''}`, { style: { '--seat': seatColor(x.from) } },
-        h('span.b-bar'), h('div.lg-text', x.text),
-        h('div.lg-acts',
-          x.state === 'acked' ? h('span.lg-st.acked', '已阅') : null,
-          x.state !== 'pinned' ? h('button.bk.bk-pin', { disabled: store.archived, onclick: () => guard(store.api.mark({ re: x.seq, op: 'pin' })) }, h('span.mini-sticky.k'), '钉') : h('span.lg-st.pinned', '已钉'),
-          x.state !== 'vetoed' ? h('button.bk.bk-veto', { disabled: store.archived, onclick: () => guard(store.api.mark({ re: x.seq, op: 'veto', run: true })) }, h('span.x'), '否') : h('span.lg-st.vetoed', h('span.x'), '已否'),
-          h('button.ngo-btn.text', { onclick: () => ui.inspectJSON(`决策 › #${x.seq}`, x) }, '#' + x.seq))))),
+        h('div.ngo-seg', groups.map(([word]) => h('button', { 'aria-checked': String(F.word === word), onclick: () => { F.word = F.word === word ? null : word; paint(); } }, word)))),
+      h('div.ledger-rows', rows.map((x) => {
+        const word = stateWord(store, 'worklog', x.state);
+        return h(`div.lg-row.s-${x.state}${opts.seq === x.seq ? '.flash' : ''}`, { style: { '--seat': seatColor(x.from) } },
+          h('span.b-bar'), h('div.lg-text', x.text),
+          h('div.lg-acts',
+            word !== plain ? h(`span.lg-st.s-${x.state}`, word) : null,
+            opsFor(store, 'worklog', x.state).map((o) => opKey(o, markWith(x.seq), { disabled: store.archived })),
+            h('button.ngo-btn.text', { onclick: () => ui.inspectJSON(`决策 › #${x.seq}`, x) }, '#' + x.seq)));
+      })),
     ];
   }
   function paint() {
     if (!body.isConnected) return;
     const { pins = [], worklog = [] } = store.state || {};
     const pinCount = pins.filter((p) => p.state === 'active' || p.state === 'proposed').length;
-    const openCount = worklog.filter((x) => x.state === 'open').length;
-    const labels = [['pins', pinCount ? `共识 (${pinCount})` : '共识'], ['ledger', worklog.length ? `决策 (${openCount}/${worklog.length})` : '决策']];
+    const labels = [['pins', pinCount ? `共识 (${pinCount})` : '共识'], ['ledger', worklog.length ? `决策 (${worklog.length})` : '决策']];
     w._pinsTab = curTab;
     body.className = curTab === 'ledger' ? 'ledger' : 'pins-win';
     // the tabs (and the ledger's filters) stay put at the top; only the list under them scrolls

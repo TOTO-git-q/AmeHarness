@@ -10,6 +10,7 @@ import { modelDisplay } from './modelpicker.js';
 import { tip, hideTip } from './tip.js';
 import { toast } from './toast.js';
 import { findWin, onWinChange, seatNickname, toggleWindow } from './windows.js';
+import { opsFor, opKey } from './words.js';
 
 export const INDENT = 36;
 export const GUTTER = 44; // left wire gutter of the tree (lanes between a trunk and its children live here)
@@ -133,46 +134,45 @@ export function initTopo(root, store, ui) {
   function badge(w, draft) {
     const fresh = !S.firstPaint && !S.popped.has(w.seq);
     S.popped.add(w.seq);
-    const pinBtn = h('button.bk.bk-pin', h('span.mini-sticky.k'), '钉');
-    const vetoBtn = h('button.bk.bk-veto', h('span.x'), '否');
-    tip(pinBtn, () => h('div.tip-text', '置顶'));
-    tip(vetoBtn, () => h('div.tip-text', '驳回'));
+    // the buttons are the `words` policy's ops the kernel allows for this decision (words.js); an op that asks for a
+    // reason opens a one-line reason field first
+    const keys = opsFor(store, 'worklog', w.state).map((o) => opKey(o, (op) => (op.reason ? toggleReason(op) : doMark(op)), { disabled: store.archived }));
     const refN = h('span.ref-n');
     // "just popped": landed mid-turn and that turn is still running
     const liveNow = w.data?.live && store.turnById(w.data.turn)?.status === 'running';
     const b = h(`div.badge${fresh ? '.ngo-pop' : ''}${liveNow ? '.livebadge' : ''}`, { dataset: { seq: w.seq } },
-      h('span.b-bar'), h('div.b-text', w.text), refN, h('div.b-keys', pinBtn, vetoBtn));
+      h('span.b-bar'), h('div.b-text', w.text), refN, h('div.b-keys', keys));
     const anchor = anchorOf(w);
     if (anchor) { b.classList.add('anchored'); if (anchor.ref) b.dataset.ref = '1'; }
-    pinBtn.onclick = async (e) => {
-      e.stopPropagation();
+    const doMark = async (op, text = '') => {
       if (store.archived) return;
-      pinBtn.disabled = true;
-      try { await store.api.mark({ re: w.seq, op: 'pin' }); b.classList.add('pinned-out'); } catch (err) { toast(err.message, 'bad'); pinBtn.disabled = false; }
+      try {
+        await store.api.mark({ re: w.seq, op: op.op, ...(op.run ? { run: true } : {}), ...(text ? { text } : {}) });
+        b.classList.add(op.icon === 'veto' ? 'vetoed-out' : 'pinned-out');
+      } catch (err) { toast(err.message, 'bad'); }
     };
-    const openVeto = () => {
-      const inp = h('input.veto-in', { spellcheck: false, placeholder: '驳回原因（可选）' });
-      const go = async () => {
-        try { await store.api.mark({ re: w.seq, op: 'veto', run: true, text: inp.value.trim() }); b.classList.add('vetoed-out'); }
-        catch (err) { toast(err.message, 'bad'); }
-      };
+    const openReason = (op) => {
+      const inp = h('input.veto-in', { spellcheck: false, placeholder: '原因（可选）', dataset: { op: op.op } });
+      const go = () => doMark(op, inp.value.trim());
       inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !ev.isComposing) go(); if (ev.key === 'Escape') { ev.stopPropagation(); row.remove(); } });
-      const row = h('div.veto-row', inp, h('button.ngo-btn.danger.veto-go', { onclick: go }, h('span.x'), '驳回'));
+      const row = h('div.veto-row', inp, h('button.ngo-btn.danger.veto-go', { onclick: go }, h('span.x'), op.label));
       b.append(row);
       return inp;
     };
-    if (draft) {
-      const inp = openVeto();
-      inp.value = draft.value;
-      inp.setSelectionRange(draft.selectionStart, draft.selectionEnd);
-    }
-    vetoBtn.onclick = (e) => {
-      e.stopPropagation();
+    const toggleReason = (op) => {
       if (store.archived) return;
       const row = b.querySelector('.veto-row');
       if (row) { row.remove(); return; }
-      openVeto().focus();
+      openReason(op).focus();
     };
+    if (draft) {
+      const op = opsFor(store, 'worklog', w.state).find((o) => o.reason && o.op === draft.op) || opsFor(store, 'worklog', w.state).find((o) => o.reason);
+      if (op) {
+        const inp = openReason(op);
+        inp.value = draft.value;
+        inp.setSelectionRange(draft.selectionStart, draft.selectionEnd);
+      }
+    }
     b.addEventListener('mouseenter', () => {
       if (!anchor) return;
       const n = ui.stageAnchor(anchor, w); if (n) refN.textContent = n;
@@ -205,9 +205,12 @@ export function initTopo(root, store, ui) {
       proposed.map((p) => {
         const st = h('div.sticky.proposed', { dataset: { seq: p.seq } }, h('span.st-text', p.text));
         tip(st, () => kv([['seq', p.seq], ['from', p.from], ['state', p.state], p.data?.source ? ['source', '#' + p.data.source] : null]));
+        // a click takes the first op the policy offers for a proposal (words.js); its label is the hover hint
+        const first = opsFor(store, 'pin', p.state)[0];
+        if (first) tip(st, () => h('div.tip-text', first.label));
         st.onclick = async () => {
-          if (store.archived) return;
-          try { await store.api.mark({ re: p.seq, op: 'accept' }); } catch (err) { toast(err.message, 'bad'); }
+          if (store.archived || !first) return;
+          try { await store.api.mark({ re: p.seq, op: first.op }); } catch (err) { toast(err.message, 'bad'); }
         };
         return st;
       }));
@@ -227,7 +230,7 @@ export function initTopo(root, store, ui) {
       const { value, selectionStart, selectionEnd } = inp;
       const focused = document.activeElement === inp;
       if (value || focused) drafts.set(inp.closest('.badge').dataset.seq, {
-        seatId: inp.closest('.badges').dataset.seat, value, selectionStart, selectionEnd, focused,
+        seatId: inp.closest('.badges').dataset.seat, value, selectionStart, selectionEnd, focused, op: inp.dataset.op,
       });
     }
     const kids = [];

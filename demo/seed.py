@@ -505,7 +505,9 @@ def seed_selftest():
     }, work)
     add_seat(sid, {'id': 'fable', **SEATS['fable']})
     add_seat(sid, {'id': 'sol', **SEATS['sol']})
-    H.patch(sp(sid, '/session'), {'lead': 'fable'})
+    # this board exercises decisions that wait for someone (the mid-turn badge, setting one as consensus), so no seat
+    # acts for the session here: the lead's own decisions are not settled for it (session `act`, kit defaults `act`)
+    H.patch(sp(sid, '/session'), {'lead': 'fable', 'act': {'seats': []}})
     say(sid, 'you', 'sol', '先改一版页面。')
     wait_idle(sid, 60)
     sid2, _ = make_session('demo-selftest-b', '待销毁的会话', [('web/v1', 'site')])

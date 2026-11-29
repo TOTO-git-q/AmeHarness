@@ -84,7 +84,8 @@ def test_invalid_acts_are_reported_in_order_and_later_acts_still_run(lead, proj)
     assert [s['id'] for s in B.load_seats(B.sdir(sid))] == ['lead', 'worker']
     assert B.load_seats(B.sdir(other)) == []
     assert len(B.list_turns(B.sdir(sid))) == 1
-    *notes, post = B.get_log(sid, t['reply_seq'])
+    # (the lead's own worklog is settled at once by a mark entry; leave those bookkeeping marks out here)
+    *notes, post = [e for e in B.get_log(sid, t['reply_seq']) if e['kind'] != 'mark']
     assert len(notes) == len(rejected)
     for entry, source, error in zip(notes, rejected, ('not allowed', 'not allowed', 'not allowed', 'session must be',
                                                       'no such seat')):
@@ -169,3 +170,28 @@ def test_harness_change_repicks_access_and_fresh_prompt_includes_note(lead):
     assert note and note in prompt
     prompt, *_ = B.build_prompt(sid, worker_seat, 'fresh')
     assert note not in prompt and '{{access_note}}' not in prompt
+
+
+def test_the_leads_own_decisions_and_pins_need_no_sign_off(lead):
+    # the person: "do these decisions really need me, if the lead already made them?" — no: the lead's own calls
+    # are settled when written; a worker's decision waits for the lead
+    sid = lead
+    B.add_seat(sid, {'id': 'worker', 'harness': 'fake-codex'})
+    t = B.start_turn(sid, 'lead', text=directive(reply='done\n[worklog] chose L4\n[pin] use whichever GPU is free'))
+    wl = B.start_turn(sid, 'worker', text=directive(reply='ok\n[worklog] kept file names'))
+    st = B.get_state(sid)
+    by_text = {e['text']: e['state'] for k in ('worklog', 'pins') for e in st[k]}
+    assert by_text == {'chose L4': 'acked', 'use whichever GPU is free': 'active', 'kept file names': 'open'}
+    assert t['status'] == wl['status'] == 'done'
+
+
+def test_state_names_and_buttons_are_data(lead):
+    # what states are called and which marks are buttons is the `words` policy; what may happen is the kernel's
+    sid = lead
+    st = B.get_state(sid)
+    assert st['transitions']['worklog']['veto']['to'] == 'vetoed' and 'acked' in st['transitions']['worklog']['pin']['from']
+    assert st['words']['worklog']['states']['acked'] == st['words']['worklog']['states']['open']
+    B.patch_session(sid, {'words': {'worklog': {'states': {'open': 'stands'}, 'ops': {'veto': 'overturn'}}}})
+    st = B.get_state(sid)
+    assert st['words']['worklog'] == {'states': {'open': 'stands'}, 'ops': {'veto': 'overturn'}}
+    assert st['words']['pin']['ops']['accept']['label']  # kinds the session does not name keep the defaults

@@ -389,7 +389,7 @@ body.offline #board { filter: grayscale(.6); }
 .x { position: relative; display: block; width: 12px; height: 12px; }
 .x::before, .x::after { content: ''; position: absolute; left: 5px; top: -1px; width: 2px; height: 14px; background: var(--ngo-ink-purple); transform: rotate(45deg); }
 .x::after { transform: rotate(-45deg); }
-.bk-veto .x::before, .bk-veto .x::after, .veto-go .x::before, .veto-go .x::after, .lg-st.vetoed .x::before, .lg-st.vetoed .x::after { background: var(--ngo-danger); }
+.bk-veto .x::before, .bk-veto .x::after, .veto-go .x::before, .veto-go .x::after { background: var(--ngo-danger); }
 .badge.pinned-out { animation: hb-fly .3s steps(5, end) forwards; }
 .badge.vetoed-out { animation: ngo-shake .21s steps(7, end); opacity: .5; }
 @keyframes hb-fly { to { transform: translateY(-40px) scale(.6); opacity: 0; } }
@@ -768,14 +768,16 @@ body.offline #board { filter: grayscale(.6); }
 .lg-row { display: flex; align-items: stretch; background: var(--ngo-body); border: var(--ngo-bw) solid var(--ngo-ink-purple); }
 .lg-row.s-pinned { background: var(--ngo-ice); }
 .lg-row.s-vetoed .lg-text { text-decoration: line-through; color: var(--ngo-muted); }
-.lg-row.s-acked .lg-text { color: var(--ngo-muted); }
 .lg-row.flash { animation: ngo-shake .21s steps(7, end) 2; }
 .lg-text { flex: 1; padding: 6px 8px; font: 12.5px/1.5 var(--ngo-font-text); color: var(--ngo-ink); }
 .lg-acts { flex: none; display: flex; align-items: center; gap: 3px; padding: 0 4px; }
+/* the decisions are a record, not a to-do: 钉 / 否 show on the row under the pointer (the state tags always) */
+.lg-acts .bk { visibility: hidden; }
+.lg-row:hover .lg-acts .bk, .lg-row:focus-within .lg-acts .bk { visibility: visible; }
 .lg-acts .ngo-btn.text { font-family: var(--hb-mono); }
 .lg-st { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 6px; font-size: 12px; color: var(--ngo-ink-purple); }
-.lg-st.pinned { background: var(--ngo-ice); border: var(--ngo-bw) solid var(--ngo-ink-purple); }
-.lg-st.acked { border: 1px dashed var(--ngo-ink-purple); color: var(--ngo-muted); }
+.lg-st.s-pinned { background: var(--ngo-ice); border: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.lg-st.s-vetoed { color: var(--ngo-danger); }
 .step-win { width: 520px; }
 .files { display: flex; flex-direction: column; gap: 2px; margin: 10px 0; max-height: 220px; overflow: auto; }
 .f-row { display: flex; align-items: center; gap: 8px; font: 12px var(--hb-mono); }

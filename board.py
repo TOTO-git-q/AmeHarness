@@ -1579,6 +1579,16 @@ _FENCE_RX = re.compile(r'^\s{0,3}(`{3,}|~{3,})')
 _PROPOSE_RX = re.compile(r'^(.*?)\s*=>\s*@([A-Za-z0-9_-]+)\s*[:：]?\s*(.*)$', re.S)
 
 
+def board_words(sess=None) -> dict:
+    """How the workbench names entry states and which marks it offers as buttons, per entry kind: data (defaults
+    `words`; a session may replace a kind's entry). What may happen to an entry is TRANSITIONS, not this."""
+    words = dict(dflt('words', fallback={}) or {})
+    own = (sess or {}).get('words')
+    if isinstance(own, dict):
+        words.update({k: v for k, v in own.items() if isinstance(v, dict)})
+    return {k: v for k, v in words.items() if isinstance(v, dict) and not str(k).startswith('_')}
+
+
 def marker_specs(sess=None, *, include_acts=False) -> dict:
     m = (sess or {}).get('markers')
     if not isinstance(m, dict):
@@ -2991,7 +3001,10 @@ def get_state(sid, reclaim=True) -> dict:
             'notes': pick(lambda e: e.get('kind') == 'note'), 'turns': list_turns(d),
             'steps_head': steps_head(d), 'lenses_rev': lenses_scan(sid)[0],
             'markers': sorted(n for n, spec in specs.items() if spec.get('act') is not True),
-            'act_markers': sorted(n for n, spec in specs.items() if spec.get('act') is True)}
+            'act_markers': sorted(n for n, spec in specs.items() if spec.get('act') is True),
+            'words': board_words(sess),
+            'transitions': {kind: {op: {'from': list(rule[0]), 'to': rule[1]} for op, rule in ops.items()}
+                            for kind, ops in TRANSITIONS.items()}}
 
 
 def save_state(sid) -> None:
@@ -3116,7 +3129,7 @@ def post_entry(sid, body: dict) -> dict:
     body = dict(body or {})
     body.setdefault('from', _caller(sid))
     e = append_entry(sid, body)
-    settle_own_pin(sid, e)
+    settle_own(sid, e)
     return e
 
 
@@ -3130,17 +3143,19 @@ def _caller(sid) -> str:
     return HUMAN
 
 
-def settle_own_pin(sid, e, sess=None):
-    """A pin written by a seat that may act for the session (the lead) takes effect at once: the same seat accepts
-    it right away, as a mark, so the log shows who did it and the person can still unpin it. Pins from other seats
-    stay proposals for the lead or the person; pins from before this rule keep their state (no retroactive change)."""
-    if not isinstance(e, dict) or e.get('kind') != 'pin':
+def settle_own(sid, e, sess=None):
+    """What a seat that may act for the session (the lead) writes is settled at once, as a mark by that same seat so
+    the log shows who did it and the person can still undo it: its pins take effect (accept), its decisions are
+    recorded as already seen (ack) — they are its own calls, nobody else has to sign them off. Other seats' pins and
+    decisions wait for the lead or the person; entries from before this rule keep their state."""
+    if not isinstance(e, dict) or e.get('kind') not in ('pin', 'worklog'):
         return
     sess = sess or load_session(sid)
     frm = e.get('from')
-    if frm in (sess.get('trust') or [HUMAN]) or frm not in acting_seats(sess):
+    if frm not in acting_seats(sess) or (e['kind'] == 'pin' and frm in (sess.get('trust') or [HUMAN])):
         return
-    append_entry(sid, {'kind': 'mark', 'from': frm, 'to': [], 're': e['seq'], 'text': '', 'data': {'op': 'accept'}})
+    op = 'accept' if e['kind'] == 'pin' else 'ack'
+    append_entry(sid, {'kind': 'mark', 'from': frm, 'to': [], 're': e['seq'], 'text': '', 'data': {'op': op}})
 
 
 def mark(sid, body: dict) -> dict:
@@ -3162,7 +3177,7 @@ def mark(sid, body: dict) -> dict:
         out['pin'] = append_entry(sid, {'kind': 'pin', 'from': frm, 'to': ['*'], 're': tgt['seq'],
                                         'text': body.get('text') or tgt.get('text') or '',
                                         'data': {'source': tgt['seq']}})
-        settle_own_pin(sid, out['pin'])
+        settle_own(sid, out['pin'])
     if op == 'veto' and body.get('run') and tgt.get('from') in {s['id'] for s in load_seats(d)}:
         out['turn'] = start_turn(sid, tgt['from'], trigger=m['seq'], detach=body.get('detach', True))
     return out
@@ -4193,7 +4208,7 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
             e = marker_entry(name, body, seat_id, reply_to, t.get('trigger'), specs)
             e['data'] = {**(e.get('data') or {}), 'turn': tid, 'live': True}
             with contextlib.suppress(BoardError):
-                settle_own_pin(sid, append_entry(sid, e))
+                settle_own(sid, append_entry(sid, e))
                 marks[(name, body)] = marks.get((name, body), 0) + 1
 
     tool_chars = dflt('turn', 'live_tool_chars', 0)
@@ -4333,7 +4348,7 @@ def _close_turn(sid, td, seat_id, status, rc, reply, usage, signals, error, live
         if left.get((name, body)):
             left[(name, body)] -= 1
             continue
-        settle_own_pin(sid, append_entry(sid, marker_entry(name, body, seat_id, to, msg['seq'], specs)), sess)
+        settle_own(sid, append_entry(sid, marker_entry(name, body, seat_id, to, msg['seq'], specs)), sess)
     if acts:
         failures = _run_reply_acts(sid, sess, t, msg['seq'], acts)
         if failures:

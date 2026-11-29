@@ -37,6 +37,87 @@
   "turn": {"timeout_sec": 3600, "probe_debounce_sec": 0.6, "lock_poll_sec": 0.5,
            "live_text_chars": 4000, "live_tool_chars": 400, "step_label_chars": 120},
   "targets": {"page": 200},
+  "words": {
+    "_doc": "What the workbench calls each entry state and which marks it offers as buttons, per entry kind. states: state -> word; states sharing a word read as one to the person, and the first listed state's word needs no tag. ops: op -> button {label, tip, icon (pin | veto | check), run (the seat that wrote the entry redoes its work), reason (ask why first), on (only in these states)}; an op not listed is never a button (the lead can still use it). A button appears only where the kernel's transitions allow that op from the entry's state.",
+    "worklog": {
+      "states": {
+        "open": "有效",
+        "acked": "有效",
+        "pinned": "已成共识",
+        "vetoed": "已推翻"
+      },
+      "ops": {
+        "pin": {
+          "label": "设为共识",
+          "tip": "以后全场都照这条做",
+          "icon": "pin",
+          "on": [
+            "open",
+            "acked"
+          ]
+        },
+        "veto": {
+          "label": "推翻",
+          "tip": "推翻这个决定，让写它的席位重做",
+          "icon": "veto",
+          "run": true,
+          "reason": true,
+          "on": [
+            "open",
+            "acked"
+          ]
+        }
+      }
+    },
+    "pin": {
+      "states": {
+        "active": "生效",
+        "proposed": "提议",
+        "removed": "已撤"
+      },
+      "ops": {
+        "accept": {
+          "label": "采纳",
+          "tip": "采纳为共识",
+          "icon": "check"
+        },
+        "veto": {
+          "label": "不采纳",
+          "icon": "veto",
+          "on": [
+            "proposed"
+          ]
+        },
+        "unpin": {
+          "label": "撤掉",
+          "icon": "veto",
+          "on": [
+            "active"
+          ]
+        }
+      }
+    },
+    "ask": {
+      "states": {
+        "open": "待回答",
+        "resolved": "已答"
+      }
+    },
+    "note": {
+      "states": {
+        "open": "待办",
+        "resolved": "已办",
+        "dismissed": "已撤"
+      }
+    },
+    "propose": {
+      "states": {
+        "open": "待办",
+        "done": "已办",
+        "dismissed": "已撤"
+      }
+    }
+  },
   "markers": {
     "worklog": {"kind": "worklog"},
     "ask": {"kind": "ask"},

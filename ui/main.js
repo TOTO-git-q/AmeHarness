@@ -16,6 +16,7 @@ import { toast } from './toast.js';
 import { modelDisplay } from './modelpicker.js';
 import * as W from './wins.js';
 import { initInspector } from './inspector.js';
+import { stateGroups } from './words.js';
 
 const params = new URLSearchParams(location.search);
 window.__HB_ERRORS = [];
@@ -251,8 +252,11 @@ function buildTitlebar(ui) {
   tip(sessBtn, () => { const s = ui.store?.session; return s ? kv([['会话', s.title || s.id], ['id', s.id], ['工作区', s.cwd], ['状态', s.status === 'archived' ? '已归档' : '进行中']], '会话') : h('div.tip-text', '会话'); });
   tip(ledgerBtn, () => {
     const { pins = [], worklog = [] } = ui.store?.state || {};
-    const count = (rows, state) => rows.filter((row) => row.state === state).length;
-    return kv([['生效共识', count(pins, 'active')], ['待审提议', count(pins, 'proposed')], ['未决决策', count(worklog, 'open')], ['已钉', count(worklog, 'pinned')], ['已否', count(worklog, 'vetoed')], ['已阅', count(worklog, 'acked')]], '共识');
+    // one line per state word of the `words` policy (words.js), consensus first, then decisions
+    const lines = (kind, rows, prefix) => stateGroups(ui.store, kind)
+      .map(([word, states]) => [prefix + word, rows.filter((row) => states.includes(row.state)).length])
+      .filter(([, n]) => n);
+    return kv([...lines('pin', pins, '共识 · '), ...lines('worklog', worklog, '决策 · ')], '共识');
   });
   tip(stopAll, () => h('div.tip-text', '停止本会话里所有正在运行的回合'));
   stopAll.onclick = async () => {
@@ -286,15 +290,14 @@ function buildTitlebar(ui) {
     relayBtn.classList.toggle('off', !!auto && !auto.relay);
     const pins = store?.state?.pins || [];
     const n = pins.filter((p) => p.state === 'active').length;
-    const np = pins.filter((p) => p.state === 'proposed').length;
     ledgerBtn.hidden = !store?.state;
-    pinsN.hidden = !n && !np;
-    pinsN.textContent = np ? `${n} · 提议 ${np}` : String(n);
-    pinsN.classList.toggle('has-prop', np > 0);
-    const open = (store?.state?.worklog || []).filter((x) => x.state === 'open').length;
-    openN.hidden = !open;
-    openN.textContent = open > 99 ? '99+' : String(open);
-    ledgerBtn.classList.toggle('has-open', open > 0);
+    // the button only counts the consensus in force: proposals and open decisions are the lead's to settle, not a
+    // to-do for the person (their numbers are in the hover bubble)
+    pinsN.hidden = !n;
+    pinsN.textContent = String(n);
+    pinsN.classList.toggle('has-prop', false);
+    openN.hidden = true;
+    ledgerBtn.classList.toggle('has-open', false);
     paintStop(store);
     const lay = ui.layout;
     topoBtn.hidden = !store?.state || !lay || lay.hasWorkers;
