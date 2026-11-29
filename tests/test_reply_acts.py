@@ -228,3 +228,14 @@ def test_a_denied_turn_is_retried_once_with_the_adapters_nudge(lead, hub):
     assert r2['status'] == 'failed' and 'retry:denied' not in r2['signals']
     wait_for(lambda: runners_gone(sid), timeout=30)
     assert len([x for x in B.list_turns(B.sdir(sid)) if x.get('retry_of')]) == 2
+
+
+def test_a_reply_to_the_boards_own_note_goes_to_the_person(lead):
+    # a note the board itself posts to the lead (in its own voice) is something the person reads: the lead's answer
+    # lands in the person's conversation, not in a mailbox nobody reads
+    sid = lead
+    voice = B.act_policy(B.load_session(sid)).get('sender')
+    t = B.start_turn(sid, 'lead', text='heads up ' + directive(reply='seen it'), from_=voice)
+    reply = B.get_log(sid, t['reply_seq'] - 1)[0]
+    assert reply['to'] == ['you'] and reply['text'] == 'seen it'
+    assert B.get_state(sid)['board_voice'] == voice

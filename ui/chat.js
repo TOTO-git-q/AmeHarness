@@ -169,7 +169,9 @@ export function initChat(root, store, ui) {
   const stateOf = (e) => (S.states || boardStates()).get(e.seq) ?? e.state ?? null;
   const visible = (e) => {
     if (isProposal(e)) return false;
-    if (!STATEFUL.has(e.kind)) return e.from === HUMAN || (e.to || []).includes(HUMAN) || (e.to || []).includes('*');
+    // what answers the board's own notes is for the person too (the kernel now addresses those replies to the person)
+    const voice = store.state?.board_voice;
+    if (!STATEFUL.has(e.kind)) return e.from === HUMAN || (e.to || []).includes(HUMAN) || (e.to || []).includes('*') || (!!voice && (e.to || []).includes(voice));
     // an ask to you stays where it was asked; while open it carries its own answer field (see bubble)
     if (e.kind === 'ask' && (e.to || []).includes(HUMAN)) {
       const st = stateOf(e);

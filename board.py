@@ -3004,6 +3004,7 @@ def get_state(sid, reclaim=True) -> dict:
             'steps_head': steps_head(d), 'lenses_rev': lenses_scan(sid)[0],
             'markers': sorted(n for n, spec in specs.items() if spec.get('act') is not True),
             'act_markers': sorted(n for n, spec in specs.items() if spec.get('act') is True),
+            'board_voice': act_policy(sess).get('sender') or None,
             'words': board_words(sess),
             'transitions': {kind: {op: {'from': list(rule[0]), 'to': rule[1]} for op, rule in ops.items()}
                             for kind, ops in TRANSITIONS.items()}}
@@ -4437,6 +4438,8 @@ def _close_turn(sid, td, seat_id, status, rc, reply, usage, signals, error, live
     sess = load_session(sid)
     active = (sess.get('status') or 'active') != 'archived'
     to = list(t.get('reply_to') or [t.get('trigger_from') or HUMAN])
+    board_voice = act_policy(sess).get('sender')  # the board's own notes are read by the person: answer the person
+    to = list(dict.fromkeys(HUMAN if board_voice and x == board_voice else x for x in to))
     seat_ids = {s['id'] for s in load_seats(d)}
     hop = int(t.get('hop') or 0)
     relay_to = None
