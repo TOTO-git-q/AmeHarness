@@ -420,3 +420,9 @@ worktree 的去留跟着会话生命周期：**归档**原样保留；**永久�
 换 harness 时如果原档位新 harness 不提供：主控席位按 `lead_seat.access_prefer` 重新挑，其它席位用新 harness 的 `default_access`。
 
 **agy 的拒绝要看得见。** agy 的最终事件带非空 `denied_actions` 时，这一回合记为失败，错误信息写明被拒的操作；界面上显示成错误条，而不是一个被藏起来的空回复。发给人的回复如果什么内容都没有，界面显示一行灰字「这一轮没有输出」，点开是回合详情。
+
+### 8.15 状态的叫法和按钮是数据（2026-11-29）
+
+条目能发生什么是机制：`TRANSITIONS`（每种条目、每个操作从哪些状态到哪个状态），经 `/state.transitions` 给界面。状态叫什么、哪些操作做成按钮是策略：`kit/defaults.json` 的 `words`（会话可按条目种类覆盖），经 `/state.words` 给界面。`ui/words.js` 是唯一读这两样的地方：按钮只在 `transitions` 允许、且 `words.<种类>.ops.<操作>` 给了按钮（可再用 `on` 限定状态）时出现；同一个词的几种状态对人是一组。
+
+能直接派活的席位（`acting_seats`，默认主控）写的共识当场生效、写的决策当场记为已阅（同席位补一条 mark，日志可查、人可推翻）；早于这条规则的条目不追溯。worklog 多了 `ack`（open → acked）。
