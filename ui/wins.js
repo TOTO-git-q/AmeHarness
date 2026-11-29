@@ -639,6 +639,7 @@ function openPinsAndLedgerWin(store, ui, origin, opts, name) {
       h('div.ledger-rows', rows.map((x) => h(`div.lg-row.s-${x.state}${opts.seq === x.seq ? '.flash' : ''}`, { style: { '--seat': seatColor(x.from) } },
         h('span.b-bar'), h('div.lg-text', x.text),
         h('div.lg-acts',
+          x.state === 'acked' ? h('span.lg-st.acked', '已阅') : null,
           x.state !== 'pinned' ? h('button.bk.bk-pin', { disabled: store.archived, onclick: () => guard(store.api.mark({ re: x.seq, op: 'pin' })) }, h('span.mini-sticky.k'), '钉') : h('span.lg-st.pinned', '已钉'),
           x.state !== 'vetoed' ? h('button.bk.bk-veto', { disabled: store.archived, onclick: () => guard(store.api.mark({ re: x.seq, op: 'veto', run: true })) }, h('span.x'), '否') : h('span.lg-st.vetoed', h('span.x'), '已否'),
           h('button.ngo-btn.text', { onclick: () => ui.inspectJSON(`决策 › #${x.seq}`, x) }, '#' + x.seq))))),
@@ -652,7 +653,10 @@ function openPinsAndLedgerWin(store, ui, origin, opts, name) {
     const labels = [['pins', pinCount ? `共识 (${pinCount})` : '共识'], ['ledger', worklog.length ? `决策 (${openCount}/${worklog.length})` : '决策']];
     w._pinsTab = curTab;
     body.className = curTab === 'ledger' ? 'ledger' : 'pins-win';
-    fill(body, tabs(labels, curTab, (tab) => { curTab = tab; paint(); }), curTab === 'ledger' ? ledgerPane(worklog) : pinsPane(pins));
+    // the tabs (and the ledger's filters) stay put at the top; only the list under them scrolls
+    const pane = curTab === 'ledger' ? ledgerPane(worklog) : [pinsPane(pins)];
+    const head = h('div.note-head', tabs(labels, curTab, (tab) => { curTab = tab; paint(); }), curTab === 'ledger' ? pane[0] : null);
+    fill(body, head, curTab === 'ledger' ? pane[1] : pane[0]);
   }
   paint();
   if (opts.seq != null) body.querySelector('.lg-row.flash')?.scrollIntoView({ block: 'nearest' });
