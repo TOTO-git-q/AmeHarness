@@ -227,7 +227,16 @@ ipcMain.handle('hb:pickDir', async (e, opts) => {
 async function interactive() {
   Menu.setApplicationMenu(null);
   const win = makeWindow({ width: 1680, height: 1000, show: false });
-  if (!args.probe) win.once('ready-to-show', () => { win.show(); win.focus(); });
+  // Show the window as soon as it has something to show. Waiting on 'ready-to-show' alone left the app running with
+  // its window hidden for good (seen 2026-11-29, packaged and from source alike), so the first finished or failed
+  // load shows it too, and a timer is the last resort.
+  const reveal = () => { if (!win.isDestroyed() && !win.isVisible()) { win.show(); win.focus(); } };
+  if (!args.probe) {
+    win.once('ready-to-show', reveal);
+    win.webContents.once('did-finish-load', reveal);
+    win.webContents.once('did-fail-load', reveal);
+    setTimeout(reveal, 8000);
+  }
   const fail = (msg) => win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(
     `<body style="background:#fff8ff;color:#4d23cf;font:14px 'Microsoft YaHei UI';display:grid;place-items:center;height:100vh;margin:0"><pre style="white-space:pre-wrap;border:2px solid #e75252;padding:16px;max-width:620px">${msg.replace(/</g, '&lt;')}</pre></body>`));
   let base = await findLiveFacade();
@@ -453,6 +462,7 @@ app.on('second-instance', () => {
   const [win] = BrowserWindow.getAllWindows();
   if (!win) return;
   if (win.isMinimized()) win.restore();
+  if (!win.isVisible()) win.show();   // a second double-click must always bring a window up
   win.focus();
 });
 app.on('window-all-closed', () => { if (!HEADLESS) app.quit(); });

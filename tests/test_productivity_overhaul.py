@@ -555,3 +555,22 @@ def test_restore_keeps_later_roots_untracked_files_and_session_outputs(sess, pro
     assert external.exists() is False  # the turn recorded this file before restore
     B.restore(sid, 0)
     assert untracked.read_bytes() == b'keep untracked'
+
+
+def test_stream_does_not_repeat_text_sent_as_its_own_payload_after_a_thinking_block():
+    # What claude -p --include-partial-messages really sends: one assistant payload per finished block, each numbered
+    # from 0, while the stream numbered the text block 1 (the thinking block was 0). The reply must show once.
+    parser = B.make_parser({'parser': 'claude-stream'})
+
+    def stream(event, **data):
+        return {'type': 'stream_event', 'event': {'type': event, **data}}
+
+    events = [stream('message_start'),
+              stream('content_block_delta', index=0, delta={'type': 'thinking_delta', 'thinking': 'plan'}),
+              stream('content_block_stop', index=0), assistant(('thinking', 'plan')),
+              stream('content_block_delta', index=1, delta={'type': 'text_delta', 'text': 'Look first '}),
+              stream('content_block_delta', index=1, delta={'type': 'text_delta', 'text': '(read only).'}),
+              stream('content_block_stop', index=1), assistant(('text', 'Look first (read only).'))]
+    texts = [item for event in events for item in parser.feed(event) if item[0] in ('text', 'thinking')]
+    assert texts == [('thinking', 'plan', {'delta': True}), ('text', 'Look first ', {'delta': True}),
+                     ('text', '(read only).', {'delta': True})]

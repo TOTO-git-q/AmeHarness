@@ -1381,7 +1381,18 @@ class MessageStream(_JsonParser):
     def __init__(self, ad=None):
         self.tools = {}
         self.file_tools = set((ad or {}).get('file_tools') or [])
-        self._streamed_blocks = set()
+        self._streamed = {}   # (stream index, kind) -> text streamed so far for that block of the current message
+
+    def _take_streamed(self, kind, text):
+        """True when this block of an assistant payload was already shown as deltas. Matched by kind and text, not
+        by index: the CLI sends each finished block as its own payload numbered from 0, while the stream numbers the
+        blocks within the whole message (a thinking block first puts the text at 1), so index matching repeated the
+        whole reply in the live view."""
+        for k in [k for k in self._streamed if k[1] == kind]:
+            if self._streamed[k].strip() == (text or '').strip():
+                del self._streamed[k]
+                return True
+        return False
 
     def feed(self, ev):
         t, out = ev.get('type'), []
@@ -1395,7 +1406,7 @@ class MessageStream(_JsonParser):
             event = body.get('type')
             block, kind = {}, None
             if event == 'message_start':
-                self._streamed_blocks.clear()
+                self._streamed.clear()
             elif event == 'content_block_start':
                 block = body.get('content_block') or {}
                 kind = block.get('type')
@@ -1403,25 +1414,25 @@ class MessageStream(_JsonParser):
                 delta = body.get('delta') or {}
                 if delta.get('type') in ('text_delta', 'thinking_delta'):
                     block, kind = delta, delta['type'].removesuffix('_delta')
-            # A block stop leaves the index recorded until the assistant payload arrives.
+            # A block stop leaves the streamed text recorded until the assistant payload for it arrives.
             if kind in ('text', 'thinking') and block.get(kind):
                 out.append((kind, block[kind], {'delta': True}))
-                self._streamed_blocks.add((body.get('index'), kind))
+                key = (body.get('index'), kind)
+                self._streamed[key] = self._streamed.get(key, '') + block[kind]
         elif t == 'assistant':
             msg = ev.get('message') or {}
-            for index, b in enumerate(msg.get('content') or []):
+            for b in msg.get('content') or []:
                 bt = b.get('type')
                 if bt in ('text', 'thinking'):
-                    if (index, bt) not in self._streamed_blocks and (None, bt) not in self._streamed_blocks:
+                    if not self._take_streamed(bt, b.get(bt, '')):
                         out.append((bt, b.get(bt, ''), {}))
-                    self._streamed_blocks.discard((None, bt))  # indexless deltas match the first block of their kind
                 elif bt == 'tool_use':
                     name, inp = b.get('name', ''), b.get('input') or {}
                     target = inp.get('file_path') or inp.get('notebook_path') or ''
                     detail = target or inp.get('command') or inp.get('pattern') or inp.get('path') or ''
                     self.tools[b.get('id')] = (name, target)
                     out.append(('tool', f'{name} {detail}'.strip(), {'tool': name, 'id': b.get('id')}))
-            self._streamed_blocks.clear()
+            self._streamed.clear()
             u = msg.get('usage')
             if isinstance(u, dict):
                 out.append(('usage', '', self._usage(u, 'call')))
@@ -1436,7 +1447,7 @@ class MessageStream(_JsonParser):
                     if name in self.file_tools and target and not err:
                         out.append(('file', target, {'tool': name}))
         elif t == 'result':
-            self._streamed_blocks.clear()
+            self._streamed.clear()
             if ev.get('subtype') == 'success':
                 out.append(('final', ev.get('result') or '', {}))
             if ev.get('is_error') or ev.get('subtype') != 'success':
