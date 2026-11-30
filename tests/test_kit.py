@@ -148,8 +148,13 @@ def test_audit_catches_planted_policy():
 
 def test_adapters_carry_safe_mode_and_fork():
     ad = json.loads((ROOT / 'kit' / 'adapters.json').read_text(encoding='utf-8'))
-    for mode in ('new', 'resume', 'fork'):
-        assert '--safe-mode' in ad['claude'][mode]
+    # every Claude tier starts without the person's own setup except "max" (full power, 2026-12-01); same for Codex
+    for tier, spec in ad['claude']['access'].items():
+        assert ('--safe-mode' in spec['args']) == (tier != 'max'), tier
+    for tier, spec in ad['codex']['access'].items():
+        assert ('--ignore-user-config' in spec['args']) == (tier != 'max'), tier
+    for name in ('claude', 'codex', 'agy'):
+        assert set(ad[name]['access']) == set(ad[name]['access_meta']), name
     assert ad['claude']['fork'][-4:] == ['--resume', '{handle}', '--fork-session', '--session-id', '{new_handle}'][1:] \
         or '--fork-session' in ad['claude']['fork']
     assert ['-i', '{image}'] in ad['codex']['new'] and ['-i', '{image}'] in ad['codex']['resume']

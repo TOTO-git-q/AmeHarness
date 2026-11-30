@@ -20,24 +20,26 @@
       ["claude.exe"],
       ["claude"]
     ],
-    "new": ["-p", "--safe-mode", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+    "new": ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
             ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
             "{access_args}", "{extra_args}",
             "--session-id", "{new_handle}"],
-    "resume": ["-p", "--safe-mode", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+    "resume": ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
                "{access_args}", "{extra_args}",
                "--resume", "{handle}", "--fork-session", "--session-id", "{new_handle}"],
-    "fork": ["-p", "--safe-mode", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+    "fork": ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
              ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
              "{access_args}", "{extra_args}",
              "--resume", "{handle}", "--fork-session", "--session-id", "{new_handle}"],
     "access": {
-      "read": {"args": ["--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", "Read,Glob,Grep"], "lock": "shared"},
-      "coord": {"args": ["--permission-mode", "dontAsk", "--permission-prompts", "none", "--allowedTools", "Read,Glob,Grep,Bash,PowerShell"], "lock": "shared"},
-      "write": {"args": ["--permission-mode", "acceptEdits", "--permission-prompts", "none",
-                         "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash,PowerShell"]},
-      "full": {"args": ["--permission-mode", "bypassPermissions", "--permission-prompts", "none"]}
+      "read": {"args": ["--safe-mode", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", "Read,Glob,Grep,WebSearch,WebFetch",
+                        "--allowedTools", "Read,Glob,Grep,WebSearch,WebFetch"], "lock": "shared"},
+      "coord": {"args": ["--safe-mode", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--allowedTools", "Read,Glob,Grep,Bash,PowerShell,WebSearch,WebFetch"], "lock": "shared"},
+      "write": {"args": ["--safe-mode", "--permission-mode", "acceptEdits", "--permission-prompts", "none",
+                         "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash,PowerShell,WebSearch,WebFetch"]},
+      "full": {"args": ["--safe-mode", "--permission-mode", "bypassPermissions", "--permission-prompts", "none"]},
+      "max": {"args": ["--permission-mode", "bypassPermissions", "--permission-prompts", "none"]}
     },
     "clear_env": ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT"],
     "file_tools": ["Edit", "Write", "MultiEdit", "NotebookEdit"],
@@ -69,7 +71,8 @@
       "read": {"label": "只读审阅", "desc": "仅浏览代码与文件，不改工程，不占写锁", "lock": "shared"},
       "coord": {"label": "主控编排", "desc": "只读源码 + 可调用黑板 CLI 派活，不占写锁", "lock": "shared", "prompt": "hb 命令可以在你的 shell 里直接跑；也可以写成回复里单独一行的 `[hb] …` 或一个 ```hb 代码块，黑板会在这一轮结束后替你执行，效果相同。"},
       "write": {"label": "读写施工", "desc": "可读写工程文件与运行命令（自动占写锁）"},
-      "full": {"label": "完全放权", "desc": "跳过工具权限确认（自动占写锁）"}
+      "full": {"label": "完全放权", "desc": "跳过工具权限确认（自动占写锁）"},
+      "max": {"label": "满血", "desc": "带上你自己的全部配置（CLAUDE.md、技能、插件、MCP、钩子），跳过工具权限确认（自动占写锁）"}
     },
     "ctx_window": 200000,
     "cache_ttl_sec": 3600,
@@ -82,18 +85,19 @@
       ["codex"]
     ],
     "new": ["exec", ["-m", "{model}"], ["-c", "model_reasoning_effort={effort}"],
-            "-c", "approval_policy=never", "--ignore-user-config", "-c", "windows.sandbox=unelevated",
+            "-c", "approval_policy=never", "-c", "windows.sandbox=unelevated",
             "-s", "{sandbox}", "-C", "{cwd}", ["--add-dir", "{add_dir}"], ["-i", "{image}"],
             "--skip-git-repo-check", "--json", "{access_args}", ["--output-schema", "{receipt_schema}"], "{extra_args}", "-"],
     "resume": ["exec", "resume", "{handle}", ["-m", "{model}"], ["-c", "model_reasoning_effort={effort}"],
-               "-c", "approval_policy=never", "--ignore-user-config", "-c", "windows.sandbox=unelevated",
+               "-c", "approval_policy=never", "-c", "windows.sandbox=unelevated",
                "-c", "sandbox_mode={sandbox}", ["-c", "sandbox_workspace_write.writable_roots={add_dirs_json}"], ["-i", "{image}"],
                "--skip-git-repo-check", "--json", "{access_args}", ["--output-schema", "{receipt_schema}"], "{extra_args}", "-"],
     "access": {
-      "read": {"vars": {"sandbox": "read-only"}, "lock": "shared"},
-      "coord": {"vars": {"sandbox": "read-only"}, "lock": "shared"},
-      "write": {"vars": {"sandbox": "workspace-write"}},
-      "full": {"vars": {"sandbox": "danger-full-access"}}
+      "read": {"vars": {"sandbox": "read-only"}, "args": ["--ignore-user-config"], "lock": "shared"},
+      "coord": {"vars": {"sandbox": "read-only"}, "args": ["--ignore-user-config"], "lock": "shared"},
+      "write": {"vars": {"sandbox": "workspace-write"}, "args": ["--ignore-user-config"]},
+      "full": {"vars": {"sandbox": "danger-full-access"}, "args": ["--ignore-user-config"]},
+      "max": {"vars": {"sandbox": "danger-full-access"}, "args": []}
     },
     "clear_env": [],
     "handle": "stream",
@@ -125,7 +129,8 @@
       "read": {"label": "只读审阅", "desc": "read-only 沙盒，仅查代码不改文件，不占写锁", "lock": "shared"},
       "coord": {"label": "协调", "desc": "只读沙盒；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "你的沙盒是只读的，hb 命令写不进黑板。建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
       "write": {"label": "读写施工", "desc": "workspace-write 沙盒，可修改工作区与输出目录"},
-      "full": {"label": "完全放权", "desc": "danger-full-access 无沙盒限制"}
+      "full": {"label": "完全放权", "desc": "danger-full-access 无沙盒限制"},
+      "max": {"label": "满血", "desc": "带上 ~/.codex 里你自己的配置（MCP、插件、生图），无沙盒限制（自动占写锁）"}
     },
     "ctx_window": 400000,
     "cache_ttl_sec": 300,
@@ -147,7 +152,8 @@
       "read": {"args": ["--mode", "plan"], "lock": "shared"},
       "coord": {"args": ["--mode", "plan"], "lock": "shared"},
       "write": {"args": [], "writes": true},
-      "full": {"args": ["--dangerously-skip-permissions"]}
+      "full": {"args": ["--dangerously-skip-permissions"]},
+      "max": {"args": ["--dangerously-skip-permissions"]}
     },
     "stdin_json": {"event": "user", "message": {"content": "{prompt}"}},
     "live_input": true,
@@ -171,7 +177,8 @@
       "read": {"label": "只读审阅", "desc": "plan 模式，仅规划与阅读，不占写锁", "lock": "shared"},
       "coord": {"label": "协调", "desc": "只读工程文件；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "这个席位跑不了任何命令：一跑命令，整轮就作废、没有输出。读文件用你的读文件工具；建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
       "write": {"label": "读写施工", "desc": "按你在 agy 里设的权限预设执行（能改文件、能跑命令）"},
-      "full": {"label": "完全放权", "desc": "跳过所有工具权限确认"}
+      "full": {"label": "完全放权", "desc": "跳过所有工具权限确认"},
+      "max": {"label": "满血", "desc": "用你在 agy 里的全部配置，跳过所有工具权限确认（自动占写锁）"}
     },
     "efforts": [],
     "ctx_window": 1000000,
