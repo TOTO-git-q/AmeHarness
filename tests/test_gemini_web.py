@@ -48,6 +48,7 @@ class FakePage:
         self.switched = []
         self.dup = self.dup_after = 1  # copies of the conversation on the page, before and after sending
         self.thinking = ''  # Task mode's step titles under the reply
+        self.cut_at, self.saved = 0, None  # BrowserOS read truncation
 
     @property
     def answer(self):
@@ -97,7 +98,12 @@ class FakePage:
                     self.polls_after = 0
             return 'ok'
         if name == 'read':
-            return WRAP.format(self.read_prefix + self.answer)
+            full = self.read_prefix + self.answer
+            if self.cut_at and len(full) > self.cut_at:  # what BrowserOS does with a long read
+                self.saved.write_text(full, encoding='utf-8')
+                return WRAP.format(full[:self.cut_at] + f'\n\nContent truncated at {self.cut_at} chars. '
+                                   f'Full content ({len(full)} chars) saved to: {self.saved}')
+            return WRAP.format(full)
         if name == 'evaluate':
             code = args['code']
             if 'const C =' in code and 'return {host' in code:
@@ -394,6 +400,19 @@ def test_the_workspace_goes_to_the_cloud_machine_as_a_zip_without_data_tables(tm
         srv.shutdown()
     assert rc == 0 and page.uploads == [['workspace.zip']]
     assert page.messages[0].startswith('【云端工作区】') and page.messages[0].endswith('跑一下测试')
+
+
+def test_a_long_reply_is_read_whole_from_the_file_browseros_keeps(tmp_path):
+    # BrowserOS cut a 5077-character reply at 5000: the end of its ```hb block was lost and the dispatch never ran
+    tail = '\n```hb\nrun --seat sol\n做 T2。\n```'
+    page = FakePage(answer='长' * 6000 + tail, read_prefix='')
+    page.cut_at, page.saved = 5000, tmp_path / 'read-full.md'
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '你好', '--no-tools')
+    finally:
+        srv.shutdown()
+    assert rc == 0 and out[-1]['result']['response'].endswith('做 T2。\n```')
 
 
 def test_tools_can_be_switched_off_per_seat():

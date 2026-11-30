@@ -506,8 +506,20 @@ def final_markdown(b, page, seen=None):
                ' n.nodeValue.split("\\n").forEach((p, i) => { if (i) f.append(document.createElement("br")); f.append(p); });'
                ' n.replaceWith(f); }'
                'el.setAttribute("data-hb-read", "1"); return true;')
-    md = MARKERS.sub('', b.call('read', {'page': page, 'format': 'markdown', 'selector': '[data-hb-read="1"]'})).strip()
+    raw = b.call('read', {'page': page, 'format': 'markdown', 'selector': '[data-hb-read="1"]'})
+    # BrowserOS cuts a read at 5000 characters and keeps the whole text in a local file it names (2026-11-30: a
+    # 5077-character reply lost the end of its ```hb block, and the dispatch in it silently never ran)
+    cut = TRUNCATED_RX.search(raw)
+    if cut:
+        full = Path(cut.group(2).strip())
+        if not full.is_file():
+            raise RuntimeError(f'回答只读到前一部分（共 {cut.group(1)} 字），全文文件找不到：{full}')
+        raw = full.read_text(encoding='utf-8', errors='replace')
+    md = MARKERS.sub('', TRUNCATED_RX.sub('', raw)).strip()
     return tidy(md)
+
+
+TRUNCATED_RX = re.compile(r'Content truncated at \d+ chars\. Full content \((\d+) chars\) saved to: *(\S[^\r\n]*)')
 
 
 def answer(b, page, before, handle):
