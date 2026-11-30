@@ -176,6 +176,7 @@ return {host: location.host, convo: m ? m[1] : null, editor: !!editor,
         task_end: !!(last && C.task_end && last.querySelector(C.task_end)),
         footer: last ? last.querySelectorAll('button').length : 0,
         text: textEl ? textEl.innerText : '',
+        thinking: last && C.thinking && last.querySelector(C.thinking) ? last.querySelector(C.thinking).innerText : '',
         links: [...document.querySelectorAll('a[href*="/app/"]')].slice(0, 30).map(a => a.getAttribute('href'))};
 '''
 
@@ -449,6 +450,10 @@ def answer(b, page, before, handle):
     poll, need = float(CFG.get('poll_sec', 2)), int(CFG.get('stable_polls', 2))
     end = time.time() + float(CFG.get('answer_timeout_sec', 1800))
     shown, last_len, stable = '', -1, 0
+    labels = {str(x).strip().lower() for x in CFG.get('code_labels') or []}
+    th = CFG.get('thinking_steps') or {}
+    skip = re.compile(th['skip_rx'], re.I) if th.get('skip_rx') else None
+    seen_steps = set()
     while time.time() < end:
         time.sleep(poll)
         b.pump(page)
@@ -463,7 +468,18 @@ def answer(b, page, before, handle):
             handle.update(sent=True, id=s['convo'])
         if not s.get('fresh') if before.get('ids') is not None else s['responses'] <= before['responses']:
             continue
-        text = s['text'] or ''
+        # Task mode thinks for tens of seconds before it writes: its step titles go to the live feed as they appear,
+        # like tool calls, so the bubble is not still all that time (2026-11-30)
+        for line in (s.get('thinking') or '').split('\n'):
+            line = line.strip()
+            if line and line not in seen_steps and not (skip and skip.search(line)):
+                seen_steps.add(line)
+                label = str(th.get('label') or '{text}').format(text=line[:int(th.get('chars', 60))])
+                for st in ('ACTIVE', 'DONE'):
+                    emit({'event': 'step_update', 'step_update': {'step_index': 200 + len(seen_steps), 'step_type': label,
+                                                                  'state': st}})
+        # the page's text has a code block's language on a line of its own ("Code snippet"): not part of the answer
+        text = '\n'.join(x for x in (s['text'] or '').split('\n') if x.strip().lower() not in labels)
         if text.startswith(shown) and len(text) > len(shown):
             emit({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'ACTIVE',
                                                           'text_delta': text[len(shown):]}})

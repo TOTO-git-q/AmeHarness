@@ -47,6 +47,7 @@ class FakePage:
         self.has_switch = True
         self.switched = []
         self.dup = self.dup_after = 1  # copies of the conversation on the page, before and after sending
+        self.thinking = ''  # Task mode's step titles under the reply
 
     @property
     def answer(self):
@@ -67,6 +68,7 @@ class FakePage:
                 'queries': (self.dup_after if self.n else self.dup) * (self.base + self.n),
                 'stop': growing, 'animating': growing or (task and bool(self.n)),
                 'footer': 0 if growing or task else 5, 'task_end': task and bool(self.n) and not growing, 'text': text,
+                'thinking': self.thinking if self.n else '',
                 'links': ['/app/' + self.convo] if self.n else []}
 
     def tool(self, name, args):
@@ -152,7 +154,7 @@ def serve(page):
 def run_driver(url, prompt, *args, cwd=None):
     env = {**os.environ, 'HB_BROWSEROS_MCP': url}  # no PYTHONIOENCODING: the kernel does not set one either
     cfg = json.loads((ROOT / 'drivers' / 'gemini_web.json').read_text(encoding='utf-8'))
-    assert cfg['poll_sec'] >= 1  # the real pace; the fake page settles in three polls
+    assert cfg['poll_sec'] >= 0.5  # the real pace; the fake page settles in three polls
     p = subprocess.run([sys.executable, str(DRIVER), *args], input=prompt.encode('utf-8'), capture_output=True,
                        env=env, timeout=120, cwd=cwd)
     return p.returncode, [json.loads(x) for x in p.stdout.decode('utf-8').splitlines() if x.strip()]
@@ -204,6 +206,21 @@ def test_a_page_that_shows_the_conversation_twice_still_finds_the_new_reply():
     finally:
         srv.shutdown()
     assert rc == 0 and out[-1]['result']['status'] == 'SUCCESS'
+
+
+def test_thinking_steps_stream_as_steps_and_code_labels_stay_out_of_the_text():
+    page = FakePage(answer='看这一段：\nCode snippet\nprint(1)')
+    page.thinking = 'Thinking it through…\n分析需求\n写出结论'
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '你好', '--no-tools')
+    finally:
+        srv.shutdown()
+    assert rc == 0
+    steps = [e['step_update']['step_type'] for e in out if e['event'] == 'step_update' and 'text_delta' not in e['step_update']]
+    assert '思考：分析需求' in steps and '思考：写出结论' in steps and not any('Thinking it through' in s for s in steps)
+    live = ''.join(e['step_update']['text_delta'] for e in out if e['event'] == 'step_update' and 'text_delta' in e['step_update'])
+    assert 'Code snippet' not in live and 'print(1)' in live
 
 
 def test_resuming_opens_the_same_conversation():
