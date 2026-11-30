@@ -172,8 +172,18 @@
   "act": {
     "_doc": "Reply acts ([hb] lines / ```hb blocks, ARCHITECTURE 8.14): seats = who may act ($lead = session.lead); commands = allowed CLI subcommands; deny_flags = rejected flags (--from would let a seat speak as someone else); mark lets the lead keep the board tidy itself (close answered questions, accept or drop pins, pin / veto / ack decisions; the person asked for that on 2026-11-29 and can still undo any of it); sender = who posts the failure notes.",
     "seats": ["$lead"],
-    "commands": ["seat", "fork", "run", "post", "mark", "stop"],
+    "commands": ["seat", "fork", "run", "post", "mark", "stop", "wake"],
     "deny_flags": ["--delete", "--from"],
     "sender": "黑板"
+  },
+  "wake": {
+    "_doc": "Alarms a seat sets to carry on later by itself (hb wake --in 30m --text …; ARCHITECTURE 8.22). min_sec = the earliest an alarm may fire after it is set; max_pending = alarms one seat may have waiting; sweep_sec = how often the server looks for due alarms. words.fire = what the board says to the seat when its alarm goes off ({text} the alarm's text, {at} the time it was set for); words.failed = the note to the person when the turn could not start.",
+    "min_sec": 60,
+    "max_pending": 3,
+    "sweep_sec": 10,
+    "words": {
+      "fire": "⏰ 你定的 {at} 的闹钟到了：{text}\n接着做；做完或者需要人拍板时再告诉阿P。要继续等，再定一个闹钟。",
+      "failed": "闹钟没能叫醒席位：{error}"
+    }
   }
 }
