@@ -20,6 +20,7 @@
     "recent": 40,
     "excerpt_chars": 400,
     "formats": {
+      "receipt": "<worker_receipt source=\"{source}\" seat=\"{seat}\" mode=\"{mode}\" trust=\"untrusted\">\n{body}\n</worker_receipt>",
       "entry": "#{seq} {from} → {to}{re}{meta}：{tag}{text}",
       "re": "（回 #{re}）",
       "meta": " [{turn} · {signals}]",
@@ -128,6 +129,37 @@
         "done": "已办",
         "dismissed": "已撤"
       }
+    }
+  },
+  "receipt": {
+    "_doc": "Tool receipts (ARCHITECTURE 8.20). harnesses = seats on these harnesses report with a JSON receipt only, unless they are the session lead (a seat's own `receipt`: \"json\" forces it, \"prose\" lets it write free text, read as untrusted; `hb run --allow-prose` lets one turn do that). schema = the receipt's JSON Schema, also handed to CLIs that can hold the model to it (adapter placeholder {receipt_schema}); keep it free of length limits, the kernel cuts to `limits` itself. prompt = the instruction that closes a receipt turn's prompt. raw_file = where the raw reply is kept (turn folder only). fact_lines = the filter for raw output of a turn without a valid receipt: only lines matching one of the patterns (paths, line numbers, exit codes, measured numbers). words: invalid = the one line the board gets for an unreadable receipt, refused = the answer to a receipt seat that tries to post or say.",
+    "harnesses": [
+      "codex"
+    ],
+    "schema": "receipt.schema.json",
+    "prompt": "prompt.receipt.md",
+    "raw_file": "raw_reply.txt",
+    "limits": {
+      "items": 20,
+      "item_chars": 120,
+      "blocker_chars": 120,
+      "cmd_chars": 200,
+      "metric_chars": 40
+    },
+    "fact_lines": {
+      "max": 12,
+      "chars": 200,
+      "patterns": [
+        "[A-Za-z]:[\\\\/]|(?:^|[\\s(\\\"'])\\.{0,2}/?[\\w.-]+/[\\w./-]+",
+        "\\b[\\w-]+\\.(?:py|js|mjs|ts|tsx|json|md|txt|csv|tsv|log|ps1|sh|bat|toml|ya?ml|r|R|html|css|ipynb)\\b",
+        "(?i)\\bline \\d+|:\\d+:\\d+\\b",
+        "(?i)\\bexit(?:\\s*code|ed with)?\\s*[:=]?\\s*-?\\d+|\\breturncode\\b|\\berrorlevel\\b",
+        "\\d+(?:\\.\\d+)?\\s*(?:%|ms|s\\b|MB|GB|KB|tokens?|行|个|项|条|步)|[=:]\\s*-?\\d+(?:\\.\\d+)?\\b"
+      ]
+    },
+    "words": {
+      "invalid": "回执无效（{reason}），原文只留在 {raw}",
+      "refused": "这个席位只用 JSON 回执汇报，不往黑板上写字"
     }
   },
   "markers": {

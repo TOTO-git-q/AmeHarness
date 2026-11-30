@@ -408,7 +408,8 @@ class Handler(BaseHTTPRequestHandler):
                 if act == 'run':
                     t = B.start_turn(sid, seat, text=b.get('text'), model=b.get('model'), effort=b.get('effort'),
                                      fresh=bool(b.get('fresh')), refs=b.get('refs'), detach=True,
-                                     timeout=b.get('timeout_sec'), re_=b.get('re'))
+                                     timeout=b.get('timeout_sec'), re_=b.get('re'),
+                                     allow_prose=bool(b.get('allow_prose')))
                     return J({'ok': True, **t, 'turn': None} if t.get('queued') else {'ok': True, 'turn': t})
                 if act == 'fork':
                     return J({'ok': True, 'seat': B.fork_seat(sid, seat, b)})

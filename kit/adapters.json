@@ -84,11 +84,11 @@
     "new": ["exec", ["-m", "{model}"], ["-c", "model_reasoning_effort={effort}"],
             "-c", "approval_policy=never", "--ignore-user-config", "-c", "windows.sandbox=unelevated",
             "-s", "{sandbox}", "-C", "{cwd}", ["--add-dir", "{add_dir}"], ["-i", "{image}"],
-            "--skip-git-repo-check", "--json", "{access_args}", "{extra_args}", "-"],
+            "--skip-git-repo-check", "--json", "{access_args}", ["--output-schema", "{receipt_schema}"], "{extra_args}", "-"],
     "resume": ["exec", "resume", "{handle}", ["-m", "{model}"], ["-c", "model_reasoning_effort={effort}"],
                "-c", "approval_policy=never", "--ignore-user-config", "-c", "windows.sandbox=unelevated",
                "-c", "sandbox_mode={sandbox}", ["-c", "sandbox_workspace_write.writable_roots={add_dirs_json}"], ["-i", "{image}"],
-               "--skip-git-repo-check", "--json", "{access_args}", "{extra_args}", "-"],
+               "--skip-git-repo-check", "--json", "{access_args}", ["--output-schema", "{receipt_schema}"], "{extra_args}", "-"],
     "access": {
       "read": {"vars": {"sandbox": "read-only"}, "lock": "shared"},
       "coord": {"vars": {"sandbox": "read-only"}, "lock": "shared"},

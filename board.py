@@ -1726,6 +1726,200 @@ def marker_entry(name, body, seat, to, reply_seq, specs=None) -> dict:
 
 
 # ----------------------------------------------------------------------------------------------------------------------
+# tool receipts (ARCHITECTURE 8.20): an executing seat (the harnesses the data lists, never the lead) reports with a JSON receipt
+# only. Its own words, thinking and logs stay in the turn folder; the board gets the receipt, checked against the
+# schema, with the file list taken from the kernel's own snapshots and claimed artefacts checked on disk. Other seats
+# read it inside an untrusted wrapper. Which seats, the schema, the limits, the wording: data (defaults `receipt`).
+
+def receipt_policy() -> dict:
+    p = dflt('receipt', fallback={})
+    return p if isinstance(p, dict) else {}
+
+
+def receipt_mode(sess, seat, allow_prose=False):
+    """'json' (receipt only), 'prose' (free text, marked untrusted) or None (an ordinary seat).
+    seat.receipt: 'json' | 'prose' | absent = the policy (its harness is listed and it is not the lead)."""
+    want = (seat or {}).get('receipt')
+    if want == 'prose':
+        return 'prose'
+    on = want == 'json' or (want is None and (seat or {}).get('harness') in (receipt_policy().get('harnesses') or [])
+                            and (seat or {}).get('id') != (sess or {}).get('lead'))
+    if not on:
+        return None
+    return 'prose' if allow_prose else 'json'
+
+
+def receipt_schema_file():
+    name = receipt_policy().get('schema') or 'receipt.schema.json'
+    for p in (hub() / name, ROOT / 'kit' / name):
+        if p.is_file():
+            return p
+    return None
+
+
+def _schema_error(v, s, where='$'):
+    """The first way `v` breaks the JSON Schema subset receipts use (type, enum, required, properties,
+    additionalProperties false, items), or None."""
+    kinds = s.get('type')
+    if kinds is not None:
+        kinds = kinds if isinstance(kinds, list) else [kinds]
+        ok = {'string': lambda x: isinstance(x, str), 'boolean': lambda x: isinstance(x, bool),
+              'integer': lambda x: isinstance(x, int) and not isinstance(x, bool),
+              'number': lambda x: isinstance(x, (int, float)) and not isinstance(x, bool),
+              'object': lambda x: isinstance(x, dict), 'array': lambda x: isinstance(x, list),
+              'null': lambda x: x is None}
+        if not any(ok.get(k, lambda x: False)(v) for k in kinds):
+            return f'{where}: not {"/".join(kinds)}'
+    if 'enum' in s and v not in s['enum']:
+        return f'{where}: not one of {s["enum"]}'
+    if isinstance(v, dict):
+        props = s.get('properties') or {}
+        for k in s.get('required') or []:
+            if k not in v:
+                return f'{where}.{k}: missing'
+        if s.get('additionalProperties') is False:
+            extra = sorted(set(v) - set(props))
+            if extra:
+                return f'{where}: fields not allowed: {", ".join(extra)}'
+        for k, sub in props.items():
+            if k in v:
+                err = _schema_error(v[k], sub, f'{where}.{k}')
+                if err:
+                    return err
+    if isinstance(v, list) and isinstance(s.get('items'), dict):
+        for i, x in enumerate(v):
+            err = _schema_error(x, s['items'], f'{where}[{i}]')
+            if err:
+                return err
+    return None
+
+
+def parse_receipt(text, schema):
+    """(receipt dict, None) or (None, why). The reply may be bare JSON or one fenced block; nothing else is read."""
+    s = str(text or '').strip()
+    if not s:
+        return None, 'empty'
+    m = re.fullmatch(r'```(?:json)?\s*\n(.*)\n```', s, re.S)
+    if m:
+        s = m.group(1).strip()
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return None, 'not_json'
+    if not isinstance(obj, dict):
+        return None, 'not_an_object'
+    err = _schema_error(obj, schema or {})
+    return (None, f'schema: {err}') if err else (obj, None)
+
+
+def turn_files(d: Path, tid, cwd) -> list:
+    """What this turn really changed, from the kernel's own snapshot steps (never from what the seat says)."""
+    seen = {}
+    for s in load_steps(d):
+        if s.get('turn') != tid:
+            continue
+        for f in s.get('files') or []:
+            p = norm_path(f.get('path') or '')
+            rel = os.path.relpath(p, cwd).replace(os.sep, '/') if cwd and under(p, cwd) else p
+            seen[rel] = f.get('change') or '?'
+    return [{'path': p, 'change': c} for p, c in sorted(seen.items())]
+
+
+def reconcile_receipt(rec, changed, cwd, limits) -> dict:
+    """Hard limits (cut here, never left to the model), the file list from the kernel, artefacts that exist."""
+    lim = {'items': 20, 'item_chars': 120, 'blocker_chars': 120, 'cmd_chars': 200, 'metric_chars': 40, **(limits or {})}
+    cut = []
+
+    def short(x, n, field):
+        x = str(x)
+        if len(x) > n:
+            cut.append(field)
+            return x[: max(0, n - 1)] + '…'
+        return x
+
+    def few(xs, field):
+        xs = list(xs or [])
+        if len(xs) > lim['items']:
+            cut.append(field)
+        return xs[: lim['items']]
+    out = {'status': rec['status'],
+           'completed': [short(x, lim['item_chars'], 'completed') for x in few(rec.get('completed'), 'completed')],
+           'artifacts': [], 'files_changed': changed,
+           'metrics': [{'name': short(m['name'], lim['metric_chars'], 'metrics'),
+                        'value': short(m['value'], lim['metric_chars'], 'metrics') if isinstance(m['value'], str)
+                        else m['value']} for m in few(rec.get('metrics'), 'metrics')],
+           'commands': [{'cmd': short(c['cmd'], lim['cmd_chars'], 'commands'), 'exit_code': c.get('exit_code')}
+                        for c in few(rec.get('commands'), 'commands')],
+           'blocker': short(rec.get('blocker') or '', lim['blocker_chars'], 'blocker') if rec['status'] != 'done' else ''}
+    missing = []
+    for a in few(rec.get('artifacts'), 'artifacts'):
+        a = str(a)
+        p = a if os.path.isabs(a) or not cwd else os.path.join(cwd, a)
+        (out['artifacts'] if os.path.exists(p) else missing).append(a)
+    if missing:
+        out['missing'] = missing
+    if cut:
+        out['truncated'] = sorted(set(cut))
+    return out
+
+
+def fact_lines(text, pol=None) -> list:
+    """The filter for raw output that has to reach the board after all (a turn without a valid receipt): only lines
+    that carry a path, a line number, an exit code or a measured number, each cut short; patterns are data."""
+    fl = (pol or receipt_policy()).get('fact_lines') or {}
+    pats = [re.compile(p) for p in fl.get('patterns') or []]
+    out = []
+    for line in str(text or '').splitlines():
+        line = line.strip().strip('`').strip()
+        if line and any(p.search(line) for p in pats) and line not in out:
+            out.append(clip(line, int(fl.get('chars') or 200)))
+        if len(out) >= int(fl.get('max') or 12):
+            break
+    return out
+
+
+def receipt_close(d: Path, td: Path, t: dict, status, reply, cwd):
+    """(entry text, entry data) for a receipt turn's reply. The raw reply is kept in the turn folder only."""
+    pol = receipt_policy()
+    mode = t.get('receipt')
+    raw_name = str(pol.get('raw_file') or 'raw_reply.txt')
+    reply = str(reply or '')
+    if reply:
+        (td / raw_name).write_bytes(reply.encode('utf-8'))
+    base = {'receipt_mode': mode, 'harness': t.get('harness')}
+    if mode == 'prose':
+        return reply, {**base, 'untrusted': True}
+    changed = turn_files(d, t['id'], cwd)
+    schema_p = receipt_schema_file()
+    schema = read_json(schema_p, {}) if schema_p else {}
+    rec, why = parse_receipt(reply, schema)
+    if rec is not None:
+        rec = reconcile_receipt(rec, changed, cwd, pol.get('limits'))
+        return '```json\n' + json.dumps(rec, ensure_ascii=False, indent=1) + '\n```', {**base, 'receipt': rec}
+    raw_rel = f'turns/{t["id"]}/{raw_name}'
+    words = pol.get('words') or {}
+    if status == 'done':
+        facts = fact_lines(reply, pol)
+        line = str(words.get('invalid') or '{reason}').format_map(_Blank({'reason': why, 'raw': raw_rel}))
+        return line, {**base, 'receipt': {'status': 'invalid_receipt', 'reason': why, 'files_changed': changed,
+                                          **({'facts': facts} if facts else {})}}
+    # the turn itself failed / timed out / was stopped without a receipt: the usual error stays, facts come along
+    try:
+        tail = (td / 'stderr.log').read_bytes()[-4000:].decode('utf-8', 'replace')
+    except OSError:
+        tail = ''
+    facts = fact_lines(reply + '\n' + tail, pol)
+    return '', {**base, 'receipt': {'status': 'no_receipt', 'files_changed': changed, **({'facts': facts} if facts else {})}}
+
+
+def _refuse_receipt_prose(sid):
+    """A receipt seat reports through its receipt: posting or saying from inside its own turn is refused."""
+    _, t = turn_context(sid)
+    if t and t.get('receipt') == 'json':
+        raise BoardError(str((receipt_policy().get('words') or {}).get('refused') or 'receipt only'), 403)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
 # seats
 
 SEAT_SHELL = {'label': None, 'harness': None, 'model': None, 'effort': None, 'cwd': None, 'access': None,
@@ -2034,7 +2228,7 @@ FORMAT_SHELL = {'entry': '#{seq} {from} -> {to}{re}{meta}: {tag}{text}', 're': '
                 'ref': '  {target}{locator}{step}{excerpt}{note}{images}', 'locator': ' @ {locator}',
                 'step': ' #{step}', 'excerpt': ' "{excerpt}"', 'note': ' - {note}', 'image': ' ({image})',
                 'pin_added': '+ {entry}', 'pin_removed': '- {entry}', 'seat': '- {fields}', 'seat_sep': ' / ',
-                'clipped': '{text}'}
+                'clipped': '{text}', 'receipt': '{body}'}
 
 
 class _Blank(dict):
@@ -2087,7 +2281,13 @@ def render_entry(e, cwd=None, F=None) -> str:
     turn_id = str(data.get('turn') or '')
     sig_str = ', '.join(sigs)
     meta = _f(F, 'meta', turn=turn_id, signals=sig_str) if sigs else ''
-    head = _f(F, 'entry', seq=e.get('seq'), to=', '.join(e.get('to') or []) or '*', tag=tag, text=e.get('text') or '',
+    text = e.get('text') or ''
+    if data.get('receipt') is not None or data.get('untrusted'):  # 8.20: a tool seat's output, read as untrusted
+        body = (json.dumps(data['receipt'], ensure_ascii=False, separators=(',', ':'))
+                if data.get('receipt') is not None else text)
+        text = _f(F, 'receipt', body=body, source=data.get('harness') or '', seat=e.get('from') or '',
+                  mode=data.get('receipt_mode') or '')
+    head = _f(F, 'entry', seq=e.get('seq'), to=', '.join(e.get('to') or []) or '*', tag=tag, text=text,
               re=_f(F, 're', re=e['re']) if e.get('re') else '', meta=meta, turn=turn_id, signals=sig_str,
               kind=kind, ts=e.get('ts') or '', **{'from': e.get('from')})
     return '\n'.join([head] + [render_ref(r, cwd, F) for r in e.get('refs') or []])
@@ -2109,12 +2309,14 @@ def _thread_roots(rows):
 
 
 def relevant(rows, seat_id, scope) -> list:
+    def shown(e):  # free text a tool seat was let to write (8.20) reaches only its addressees, never the rest
+        return not (e.get('data') or {}).get('untrusted') or e.get('from') == seat_id or seat_id in (e.get('to') or [])
     if scope == 'all':
-        return list(rows)
+        return [e for e in rows if shown(e)]
     roots = _thread_roots(rows)
     mine = {roots[e['seq']] for e in rows if e.get('from') == seat_id or seat_id in (e.get('to') or [])}
-    return [e for e in rows if e.get('from') == seat_id or seat_id in (e.get('to') or []) or '*' in (e.get('to') or [])
-            or roots[e['seq']] in mine]
+    return [e for e in rows if shown(e) and (e.get('from') == seat_id or seat_id in (e.get('to') or [])
+                                             or '*' in (e.get('to') or []) or roots[e['seq']] in mine)]
 
 
 def roster(seats, F=None) -> str:
@@ -2137,8 +2339,8 @@ def _mount_text(path, sess):
     return None
 
 
-FRESH_VARS = ('convention', 'seats', 'access_note', 'mounts', 'pins', 'discussion', 'pending', 'open_items')
-RESUME_VARS = ('pin_changes', 'new', 'open_items')
+FRESH_VARS = ('convention', 'seats', 'access_note', 'mounts', 'pins', 'discussion', 'pending', 'open_items', 'receipt')
+RESUME_VARS = ('pin_changes', 'new', 'open_items', 'receipt')
 OPEN_ITEMS_MAX = 40
 
 
@@ -2154,7 +2356,7 @@ def open_items(rows, st, me, sess, cwd, F) -> str:
     return '\n'.join(render_entry(e, cwd, F) for e in keep[-OPEN_ITEMS_MAX:])
 
 
-def build_prompt(sid, seat, mode, rows=None, seats=None) -> tuple:
+def build_prompt(sid, seat, mode, rows=None, seats=None, receipt=None) -> tuple:
     """Returns (markdown, cursor, notes, images).  cursor = last seq visible at assembly time.
     mode fresh: whole relevant board; resume: increments after lease.cursor; fork: increments after forked_from.seq."""
     d = sdir(sid)
@@ -2164,6 +2366,7 @@ def build_prompt(sid, seat, mode, rows=None, seats=None) -> tuple:
     cursor = rows[-1]['seq'] if rows else 0
     me, cwd = seat['id'], seat.get('cwd') or sess.get('cwd')
     trust = sess.get('trust') or [HUMAN]
+    rtext = kit_text(receipt_policy().get('prompt') or 'prompt.receipt.md').strip() if receipt == 'json' else ''
     st, _ = reduce_entries(rows, trust)
     F = formats_of(sess)
     rel = relevant(rows, me, seat.get('scope') or 'addressed')
@@ -2200,7 +2403,7 @@ def build_prompt(sid, seat, mode, rows=None, seats=None) -> tuple:
              'mounts': '\n\n'.join(mounts), 'pins': '\n'.join(render_entry(e, cwd, F) for e in pins),
              'discussion': '\n\n'.join(render_entry(e, cwd, F) for e in disc),
              'pending': '\n\n'.join(render_entry(e, cwd, F) for e in pending),
-             'open_items': open_items(rows, st, me, sess, cwd, F)}
+             'open_items': open_items(rows, st, me, sess, cwd, F), 'receipt': rtext}
         text = render_template(kit_text('prompt.fresh.md'), v, FRESH_VARS)
         feed = pending
     else:
@@ -2218,7 +2421,7 @@ def build_prompt(sid, seat, mode, rows=None, seats=None) -> tuple:
         new = [e for e in rel if e['seq'] > since and e.get('from') != me and e.get('kind') != 'pin'
                and e['seq'] not in seen]
         v = {'me': me, 'pin_changes': '\n'.join(delta), 'new': '\n\n'.join(render_entry(e, cwd, F) for e in new),
-             'open_items': open_items(rows, st, me, sess, cwd, F)}
+             'open_items': open_items(rows, st, me, sess, cwd, F), 'receipt': rtext}
         text = render_template(kit_text('prompt.resume.md'), v, RESUME_VARS)
         feed = new
     images = list(dict.fromkeys(p for e in feed for p in ref_images(e)))
@@ -3298,6 +3501,7 @@ def topology(sid) -> dict:
 
 def post_entry(sid, body: dict) -> dict:
     check_active(sid)
+    _refuse_receipt_prose(sid)
     body = dict(body or {})
     body.setdefault('from', _caller(sid))
     e = append_entry(sid, body)
@@ -3357,6 +3561,7 @@ def mark(sid, body: dict) -> dict:
 
 def say(sid, body: dict) -> dict:
     check_active(sid)
+    _refuse_receipt_prose(sid)
     to = _norm_to(body.get('to'))
     e = {'kind': body.get('kind') or 'msg', 'from': body.get('from') or _caller(sid), 'to': to,
          'text': body.get('text') or '', 'refs': body.get('refs') or [], 're': body.get('re'),
@@ -3599,7 +3804,8 @@ def _origin(sid, trig):
 
 
 def _new_turn(d: Path, seat: dict, trigger, trigger_from, model=None, effort=None, fresh=False, timeout=None,
-              parent_turn=None, hop=0, relay=False, reply_to=None, drained=None, retry_of=None) -> str:
+              parent_turn=None, hop=0, relay=False, reply_to=None, drained=None, retry_of=None,
+              allow_prose=False) -> str:
     """Create turns/<tid>/turn.json (status running) for `seat`; caller holds the seats lock.
     The single place a turn comes into being — user start, queue continuation and relay alike.  It happens under
     the session lock, where archive_session decides: an archived session gets no new turn (409), and a turn being
@@ -3618,7 +3824,7 @@ def _new_turn(d: Path, seat: dict, trigger, trigger_from, model=None, effort=Non
              'effort': None if effort == '' else effort, 'trigger': trigger, 'trigger_from': trigger_from or HUMAN,
              'reply_to': list(reply_to or [trigger_from or HUMAN]), 'parent_turn': parent_turn,
              'hop': int(hop or 0), 'relay': bool(relay), 'drained': list(drained or []), 'fresh': bool(fresh),
-             **({'retry_of': retry_of} if retry_of else {}),
+             **({'retry_of': retry_of} if retry_of else {}), **({'allow_prose': True} if allow_prose else {}),
              'timeout_sec': timeout, 'mode': None, 'lease_before': seat.get('lease'), 'lease_after': None,
              'pid': None, 'pid_ctime': None, 'runner_pid': None, 'runner_ctime': None, 'started': now_iso(),
              'ended': None, 'status': 'running', 'waiting_on': None, 'exit_code': None, 'usage': None,
@@ -3655,17 +3861,21 @@ def _create_from(d, seat, q, ex, opts, src, trig) -> str:
                      effort=opts['effort'] if effort is None else effort, fresh=bool(ex.get('fresh') or opts['fresh']),
                      timeout=ex.get('timeout'), parent_turn=src.get('parent_turn'), hop=src.get('hop') or 0,
                      relay=bool(src.get('relay')), reply_to=src.get('reply_to'), retry_of=src.get('retry_of'),
-                     drained=[i['seq'] for i in q if i.get('seq') is not None])
+                     drained=[i['seq'] for i in q if i.get('seq') is not None],
+                     allow_prose=bool(ex.get('allow_prose') or src.get('allow_prose')))
 
 
 def start_turn(sid, seat_id, text=None, model=None, effort=None, fresh=False, trigger=None, detach=False,
                timeout=None, refs=None, from_=None, parent_turn=None, hop=None, relay=False, reply_to=None,
-               internal=False, re_=None, retry_of=None) -> dict:
+               internal=False, re_=None, retry_of=None, allow_prose=False) -> dict:
     """Start a turn, or — when the seat is busy — queue the trigger and return {queued:true, seat, trigger}.
+    allow_prose: a receipt seat (8.20) may answer this one turn in free text, marked untrusted.
     reply_to without relay: where the reply goes (a retry answers whoever the failed turn answered)."""
     d = sdir(sid)
     if not internal:
         check_active(sid)
+        if text:
+            _refuse_receipt_prose(sid)  # a receipt seat does not message other seats either (8.20)
     recover(sid)
     if not detach:
         _refuse_self_wait(sid, seat_id)
@@ -3683,7 +3893,8 @@ def start_turn(sid, seat_id, text=None, model=None, effort=None, fresh=False, tr
         item = {'seq': trigger, 'from': frm, 'ts': now_iso(), 'hop': hop, 'parent_turn': parent_turn,
                 **({'model': model} if model else {}), **({'effort': effort} if effort is not None else {}),
                 **({'fresh': True} if fresh else {}), **({'relay': True} if relay else {}),
-                **({'reply_to': reply_to} if reply_to else {}), **({'retry_of': retry_of} if retry_of else {})}
+                **({'reply_to': reply_to} if reply_to else {}), **({'retry_of': retry_of} if retry_of else {}),
+                **({'allow_prose': True} if allow_prose else {})}
         if cur.get('status') in BUSY:
             same_way = not reply_to or list(reply_to) == list(cur.get('reply_to') or [cur.get('trigger_from') or HUMAN])
             if same_way and try_inject(d, rt, item, trig):  # the running CLI reads it now (§8.16)
@@ -3695,7 +3906,8 @@ def start_turn(sid, seat_id, text=None, model=None, effort=None, fresh=False, tr
             if trigger is not None or not seat.get('queue'):
                 explicit = {**item, 'trigger': trigger, 'timeout': timeout}
             else:  # manual continue: the queue supplies trigger and origin, the call may still override options
-                explicit = {'timeout': timeout, 'model': model, 'effort': effort, 'fresh': fresh}
+                explicit = {'timeout': timeout, 'model': model, 'effort': effort, 'fresh': fresh,
+                            **({'allow_prose': True} if allow_prose else {})}
             tid = _turn_from_queue(d, seat, explicit)
     save_state(sid)
     if queued:
@@ -4443,7 +4655,9 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
         handle = seat['lease']['handle']
         if resume_switches_handle(ad):
             new_handle = str(uuid.uuid4())
-    prompt, cursor, notes, images = build_prompt(sid, seat, mode)
+    rmode = receipt_mode(load_session(sid), seat, t.get('allow_prose'))  # 8.20: decided when the turn really runs
+    update_turn(td, receipt=rmode)
+    prompt, cursor, notes, images = build_prompt(sid, seat, mode, receipt=rmode)
     if (td / 'prompt.md').exists():
         os.replace(td / 'prompt.md', td / f'prompt.{int(time.time() * 1000)}.md')
     (td / 'prompt.md').write_bytes(prompt.encode('utf-8'))
@@ -4459,7 +4673,8 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
              'image': images, 'image_dir': image_dirs,
              'out': out, 'turn': tid, 'session': sid, 'seat': seat_id, 'hub': norm_path(hub()),
              'access': seat.get('access') or '', **(access.get('vars') or {}),
-             'access_args': access.get('args') or [], 'extra_args': seat.get('extra_args') or []}
+             'access_args': access.get('args') or [], 'extra_args': seat.get('extra_args') or [],
+             'receipt_schema': norm_path(receipt_schema_file()) if rmode == 'json' and receipt_schema_file() else ''}
     argv = exe + expand_args(ad.get(mode) or ad.get('new') or [], vars_)
     env = {k: v for k, v in os.environ.items()
            if k.upper() not in {x.upper() for x in ad.get('clear_env') or []}}
@@ -4486,7 +4701,8 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
     update_turn(td, mode=mode, argv=argv, cwd=cwd, images=images, lease_after={'handle': new_handle or handle},
                 lease_before=seat.get('lease') if mode == 'resume' else t.get('lease_before'))
     parser = make_parser(ad)
-    specs = marker_specs(load_session(sid), include_acts=True)
+    # a receipt seat's text is never read for markers or acts (8.20): it reports through its receipt alone
+    specs = {} if rmode else marker_specs(load_session(sid), include_acts=True)
     scanner = MarkerScanner(specs)
     reply_to = list(t.get('reply_to') or [t.get('trigger_from') or HUMAN])
     st = {'finals': [], 'texts': [], 'errors': [], 'terminal_error': False, 'usage': None, 'call': None,
@@ -4650,10 +4866,14 @@ def _close_turn(sid, td, seat_id, status, rc, reply, usage, signals, error, live
             else:
                 relay_to = tgt
                 signals.append(f'relay:{tgt}')
-    msg = append_entry(sid, {'kind': 'msg', 'from': seat_id, 'to': to, 're': t.get('trigger'), 'text': reply or '',
+    text, rdata = reply or '', {}
+    if t.get('receipt'):  # 8.20: the raw reply stays in the turn folder; the board gets the checked receipt
+        text, rdata = receipt_close(d, td, t, status, reply, t.get('cwd') or sess.get('cwd'))
+        reply = ''  # nothing of the raw text is read for markers or acts
+    msg = append_entry(sid, {'kind': 'msg', 'from': seat_id, 'to': to, 're': t.get('trigger'), 'text': text,
                              'data': {'turn': t['id'], 'usage': usage, 'signals': signals,
                                       **({'status': status, 'exit_code': rc} if status != 'done' else {}),
-                                      **({'error': error} if error else {})}})
+                                      **({'error': error} if error else {}), **rdata}})
     specs = marker_specs(sess, include_acts=True)
     left = dict(marks or {})
     acts = []
@@ -4908,6 +5128,8 @@ def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
     p.add_argument('--timeout', type=float)
     p.add_argument('--detach', action='store_true')
     p.add_argument('--wait', action='store_true')
+    p.add_argument('--allow-prose', action='store_true',
+                   help='a receipt seat (8.20) may answer this turn in free text, marked untrusted')
     p = sub.add_parser('hub')
     p.add_argument('--set', dest='hub_dir')
     p.add_argument('--migrate', action='store_true')
@@ -5007,7 +5229,8 @@ def _execute_cli(a, emit=out, sid=None, cwd=None):
     elif a.cmd == 'run':
         detach = bool(a.detach or (os.environ.get('HARNESS_BOARD_TURN') and not a.wait))
         t = start_turn(sid, a.seat, text=getattr(a, 'text', None), model=a.model, effort=a.effort, fresh=a.fresh,
-                       detach=detach, timeout=a.timeout, refs=_json_arg(a.refs, cwd), re_=a.re)
+                       detach=detach, timeout=a.timeout, refs=_json_arg(a.refs, cwd), re_=a.re,
+                       allow_prose=bool(getattr(a, 'allow_prose', False)))
         if t.get('queued'):
             emit({'ok': True, **t, 'turn': None})
             return 0

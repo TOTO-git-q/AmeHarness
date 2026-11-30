@@ -35,3 +35,7 @@
 
 {{pending}}
 {{/pending}}
+
+{{#receipt}}
+{{receipt}}
+{{/receipt}}

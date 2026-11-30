@@ -11,3 +11,7 @@
 {{/open_items}}
 
 {{new}}
+
+{{#receipt}}
+{{receipt}}
+{{/receipt}}

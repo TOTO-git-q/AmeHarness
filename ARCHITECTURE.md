@@ -456,3 +456,13 @@ worktree 的去留跟着会话生命周期：**归档**原样保留；**永久�
 - **按派活分组**：`topology.tasks` 每轮一项：席位、状态、时间、触发它的那条消息第一行（去掉 markdown，作标题）、这一轮改过或产出的文件；没有回合的改动归一张卡（`rail.untracked_title`）。
 - **界面**：右栏顶上一个搜索框（先搜栏里的，再搜整个工作区），下面"任务 | 目录"两种看法。任务：每次派活一张卡，点开 / 再点收起，正在干的和最新的一张默认展开；选中拓扑里的席位时只留它的卡；拓扑的线连到卡上，不再每个文件一根。目录：项目文件夹在前、各轮产出在后（新的在上，默认收起），文件夹旁标数量。
 
+### 8.20 工具席位只交 JSON 回执（2026-11-30）
+
+作者："工具模型就该像编译器/构建机一样，干完活只吐一份冷冰冰的机器回执（JSON），不准往主对话里灌散文、私货建议和自我辩护"。执行席位的自由文本、文风和长篇建议进了主控的上下文，会被当成事实或共识继承下去。
+
+- **谁交回执（数据）**：`defaults.json` 的 `receipt.harnesses` 里列出的 harness（缺省 codex）上的席位，主控除外（主控要跟人说话）。席位的 `receipt` 可以写 `"json"`（强制交回执）或 `"prose"`（允许散文，按不可信处理）；`hb run --allow-prose`（HTTP `POST /seats/<id>/run` 带 `allow_prose`）只放行这一轮。是否交回执在回合真正开始时定，记在 `turn.json` 的 `receipt`。
+- **Schema**：`kit/receipt.schema.json`（`HUB/` 同名文件覆盖），字段只有 `status`（done / blocked / failed）、`completed`、`artifacts`、`metrics`（`[{name, value}]`）、`commands`（`[{cmd, exit_code}]`）、`blocker`，不收任何观点或建议字段。同一份 schema 既交给 CLI 让模型生成时就受约束（适配器占位 `{receipt_schema}`，codex 的 `--output-schema`，新开和续上都带），也是内核校验的标准。schema 里不写长度限制（会让模型卡住），长度由内核按 `receipt.limits` 硬截断，截过的字段记在 `truncated`。原作者例子里的 `metrics: {key: value}` 改成数组，因为结构化输出不允许自由键名的对象。
+- **回合结束时（0 模型）**：原始回复只写进 `turns/<id>/raw_reply.txt`；思考、工具日志本来就只在回合目录里。回执合法：`files_changed` 由内核按这一轮的快照步骤生成，覆盖模型的说法；`artifacts` 逐个查盘，不存在的移到 `missing`；`status` 是 done 时 `blocker` 清空。黑板上的消息是这份回执（一个 json 代码块），`data.receipt` 存同一份。回执不合法（不是 JSON、字段不对、多了字段）：判 `invalid_receipt`，黑板只得到一行（`receipt.words.invalid`），原文不上黑板。回合本身失败、没有回执：照旧显示错误，`data.receipt.status` 是 `no_receipt`。这两种情况另附 `facts`：用 `receipt.fact_lines.patterns` 从原文和 stderr 里只挑带路径、行号、退出码、实测数字的行，逐行截短，不带评价和叙事。
+- **标记和动作不读**：回执席位的文本不扫 `[worklog] [pin] [ask] [hb]` 等标记，流式过程中也不扫。它在自己的回合里调 `hb post` 或 `hb run --text` 往黑板写字或给别的席位发话，一律拒绝（403，`receipt.words.refused`）。
+- **别的席位怎么读**：提示词里回执和放行的散文都包在 `prompt.formats.receipt` 里（缺省 `<worker_receipt source=… seat=… mode=… trust="untrusted">…</worker_receipt>`），回执用紧凑 JSON。放行的散文（`data.untrusted`）只进收件人和作者自己的上下文，`scope: all` 的席位也看不到，不会广播。
+- **演示**：脚本演员只会说散文，`demo/seed.py` 在演示数据目录里把 `receipt.harnesses` 置空。

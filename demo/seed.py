@@ -542,6 +542,9 @@ def main():
     hub.mkdir(parents=True, exist_ok=True)
     (hub / 'adapters.json').write_text(json.dumps(actor_adapters(), ensure_ascii=False, indent=1), encoding='utf-8')
     os.environ.setdefault('DEMO_PACE', '0.9')
+    # the scripted actor speaks prose for every seat: no seat of a demo hub reports by receipt (ARCHITECTURE 8.20)
+    demo_defaults = {'receipt': {'harnesses': []}}
+    (hub / 'defaults.json').write_text(json.dumps(demo_defaults), encoding='utf-8')
     names = ['orchestra', *SCENES] if a.scene == 'all' else [a.scene]
     done = {}
     for n in names:
@@ -551,7 +554,8 @@ def main():
         elif n == 'selftest':
             # keep no inline copy of files over 1 KB in this scratch hub, so the page's baseline is genuinely not
             # stored and reviewing that step must show the "nothing kept" picture (HUB/defaults.json deep-merges)
-            (hub / 'defaults.json').write_text(json.dumps({'probe': {'inline_bytes': 1000}}), encoding='utf-8')
+            (hub / 'defaults.json').write_text(json.dumps({**demo_defaults, 'probe': {'inline_bytes': 1000}}),
+                                               encoding='utf-8')
             sid, q = seed_selftest()
         elif n in SCENES:
             sid, q = seed_scene(n)
