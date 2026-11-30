@@ -46,12 +46,15 @@ class FakePage:
         self.mode = 'chat'  # a new chat starts on Chat; the driver flips the switch
         self.has_switch = True
         self.switched = []
+        self.dup = self.dup_after = 1  # copies of the conversation on the page, before and after sending
+        self.thinking = ''  # Task mode's step titles under the reply
+        self.cut_at, self.saved = 0, None  # BrowserOS read truncation
 
     @property
     def answer(self):
         return self.answers[min(self.n, len(self.answers)) - 1] if self.n else ''
 
-    def state(self):
+    def state(self, seen=None):
         if self.n:
             self.polls_after += 1
         growing = bool(self.n) and self.polls_after < 3
@@ -59,9 +62,14 @@ class FakePage:
         task = self.mode == 'task'  # a Task reply keeps its animating class, has no buttons, and ends on a status line
         return {'host': 'gemini.google.com', 'convo': self.loaded or (self.convo if self.n and self.polls_after > 1 else None),
                 'editor': True, 'blocked': self.blocked, 'limit': self.limit,
-                'responses': self.base + self.n, 'queries': self.base + self.n,
+                # each exchange has a container id; the page may hold old ones twice and out of order (2026-11-30)
+                'ids': [f'x{i}' for i in reversed(range(self.base + self.n))],
+                'fresh': seen is None or any(f'x{i}' not in seen for i in range(self.base + self.n)),
+                'responses': (self.dup_after if self.n else self.dup) * (self.base + self.n),
+                'queries': (self.dup_after if self.n else self.dup) * (self.base + self.n),
                 'stop': growing, 'animating': growing or (task and bool(self.n)),
                 'footer': 0 if growing or task else 5, 'task_end': task and bool(self.n) and not growing, 'text': text,
+                'thinking': self.thinking if self.n else '',
                 'links': ['/app/' + self.convo] if self.n else []}
 
     def tool(self, name, args):
@@ -90,15 +98,21 @@ class FakePage:
                     self.polls_after = 0
             return 'ok'
         if name == 'read':
-            return WRAP.format(self.read_prefix + self.answer)
+            full = self.read_prefix + self.answer
+            if self.cut_at and len(full) > self.cut_at:  # what BrowserOS does with a long read
+                self.saved.write_text(full, encoding='utf-8')
+                return WRAP.format(full[:self.cut_at] + f'\n\nContent truncated at {self.cut_at} chars. '
+                                   f'Full content ({len(full)} chars) saved to: {self.saved}')
+            return WRAP.format(full)
         if name == 'evaluate':
             code = args['code']
-            if 'const C =' in code:
-                return WRAP.format(json.dumps(self.state(), ensure_ascii=False))
+            if 'const C =' in code and 'return {host' in code:
+                seen = json.loads(code.split('const SEEN = ', 1)[1].split(';', 1)[0])
+                return WRAP.format(json.dumps(self.state(seen), ensure_ascii=False))
             if 'ClipboardEvent' in code:  # the driver pastes (a typed line break would send early)
                 self.typed = json.loads(code.split('setData("text/plain", ', 1)[1].split(');ed.dispatchEvent', 1)[0])
                 return WRAP.format(json.dumps(self.typed, ensure_ascii=False))
-            if 'gem-segmented-button' in code:  # the Chat | Task switch of a new chat
+            if 'gem-segmented-button' in code and 'toLowerCase() === ' in code:  # the Chat | Task switch of a new chat
                 if not self.has_switch or self.loaded:
                     return WRAP.format('"none"')
                 self.mode = json.loads(code.split('toLowerCase() === ', 1)[1].split(');', 1)[0])
@@ -146,7 +160,7 @@ def serve(page):
 def run_driver(url, prompt, *args, cwd=None):
     env = {**os.environ, 'HB_BROWSEROS_MCP': url}  # no PYTHONIOENCODING: the kernel does not set one either
     cfg = json.loads((ROOT / 'drivers' / 'gemini_web.json').read_text(encoding='utf-8'))
-    assert cfg['poll_sec'] >= 1  # the real pace; the fake page settles in three polls
+    assert cfg['poll_sec'] >= 0.5  # the real pace; the fake page settles in three polls
     p = subprocess.run([sys.executable, str(DRIVER), *args], input=prompt.encode('utf-8'), capture_output=True,
                        env=env, timeout=120, cwd=cwd)
     return p.returncode, [json.loads(x) for x in p.stdout.decode('utf-8').splitlines() if x.strip()]
@@ -187,6 +201,34 @@ def test_chat_mode_can_be_asked_for_and_a_page_without_the_switch_still_answers(
     assert rc2 == 0 and out2[-1]['result']['status'] == 'SUCCESS' and bare.mode == 'chat'
 
 
+def test_a_page_that_shows_the_conversation_twice_still_finds_the_new_reply():
+    # the page held old exchanges two or three times over: counts dropped below the starting count and the turn never
+    # ended (ChroMAI, 2026-11-30); the new reply is found by its exchange id instead
+    page = FakePage(convo='feedbeef0002', history=4)
+    page.dup, page.dup_after = 3, 1  # 12 replies counted at load, 5 after the page re-renders
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '接着说', '--conversation', 'feedbeef0002', '--no-tools')
+    finally:
+        srv.shutdown()
+    assert rc == 0 and out[-1]['result']['status'] == 'SUCCESS'
+
+
+def test_thinking_steps_stream_as_steps_and_code_labels_stay_out_of_the_text():
+    page = FakePage(answer='看这一段：\nCode snippet\nprint(1)')
+    page.thinking = 'Thinking it through…\n分析需求\n写出结论'
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '你好', '--no-tools')
+    finally:
+        srv.shutdown()
+    assert rc == 0
+    steps = [e['step_update']['step_type'] for e in out if e['event'] == 'step_update' and 'text_delta' not in e['step_update']]
+    assert '思考：分析需求' in steps and '思考：写出结论' in steps and not any('Thinking it through' in s for s in steps)
+    live = ''.join(e['step_update']['text_delta'] for e in out if e['event'] == 'step_update' and 'text_delta' in e['step_update'])
+    assert 'Code snippet' not in live and 'print(1)' in live
+
+
 def test_resuming_opens_the_same_conversation():
     page = FakePage(convo='feedbeef0001', history=2)
     srv, url = serve(page)
@@ -216,9 +258,24 @@ def test_no_browser_is_a_plain_failure():
     assert rc == 2 and 'BrowserOS' in out[-1]['result']['error']
 
 
+def test_a_dispatch_block_with_a_blank_first_line_still_gets_its_hb_back():
+    md = 'Code snippet\n```\n\nrun --seat sol\n做事\n```'
+    assert G.tidy(md, commands=['run']).startswith('```hb\n')
+
+
 def test_code_labels_fold_into_the_fence():
     md = 'Python\n```\nx = 1\n```\nCode snippet\n```\ny\n```\nPython 很好\n```\nz\n```'
     assert G.tidy(md) == '```python\nx = 1\n```\n```\ny\n```\nPython 很好\n```\nz\n```'
+
+
+def test_a_dispatch_block_gets_its_hb_back():
+    # the page shows an unknown language as "Code snippet"; the lead's ```hb dispatch was then never run (2026-11-30)
+    md = '好的。\n\nCode snippet\n\n```\nrun --seat sol\n只读这个文件。\n```\nCode snippet\n```\nls src\n```'
+    assert G.tidy(md, commands=['seat', 'run', 'mark']) == \
+        '好的。\n\n```hb\nrun --seat sol\n只读这个文件。\n```\n```\nls src\n```'
+    off = {**G.CFG, 'restore_hb_blocks': False}
+    assert G.tidy(md, off, commands=['run']).count('```hb') == 0
+    assert 'run' in G.ACT_COMMANDS  # read from the kernel's own data, not a second list
 
 
 def test_the_adapter_resolves_through_the_kernels_own_python_and_folder(hub):
@@ -310,9 +367,57 @@ def test_the_web_model_reads_local_files_through_the_tool_loop(tmp_path):
     assert out[-1]['result']['response'] == '最终答复：标题是「笔记标题」。'
     assert len(page.messages) == 2 and page.uploads == []
     back = page.messages[1]  # the results go back into the same conversation
-    assert back.startswith('【本地工具结果 第 1/6 轮】') and '1| # 笔记标题' in back
+    assert back.startswith('【本地工具结果 第 1 轮】') and '1| # 笔记标题' in back  # no cap on rounds for the web seat
+    assert '最多' not in page.messages[0].split('---')[0]  # and the primer promises none
     assert '数据表和密钥类文件不读' in back and 'rows.csv' in back
     assert any('本地工具 第 1 轮' in e['step_update']['step_type'] for e in out if e['event'] == 'step_update')
+
+
+def test_a_round_too_long_for_the_input_box_goes_as_an_attachment(tmp_path):
+    # unlimited reads: 13 whole files came to 204 845 characters and the box took 136 998 (2026-11-30)
+    (tmp_path / 'big.py').write_text('x = 1\n' * 20000, encoding='utf-8')
+    page = FakePage(answers=['```hb-tools\nread big.py\n```', '读完了。'])
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '读一下 big.py', cwd=str(tmp_path))
+    finally:
+        srv.shutdown()
+    assert rc == 0 and out[-1]['result']['response'].endswith('读完了。')
+    assert page.uploads == [['hb-message-1.md']]  # the round's results went as a file
+    assert len(page.messages[1]) < 5000 and 'hb-message-1.md' in page.messages[1]
+
+
+def test_the_workspace_goes_to_the_cloud_machine_as_a_zip_without_data_tables(tmp_path):
+    import zipfile
+    (tmp_path / 'app.py').write_text('print(1)\n', encoding='utf-8')
+    (tmp_path / 'rows.csv').write_text('id,age\n1,80\n', encoding='utf-8')  # data tables never leave
+    (tmp_path / 'shots').mkdir()
+    (tmp_path / 'shots' / 'a.png').write_bytes(b'\x89PNG' + b'0' * 100)
+    zp, n, mb, skipped = G.make_bundle(tmp_path)
+    names = zipfile.ZipFile(zp).namelist()
+    assert 'app.py' in names and 'rows.csv' not in names and 'shots/a.png' not in names
+    assert any(x.startswith('_hb_vendor/pytest/') for x in names)  # pytest goes along: the cloud machine has no network
+    page = FakePage(answer='10 passed')
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '跑一下测试', '--bundle', '--no-tools', cwd=str(tmp_path))
+    finally:
+        srv.shutdown()
+    assert rc == 0 and page.uploads == [['workspace.zip']]
+    assert page.messages[0].startswith('【云端工作区】') and page.messages[0].endswith('跑一下测试')
+
+
+def test_a_long_reply_is_read_whole_from_the_file_browseros_keeps(tmp_path):
+    # BrowserOS cut a 5077-character reply at 5000: the end of its ```hb block was lost and the dispatch never ran
+    tail = '\n```hb\nrun --seat sol\n做 T2。\n```'
+    page = FakePage(answer='长' * 6000 + tail, read_prefix='')
+    page.cut_at, page.saved = 5000, tmp_path / 'read-full.md'
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '你好', '--no-tools')
+    finally:
+        srv.shutdown()
+    assert rc == 0 and out[-1]['result']['response'].endswith('做 T2。\n```')
 
 
 def test_tools_can_be_switched_off_per_seat():

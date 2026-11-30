@@ -211,10 +211,12 @@ export class Store extends Bus {
     await this.refreshTargets();
   }
   async refreshState() {
+    const gen = (this._stateGen = (this._stateGen || 0) + 1);
     try {
       const catchUp = !!this._catchUp;
       this._catchUp = false;
       const st = await this.api.state();
+      if (gen !== this._stateGen) return;
       this.state = st;
       assignSeatColors((st.seats || []).map((x) => x.id));
       const byId = new Map((st.turns || []).map((t) => [t.id, t]));
@@ -232,7 +234,9 @@ export class Store extends Bus {
         if (!t && catchUp) t = await this.api.turn(L.id).catch(() => null);
         if (t && t.status && !BUSY.has(t.status)) { this.endLive(L, t.status); this.emit('live', L, null); }
       }
-      this.topology = this.settleHeld(await this.api.topology(this.sid, { state: st, steps: this.steps }), st);
+      const topo = await this.api.topology(this.sid, { state: st, steps: this.steps });
+      if (gen !== this._stateGen) return;
+      this.topology = this.settleHeld(topo, st);
       this.emit('state');
     } catch (e) { console.warn('[store] state', e); }
   }

@@ -664,7 +664,7 @@ def git_snapshot(root, *, paths=None):
         tmp_index = os.path.join(tmpdir, 'index')
         if real_index and os.path.isfile(real_index):
             with contextlib.suppress(OSError):
-                shutil.copyfile(real_index, tmp_index)  # only as a stat cache
+                shutil.copy2(real_index, tmp_index)  # only as a stat cache; keep mtime for racy-git
         env = dict(os.environ, GIT_INDEX_FILE=tmp_index)
         if run_git(add, top, env).returncode != 0:
             with contextlib.suppress(OSError):
@@ -2450,7 +2450,7 @@ def open_items(rows, st, me, sess, cwd, F) -> str:
     return '\n'.join(render_entry(e, cwd, F) for e in keep[-OPEN_ITEMS_MAX:])
 
 
-def build_prompt(sid, seat, mode, rows=None, seats=None, receipt=None) -> tuple:
+def build_prompt(sid, seat, mode, rows=None, seats=None, receipt=None, trigger_seqs=None) -> tuple:
     """Returns (markdown, cursor, notes, images).  cursor = last seq visible at assembly time.
     mode fresh: whole relevant board; resume: increments after lease.cursor; fork: increments after forked_from.seq."""
     d = sdir(sid)
@@ -2483,7 +2483,9 @@ def build_prompt(sid, seat, mode, rows=None, seats=None, receipt=None) -> tuple:
                 mounts.append(txt.strip())
         pins = [e for e in rows if e.get('kind') == 'pin' and st.get(e['seq']) == 'active']
         last_own = max([e['seq'] for e in rows if e.get('from') == me] or [0])
+        must = {int(x) for x in (trigger_seqs or ()) if x is not None}
         pending = [e for e in rel if e.get('from') != me and (
+            e['seq'] in must or
             (me in (e.get('to') or []) and e['seq'] > last_own) or
             (e.get('kind') == 'ask' and me in (e.get('to') or []) and st.get(e['seq']) == 'open'))]
         pend_seqs = {e['seq'] for e in pending}
@@ -3675,6 +3677,96 @@ def say(sid, body: dict) -> dict:
     return {'entry': entry, 'turns': turns}
 
 
+# ----------------------------------------------------------------------------------------------------------------------
+# wake (2026-11-30): a seat — normally the lead — sets an alarm to carry on later by itself ("hb wake --in 30m --text
+# …", or the same as a reply act). The alarm is a board entry plus a row in session.json `wakes`; the server's
+# background sweep fires it: the board's voice says the alarm's text to that seat and starts its turn (queued when the
+# seat is busy), and the reply goes to the person like any answer to the board. Limits and wording: defaults `wake`.
+
+_DUR_RX = re.compile(r'(\d+(?:\.\d+)?)\s*([smhd])', re.I)
+_DUR_UNIT = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
+
+
+def wake_policy() -> dict:
+    p = dflt('wake', fallback={})
+    return p if isinstance(p, dict) else {}
+
+
+def _parse_in(s) -> float:
+    s = str(s or '').strip().lower()
+    parts = _DUR_RX.findall(s)
+    if not parts or _DUR_RX.sub('', s).strip():
+        raise BoardError(f'wake --in wants a duration like 90s, 30m, 2h or 1h30m, got {s!r}')
+    return sum(float(n) * _DUR_UNIT[u] for n, u in parts)
+
+
+def schedule_wake(sid, body: dict, now=None) -> dict:
+    check_active(sid)
+    pol = wake_policy()
+    sess = load_session(sid)
+    caller = _caller(sid)
+    seat = body.get('seat') or (caller if caller != HUMAN else sess.get('lead'))
+    if seat not in {s['id'] for s in load_seats(sdir(sid))}:
+        raise BoardError(f'no seat {seat!r} to wake', 404)
+    text = str(body.get('text') or '').strip()
+    if not text:
+        raise BoardError('wake needs --text: what to pick up when it fires')
+    now = time.time() if now is None else float(now)
+    if body.get('at'):
+        at = parse_iso(body['at'])
+        if at is None:
+            raise BoardError(f"wake --at wants an ISO time, got {body['at']!r}")
+    else:
+        at = now + _parse_in(body.get('in'))
+    at = max(at, now + float(pol.get('min_sec', 60)))
+    if len([w for w in sess.get('wakes') or [] if w.get('seat') == seat]) >= int(pol.get('max_pending', 3)):
+        raise BoardError(f'{seat} already has {int(pol.get("max_pending", 3))} alarms set; cancel one first', 409)
+    at_iso = _dt.datetime.fromtimestamp(at).astimezone().isoformat(timespec='seconds')
+    e = append_entry(sid, {'kind': 'wake', 'from': caller, 'to': [], 'text': text, 'data': {'seat': seat, 'at': at_iso}})
+    w = {'id': e['seq'], 'seat': seat, 'at': at_iso, 'text': text, 'by': caller}
+    update_session(sid, lambda s: s.__setitem__('wakes', [*(s.get('wakes') or []), w]))
+    return {'wake': w, 'entry': e}
+
+
+def cancel_wake(sid, wid) -> dict:
+    check_active(sid)
+    gone = []
+    update_session(sid, lambda s: (gone.extend(w for w in s.get('wakes') or [] if w.get('id') == int(wid)),
+                                   s.__setitem__('wakes', [w for w in s.get('wakes') or [] if w.get('id') != int(wid)])))
+    if not gone:
+        raise BoardError(f'no alarm #{wid}', 404)
+    append_entry(sid, {'kind': 'mark', 'from': _caller(sid), 'to': [], 're': int(wid), 'text': '', 'data': {'op': 'dismiss'}})
+    return {'cancelled': gone[0]}
+
+
+def fire_due_wakes(sid, now=None) -> list:
+    """Start the turns whose alarms are due (called by the server's sweep). An archived session keeps its alarms."""
+    sess = load_session(sid)
+    if not sess.get('wakes') or (sess.get('status') or 'active') == 'archived':
+        return []
+    now = time.time() if now is None else float(now)
+    due = []
+
+    def take(s):
+        keep = []
+        for w in s.get('wakes') or []:
+            (due if (parse_iso(w.get('at')) or 0) <= now else keep).append(w)
+        s['wakes'] = keep
+    update_session(sid, take)
+    words = wake_policy().get('words') or {}
+    voice = act_policy(sess).get('sender') or HUMAN
+    out = []
+    for w in due:
+        fill_ = _Blank({'text': w['text'], 'at': str(w.get('at') or '')[11:16], 'by': str(w.get('by') or '')})
+        try:
+            out.append(start_turn(sid, w['seat'], text=str(words.get('fire') or '{text}').format_map(fill_),
+                                  from_=voice, re_=w['id'], detach=True, internal=True))
+        except BoardError as ex:
+            append_entry(sid, {'kind': 'msg', 'from': voice, 'to': [HUMAN], 're': w['id'],
+                               'text': str(words.get('failed') or '{error}').format_map(_Blank({'error': str(ex)}))})
+    return out
+
+
 def upload(sid, name, data: bytes) -> dict:
     """Raw bytes -> HUB/sessions/<sid>/uploads/<sha12>-<name> (content-addressed, so re-uploads are free)."""
     check_active(sid)
@@ -4480,11 +4572,10 @@ class _LiveInput:
                 with file_lock(self.td / '.inbox.lock'):
                     if closing:
                         update_turn(self.td, input_open=False)
+                        return
                     rows = self._take()
                 for item in rows:
                     self._write(p, item)
-                if closing:
-                    return
                 self.answered.wait(0.25)
         except (OSError, ValueError):
             pass  # the CLI is gone: what was not written is re-queued at close
@@ -4618,7 +4709,7 @@ def execute_turn(sid, tid) -> dict:
             if s0:
                 live('file', '', {'step': s0['n'], 'external': True})
             dirs = list(dict.fromkeys([cwd] + [norm_path(x) for x in seat_snap.get('add_dirs') or [] if x]))
-            own = dirs + [norm_path(td / 'out')]
+            own = (dirs if writable else []) + [norm_path(td / 'out')]
             update_turn(td, cwd=cwd, probe_scope=own)
             git_dirs = {}
             for root in dirs:
@@ -4763,7 +4854,8 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
             new_handle = str(uuid.uuid4())
     rmode = receipt_mode(load_session(sid), seat, t.get('allow_prose'))  # 8.20: decided when the turn really runs
     update_turn(td, receipt=rmode)
-    prompt, cursor, notes, images = build_prompt(sid, seat, mode, receipt=rmode)
+    trig_seqs = [x for x in (t.get('trigger'), *(t.get('drained') or ())) if x is not None]
+    prompt, cursor, notes, images = build_prompt(sid, seat, mode, receipt=rmode, trigger_seqs=trig_seqs)
     if (td / 'prompt.md').exists():
         os.replace(td / 'prompt.md', td / f'prompt.{int(time.time() * 1000)}.md')
     (td / 'prompt.md').write_bytes(prompt.encode('utf-8'))
@@ -5001,7 +5093,9 @@ def _close_turn(sid, td, seat_id, status, rc, reply, usage, signals, error, live
                     signals=signals, waiting_on=None)
     # live input (§8.16): what went into this turn but got no answer waits in the queue again, ahead of later arrivals
     answered = set(t.get('injected') or []) if status == 'done' else set()
-    back = [i for i in read_jsonl(td / 'inbox.jsonl') if i.get('seq') not in answered]
+    cur_after = int(((t.get('lease_after') or {}).get('cursor') or 0)) if status == 'done' else 0
+    back = [i for i in read_jsonl(td / 'inbox.jsonl')
+            if i.get('seq') not in answered and not (cur_after and (i.get('seq') or 0) <= cur_after)]
     next_tid = None
     with contextlib.suppress(BoardError):
         with seat_txn(sid, seat_id) as (_, seat):
@@ -5238,6 +5332,12 @@ def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
     p.add_argument('--wait', action='store_true')
     p.add_argument('--allow-prose', action='store_true',
                    help='a receipt seat (8.20) may answer this turn in free text, marked untrusted')
+    p = sub.add_parser('wake', parents=[common], help='an alarm: the seat (default: you, or the lead) carries on later')
+    p.add_argument('--seat')
+    p.add_argument('--in', dest='in_', help='after this long: 90s, 30m, 2h, 1h30m')
+    p.add_argument('--at', help='at this ISO time')
+    p.add_argument('--text', default=argparse.SUPPRESS, help='what to pick up when it fires')
+    p.add_argument('--cancel', type=int, help='cancel the alarm with this id')
     p = sub.add_parser('hub')
     p.add_argument('--set', dest='hub_dir')
     p.add_argument('--migrate', action='store_true')
@@ -5318,6 +5418,13 @@ def _execute_cli(a, emit=out, sid=None, cwd=None):
         emit({'ok': True, 'entry': post_entry(sid, body)})
     elif a.cmd == 'mark':
         emit({'ok': True, **mark(sid, {'re': a.re, 'op': a.op, 'text': getattr(a, 'text', ''), 'run': a.run})})
+    elif a.cmd == 'wake':
+        if a.cancel is not None:
+            emit({'ok': True, **cancel_wake(sid, a.cancel)})
+        elif not hasattr(a, 'text') and not a.in_ and not a.at:
+            emit({'ok': True, 'wakes': load_session(sid).get('wakes') or []})
+        else:
+            emit({'ok': True, **schedule_wake(sid, {'seat': a.seat, 'in': a.in_, 'at': a.at, 'text': getattr(a, 'text', '')})})
     elif a.cmd == 'fork' or (a.cmd == 'seat' and a.id == 'fork' and a.src):  # the latter: legacy spelling
         body = _cli_seat_patch(a, cwd)
         body['id'] = a.new_id

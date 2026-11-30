@@ -527,10 +527,19 @@ def _background(srv: Server):
     """Inbox ingestion for every session (the file-drop action interface, §7).  Each sweep runs against one data
     root — the directories it lists and the sessions it then acts on are the same ones — and stays out of the way
     of a hub switch."""
+    last_wake = 0.0
     while not srv.stopping:
         try:
             with B.hub_pinned(), B.HUB_GATE.shared(timeout=5):
                 base = B.sessions_dir()
+                if time.time() - last_wake >= float(B.wake_policy().get('sweep_sec', 10)):
+                    last_wake = time.time()
+                    for d in (sorted(base.iterdir()) if base.is_dir() else []):  # alarms seats set (8.22)
+                        try:
+                            if (d / 'session.json').is_file():
+                                B.fire_due_wakes(d.name)
+                        except Exception as ex:
+                            sys.stderr.write(f'[hub] wake {d.name}: {ex!r}\n')
                 for d in (sorted(base.iterdir()) if base.is_dir() else []):
                     if not (d / 'inbox').is_dir() or not any((d / 'inbox').glob('*.json')):
                         continue

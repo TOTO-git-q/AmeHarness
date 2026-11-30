@@ -469,4 +469,8 @@ worktree 的去留跟着会话生命周期：**归档**原样保留；**永久�
 
 ### 8.21 自带驱动：网页版 Gemini 席位（2026-11-30）
 
-`drivers/gemini_web.py` 通过 BrowserOS 操作网页版 Gemini（人自己的订阅，额度和 agy 分开），对内核来说就是一个 CLI：适配器 `gemini-web`，输出照 agy 流格式，对话 id 当租约 handle。适配器的 `exe` 可以写 `{python}`（内核自己的 Python）和 `{root}`（安装目录），自带驱动因此在没有 Python 的电脑上也能跑。新对话默认切到网页的 Task 模式（Chat 更容易撞额度；`--mode chat` 可改，已有对话保持开头的模式），Task 的回答以底部状态行收尾，驱动据此判断答完。驱动带两样可复用能力：`--file` 指名的文件作为附件上传（只在席位目录、数据表永不上传；从提示词里扫路径默认关，Harness 的提示词带整段讨论，会扫出一堆旧路径把回合卡住），以及纯文本协议的本地只读工具循环（`drivers/tool_proxy.py`：ls / find / grep / read，有轮数、长度和间隔上限）。细节和网页上"导入代码"入口的调查结论见 `drivers/README.md`。
+`drivers/gemini_web.py` 通过 BrowserOS 操作网页版 Gemini（人自己的订阅，额度和 agy 分开），对内核来说就是一个 CLI：适配器 `gemini-web`，输出照 agy 流格式，对话 id 当租约 handle。适配器的 `exe` 可以写 `{python}`（内核自己的 Python）和 `{root}`（安装目录），自带驱动因此在没有 Python 的电脑上也能跑。新对话默认切到网页的 Task 模式（Chat 更容易撞额度；`--mode chat` 可改，已有对话保持开头的模式），Task 的回答以底部状态行收尾，驱动据此判断答完。驱动带两样可复用能力：`--file` 指名的文件作为附件上传（只在席位目录、数据表永不上传；从提示词里扫路径默认关，Harness 的提示词带整段讨论，会扫出一堆旧路径把回合卡住），以及纯文本协议的本地只读工具循环（`drivers/tool_proxy.py`：ls / find / grep / read；轮数、请求数、长度都可以在数据里设上限，网页席位全部不设，只保留两条消息之间的最短间隔）。细节和网页上"导入代码"入口的调查结论见 `drivers/README.md`。超过 `paste_max_chars` 的消息改成 `.md` 附件发（输入框一次只收约 13.7 万字）；大附件分块先送进页面再拼起来上传（一次调用带 15 MB 会断开 BrowserOS）。`--bundle`（席位的 `extra_args`）每一轮把工作区打成 zip 带给网页版背后的云端 Linux 机器（git 管的文件 + 未提交改动，去掉 `attach.deny_ext`，带上本机的 pytest 到 `_hb_vendor/`），它在那里跑命令和测试、把改动以 diff 交回，由施工席位在本机落盘。
+
+### 8.22 闹钟：席位到点自己接着干（2026-11-30）
+
+`hb wake --in 30m --text "…"`（或 `--at <ISO 时间>`；回复里写 `[hb] wake …` 也一样，是回复动作之一）给一个席位定闹钟，不写 `--seat` 就是自己（人定的就是主控）。闹钟是一条 `kind: wake` 的黑板条目（只在黑板上，不进对话）加上 `session.json` 里 `wakes` 的一行；服务器后台每 `wake.sweep_sec` 秒扫一次，到点的由黑板的声音（`act.sender`）把 `wake.words.fire` 发给那个席位并起回合（席位忙就进队列），它的回复照常给人看。`hb wake` 列出、`hb wake --cancel <编号>` 取消（记一条 dismiss 标记）。一个席位最多同时挂 `wake.max_pending` 个，最早 `wake.min_sec` 秒后才响；归档的会话闹钟不响、保留到取出。服务器不在跑时闹钟不响，下次服务器起来时补响。

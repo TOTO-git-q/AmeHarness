@@ -61,7 +61,8 @@ export function initChat(root, store, ui) {
   root.append(head, modeBar, h('div.chat-mid', scroll, toBottom), comp);
 
   const lastSeq = () => (store.entries.length ? store.entries[store.entries.length - 1].seq : 0);
-  const S = { to: null, refs: [], atBottom: true, mode: 'chat', boardSeen: lastSeq(), boardLimit: 300, open: new Set(), sending: false, states: null, liveRows: new Map(), askDrafts: new Map() };
+  const S = { to: null, refs: [], atBottom: true, mode: 'chat', boardSeen: lastSeq(), boardLimit: 300, open: new Set(), sending: false, states: null, liveRows: new Map(), askDrafts: new Map(),
+    idx: null, bubbles: new Map(), rows: new Map() };
   // Unsent words survive the page re-fetching itself (a stale handshake token, see api.js): kept for this window only
   // (sessionStorage), put back once, then forgotten.
   const DRAFT_KEY = 'hb-unsent:' + (store.session.id || new URLSearchParams(location.search).get('session') || '');
@@ -175,7 +176,7 @@ export function initChat(root, store, ui) {
     // an ask to you stays where it was asked; while open it carries its own answer field (see bubble)
     if (e.kind === 'ask' && (e.to || []).includes(HUMAN)) {
       const st = stateOf(e);
-      return !!st && (st !== 'open' || newestOpenAsks().get(askKey(e))?.seq === e.seq); // an older open copy stays out
+      return !!st && (st !== 'open' || (S.idx ? S.idx.asks : newestOpenAsks()).get(askKey(e))?.seq === e.seq); // an older open copy stays out
     }
     return false;
   };
@@ -187,15 +188,50 @@ export function initChat(root, store, ui) {
     if (re && re.from === p.from) return re.seq;
     return store.entries.find((x) => x.re === p.re && x.from === p.from && !isProposal(x) && visible(x))?.seq ?? p.re;
   }
-  const proposalsFor = (seq) => (store.state?.proposals || []).filter((p) => (p.propose_state || p.state) === 'open' && (p.to || []).includes(HUMAN) && proposalHost(p) === seq);
-  const markersOf = (reply) => store.entries.filter((e) => STATEFUL.has(e.kind) && e.kind !== 'mark' &&
-    (e.re === reply.seq || (reply.data?.turn && e.data?.live && e.data.turn === reply.data.turn)));
+  const openProposal = (p) => (p.propose_state || p.state) === 'open' && (p.to || []).includes(HUMAN);
+  const proposalsFor = (seq) => S.idx ? S.idx.props.get(seq) || [] : (store.state?.proposals || []).filter((p) => openProposal(p) && proposalHost(p) === seq);
+  const isMarker = (e) => STATEFUL.has(e.kind) && e.kind !== 'mark';
+  /** How many pins / decisions / asks a reply carried. Asked once per entry per paint: from the paint's index when
+   *  there is one (2026-11-30: scanning every entry for every entry froze a 1000-entry session for most of a second). */
+  const markerCount = (reply) => S.idx ? (S.idx.byRe.get(reply.seq) || 0) + (reply.data?.turn ? S.idx.byTurn.get(reply.data.turn) || 0 : 0)
+    : store.entries.filter((e) => isMarker(e) && (e.re === reply.seq || (reply.data?.turn && e.data?.live && e.data.turn === reply.data.turn))).length;
+  /** One pass over the session for everything the per-entry tests need; lives for one paint (like S.states). */
+  function buildIdx() {
+    const byRe = new Map(), byTurn = new Map(), props = new Map();
+    for (const e of store.entries) {
+      if (!isMarker(e)) continue;
+      if (e.re != null) byRe.set(e.re, (byRe.get(e.re) || 0) + 1);
+      if (e.data?.live && e.data.turn) byTurn.set(e.data.turn, (byTurn.get(e.data.turn) || 0) + 1);
+    }
+    for (const p of store.state?.proposals || []) {
+      if (!openProposal(p)) continue;
+      const host = proposalHost(p);
+      if (!props.has(host)) props.set(host, []);
+      props.get(host).push(p);
+    }
+    return { byRe, byTurn, props, asks: newestOpenAsks() };
+  }
+  function withIdx(fn) {
+    if (S.idx) return fn();
+    S.idx = buildIdx();
+    try { return fn(); } finally { S.idx = null; }
+  }
   const failedOf = (e) => !!e.data?.error || FAILED.has(e.data?.status);
   const looksMd = (s) => /```|^\s{0,3}(#{1,3}\s|[-*+]\s|\d+[.)]\s|>|\|)|\*\*|`[^`]+`/m.test(s);
-  const shown = (e) => e.data?.turn || store.seat(e.from) ? store.shown(e.text, e.from) : String(e.text ?? '');
+  // an entry's text never changes once written: strip its marker lines once (per set of marker names), not per paint
+  const shownCache = new WeakMap();
+  const shown = (e) => {
+    if (!(e.data?.turn || store.seat(e.from))) return String(e.text ?? '');
+    const names = store.markerNames.join(',');
+    const c = shownCache.get(e);
+    if (c && c.names === names) return c.text;
+    const text = store.shown(e.text, e.from);
+    shownCache.set(e, { names, text });
+    return text;
+  };
   const replyToYou = (e) => e.kind === 'msg' && e.from !== HUMAN && e.data?.turn && !e.data.live && (e.to || []).includes(HUMAN);
   const emptyReply = (e, text = shown(e)) => replyToYou(e) && !text.trim() && !(e.refs || []).some(Boolean) &&
-    !failedOf(e) && !markersOf(e).length && !proposalsFor(e.seq).length;
+    !failedOf(e) && !markerCount(e) && !proposalsFor(e.seq).length;
 
   /** A failed / timed-out / stopped turn says so: what happened, its exit code, the error, and a way to its stderr. */
   function errBar(e) {
@@ -271,7 +307,7 @@ export function initChat(root, store, ui) {
     return m;
   }
   const isOpenAsk = (e) => e.kind === 'ask' && e.from !== HUMAN && (e.to || []).includes(HUMAN) && stateOf(e) === 'open' &&
-    newestOpenAsks().get(askKey(e))?.seq === e.seq;
+    (S.idx ? S.idx.asks : newestOpenAsks()).get(askKey(e))?.seq === e.seq;
   /** The answer field under an open question. What is typed survives repaints (kept per question in S.askDrafts),
    *  and sending answers the asker as a reply to that question. */
   function answerField(e) {
@@ -308,7 +344,7 @@ export function initChat(root, store, ui) {
   }
 
   const hasContent = (e) => replyToYou(e) || failedOf(e) || (e.text && e.text.trim()) ||
-    (e.refs || []).length || markersOf(e).length || proposalsFor(e.seq).length;
+    (e.refs || []).length || markerCount(e) || proposalsFor(e.seq).length;
   /* ---------------------------------------------------------------- 黑板: the log itself, in seq order */
   const boardItems = () => store.entries.filter((e) => e.kind !== 'mark');
   function boardStates() {
@@ -370,7 +406,16 @@ export function initChat(root, store, ui) {
     const was = S.atBottom;
     const older = all.length - items.length;
     const more = older > 0 ? h('button.ngo-btn.dashed.bb-more', { onclick: () => { S.boardLimit += 300; flow.dataset.sig = ''; S.atBottom = false; paintBoard(); } }, `更早的 ${older} 条`) : null;
-    fill(flow, more, items.length ? items.map((e) => boardRow(e, states)) : emptyChat());
+    // a row is drawn once and kept while its state is the same: a new entry adds one row instead of redrawing 300
+    const rows = items.map((e) => {
+      const k = (states.get(e.seq) ?? '') + (e.data?.live && store.turnById(e.data.turn)?.status === 'running' ? '*' : '') + '|' + store.archived;
+      const c = S.rows.get(e.seq);
+      if (c && c.k === k) return c.el;
+      const el = boardRow(e, states);
+      S.rows.set(e.seq, { k, el });
+      return el;
+    });
+    place(more ? [more, ...rows] : rows, items.length ? null : emptyChat);
     flow.dataset.sig = want;
     if (was) stick();
   }
@@ -380,30 +425,53 @@ export function initChat(root, store, ui) {
     const all = boardItems();
     boardN.textContent = all.length ? String(all.length) : '';
     if (S.mode === 'board') S.boardSeen = lastSeq();
+    const fresh = all.filter((e) => e.seq > S.boardSeen);
+    if (!fresh.length) { boardTab.querySelector('.cm-dot').hidden = true; return; }
     S.states = boardStates();
-    boardTab.querySelector('.cm-dot').hidden = S.mode === 'board' || !all.some((e) => e.seq > S.boardSeen && !(visible(e) && hasContent(e)));
-    S.states = null;
+    try { boardTab.querySelector('.cm-dot').hidden = S.mode === 'board' || !withIdx(() => fresh.some((e) => !(visible(e) && hasContent(e)))); }
+    finally { S.states = null; }
+  }
+
+  /** Put these nodes in the flow, moving what is already there instead of rebuilding it; only new ones are appended
+   *  when the old list is a prefix (the usual case: one more message). */
+  function place(nodes, empty) {
+    if (!nodes.length) { fill(flow, empty()); return; }
+    const cur = flow.children;
+    if (cur.length <= nodes.length && [...cur].every((c, i) => c === nodes[i])) flow.append(...nodes.slice(cur.length));
+    else flow.replaceChildren(...nodes);
   }
 
   function paintFlow() {
     S.states = boardStates(); // one reduction per paint, shared by every visibility test below
     try {
-      if (S.mode === 'board') { paintBoard(); return; }
-      const items = store.entries.filter((e) => visible(e) && hasContent(e));
-      const active = recipient() || '';
-      // the view's name is part of the signature: switching back from 黑板 always repaints, even with no messages
-      const want = 'chat|' + items.map((e) => e.seq + (replyToYou(e) && emptyReply(e) ? '-' : '') + (isOpenAsk(e) ? '?' : '') + (deliveryOf(e) || '')).join(',') + '|' + propSig() + '|' + active + '|' + (items.length ? '' : modelSig(active)) + '|' + store.archived;
-      if (flow.dataset.sig === want) return;
-      const was = S.atBottom;
-      const typing = document.activeElement?.closest?.('.chat-flow .ask-input');
-      const caret = typing ? [typing.dataset.seq, typing.selectionStart, typing.selectionEnd] : null;
-      fill(flow, items.length ? items.map(bubble) : emptyChat());
-      flow.dataset.sig = want;
-      if (caret) { const again = flow.querySelector(`.ask-input[data-seq="${caret[0]}"]`); if (again) { again.focus(); again.setSelectionRange(caret[1], caret[2]); } }
-      if (was) stick();
+      if (S.mode === 'board') { withIdx(paintBoard); return; }
+      withIdx(() => {
+        const items = store.entries.filter((e) => visible(e) && hasContent(e));
+        const active = recipient() || '';
+        // everything a bubble shows besides its own immutable entry; a bubble whose key is unchanged is reused as is
+        const keyOf = (e) => [e.seq, replyToYou(e) && emptyReply(e) ? '-' : '', isOpenAsk(e) ? '?' : '', deliveryOf(e) || '',
+          proposalsFor(e.seq).map((p) => p.seq).join('.'), store.label(e.from), whoOf(e.from, e.data?.turn), store.archived ? 'A' : ''].join('|');
+        const keys = items.map(keyOf);
+        // the view's name is part of the signature: switching back from 黑板 always repaints, even with no messages
+        const want = 'chat|' + keys.join(',') + '|' + active + '|' + (items.length ? '' : modelSig(active));
+        if (flow.dataset.sig === want) return;
+        const was = S.atBottom;
+        const typing = document.activeElement?.closest?.('.chat-flow .ask-input');
+        const caret = typing ? [typing.dataset.seq, typing.selectionStart, typing.selectionEnd] : null;
+        const nodes = items.map((e, i) => {
+          const c = S.bubbles.get(e.seq);
+          if (c && c.k === keys[i]) return c.el;
+          const el = bubble(e);
+          S.bubbles.set(e.seq, { k: keys[i], el });
+          return el;
+        });
+        place(nodes, emptyChat);
+        flow.dataset.sig = want;
+        if (caret) { const again = flow.querySelector(`.ask-input[data-seq="${caret[0]}"]`); if (again && document.activeElement !== again) { again.focus(); again.setSelectionRange(caret[1], caret[2]); } }
+        if (was) stick();
+      });
     } finally { S.states = null; }
   }
-  const propSig = () => (store.state?.proposals || []).map((p) => p.seq + (p.propose_state || p.state)).join(',') + '|' + store.entries.filter((e) => e.kind === 'worklog' || e.kind === 'pin').map((e) => e.seq).join(',');
   const modelSig = (id) => { const s = store.seat(id); return s ? [s.label, s.harness, s.model, s.effort, s.access, s.cwd].join('/') : ''; };
   function emptyChat() {
     const id = recipient();
@@ -663,7 +731,16 @@ export function initChat(root, store, ui) {
   store.on('state', all);
   store.on('entry', () => { paintFlow(); paintMode(); });
   store.on('entries', () => { paintFlow(); paintMode(); });
-  store.on('live', rafThrottle(() => { paintLive(); paintHead(); paintSendBtn(); paintFlow(); }));
+  // Live events come many times a second while seats stream. The flow only shows from them where your messages
+  // stand (queued / handed to the running turn), so it repaints only when that changed: running the flow's checks
+  // on every chunk kept a busy 1000-entry session's window at 84% CPU (2026-11-30).
+  let liveSig = '';
+  const flowLiveSig = () => [...(store.live?.values?.() || [])].map((L) => L.id + ':' + L.status + ':' + (L.injected || []).join('.')).join(',');
+  store.on('live', rafThrottle(() => {
+    paintLive(); paintHead(); paintSendBtn();
+    const sig = flowLiveSig();
+    if (sig !== liveSig) { liveSig = sig; paintFlow(); }
+  }));
   all();
   if (store.params?.get('view') === 'board') setMode('board');
   return { paint: all, head };

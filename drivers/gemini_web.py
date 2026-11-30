@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -31,6 +32,18 @@ from tool_proxy import ToolProxy, run_loop  # noqa: E402
 
 CFG = json.loads(Path(__file__).with_name('gemini_web.json').read_text(encoding='utf-8'))
 MARKERS = re.compile(r'^\[(?:END_)?UNTRUSTED_PAGE_CONTENT[^\]]*\].*$', re.M)
+
+
+def _act_commands():
+    """The board commands a lead may write in a reply (kit/defaults.json act.commands), for restore_hb_blocks."""
+    try:
+        d = json.loads((Path(__file__).resolve().parent.parent / 'kit' / 'defaults.json').read_text(encoding='utf-8'))
+        return [str(x) for x in (d.get('act') or {}).get('commands') or []]
+    except (OSError, ValueError):
+        return []
+
+
+ACT_COMMANDS = _act_commands()
 
 
 class Unavailable(Exception):
@@ -124,13 +137,33 @@ class Browser:
 
 
 J = json.dumps
-STATE_JS = '''
+# Which reply is this turn's. A long-lived conversation page can hold the same exchanges two or three times over, in
+# no particular order (2026-11-30: 30 replies on the page, 10 distinct, the newest in the middle), so neither "the
+# last reply on the page" nor a count of replies can be trusted. Every exchange sits in its own container with a
+# stable id: the exchange ids seen before sending are SEEN; this turn's reply is in a container with a new id, and of
+# its copies the one with the longest text is the live one. SEEN null = the plain last reply (nothing sent yet).
+PICK_JS = '''
 const C = %(cfg)s;
+const SEEN = %(seen)s;
+const resp = [...document.querySelectorAll(C.response)];
+const exIds = [...new Set([...document.querySelectorAll(C.exchange)].map(c => c.id).filter(Boolean))];
+let last = null;
+if (SEEN === null) {
+  last = resp[resp.length - 1] || null;
+} else {
+  let best = -1;
+  for (const c of document.querySelectorAll(C.exchange)) {
+    if (!c.id || SEEN.includes(c.id)) continue;
+    const r = c.querySelector(C.response);
+    const n = r ? ((r.querySelector(C.response_text) || {}).innerText || '').length : -1;
+    if (r && n > best) { best = n; last = r; }
+  }
+}
+'''
+STATE_JS = PICK_JS + '''
 const low = (s) => String(s || '').toLowerCase();
 const labelled = (rx) => [...document.querySelectorAll('button')].find(b => new RegExp(rx, 'i').test(b.getAttribute('aria-label') || ''));
 const editor = document.querySelector(C.editor);
-const resp = [...document.querySelectorAll(C.response)];
-const last = resp[resp.length - 1];
 const textEl = last && last.querySelector(C.response_text);
 const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], snack-bar-container, .mat-mdc-snack-bar-container')].map(d => d.innerText).join('\\n');
 const pageText = editor ? dialogs : document.body.innerText;
@@ -138,18 +171,22 @@ const hit = (words, text) => (words || []).find(w => low(text).includes(low(w)))
 const m = location.pathname.match(new RegExp(C.conversation_rx));
 return {host: location.host, convo: m ? m[1] : null, editor: !!editor,
         blocked: C.signin_hosts.includes(location.host) ? 'sign-in' : hit(C.blocked, pageText),
-        limit: hit(C.limit, dialogs + '\\n' + (last ? last.innerText.slice(0, 400) : '')),
-        responses: resp.length, queries: document.querySelectorAll(C.user_query).length,
+        // a quota notice is a dialog, or a short reply that already stopped; a reply that only talks about limits
+        // ("已达到上限" while reviewing this driver) is not one (cloud review, 2026-12-01)
+        limit: hit(C.limit, dialogs) || (last && !labelled(C.stop_label_rx) && (textEl ? textEl.innerText : '').length < (C.limit_reply_chars || 200)
+               ? hit(C.limit, last.innerText.slice(0, 400)) : null),
+        responses: resp.length, queries: document.querySelectorAll(C.user_query).length, ids: exIds, fresh: !!last,
         stop: !!labelled(C.stop_label_rx), animating: !!(last && last.querySelector(C.animating)),
         task_end: !!(last && C.task_end && last.querySelector(C.task_end)),
         footer: last ? last.querySelectorAll('button').length : 0,
         text: textEl ? textEl.innerText : '',
+        thinking: last && C.thinking && last.querySelector(C.thinking) ? last.querySelector(C.thinking).innerText : '',
         links: [...document.querySelectorAll('a[href*="/app/"]')].slice(0, 30).map(a => a.getAttribute('href'))};
 '''
 
 
-def state(b, page):
-    s = b.js(page, STATE_JS % {'cfg': J(CFG)})
+def state(b, page, seen=None):
+    s = b.js(page, STATE_JS % {'cfg': J(CFG), 'seen': J(seen)})
     if not isinstance(s, dict):
         raise RuntimeError(f'page state unreadable: {str(s)[:200]}')
     if s.get('blocked'):
@@ -292,7 +329,10 @@ const input = pick();
 if (!input) return 'no file input';
 const dt = new DataTransfer();
 for (const f of F) {
-  const bin = atob(f.b64), u = new Uint8Array(bin.length);
+  // a big file came ahead in pieces (window.__hbUp[ref]): one call carrying 15 MB broke the link to BrowserOS
+  const b64 = f.ref ? (window.__hbUp || {})[f.ref] || '' : f.b64;
+  if (f.ref) delete window.__hbUp[f.ref];
+  const bin = atob(b64), u = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
   dt.items.add(new File([u], f.name, {type: f.type}));
 }
@@ -304,9 +344,59 @@ SETTLED_JS = '''
 const A = __ATT__, names = __NAMES__;
 const box = document.querySelector('input-container') || document.body;
 const text = box.textContent || '';
-return {shown: names.filter(n => text.includes(n)).length, busy: !!box.querySelector(A.busy),
+// a document's chip shows its name without the extension ("hb-message-1" for hb-message-1.md, 2026-11-30)
+return {shown: names.filter(n => text.includes(n) || text.includes(n.replace(/\\.[^.]+$/, ''))).length, busy: !!box.querySelector(A.busy),
         menu: !!document.querySelector('.cdk-overlay-pane')};
 '''
+
+
+def make_bundle(root, cfg=CFG):
+    """The seat's workspace as one zip for the web app's cloud machine (it runs code there, without network, 2026-11-30):
+    the files git knows about (tracked and untracked-not-ignored; every file when it is not a repository), minus data
+    tables and keys (attach.deny_ext), the skip globs and oversized files, plus the local copy of the packages listed
+    in bundle.vendor under _hb_vendor/ (pytest is not installed there and cannot be). -> (path, files, MB, skipped)."""
+    import fnmatch
+    import importlib.util
+    import subprocess
+    import zipfile
+    bc = cfg.get('bundle') or {}
+    deny = {str(x).lower() for x in (cfg.get('attach') or {}).get('deny_ext') or []}
+    skip_globs = bc.get('skip_globs') or []
+    max_file = float(bc.get('skip_file_mb', 3)) * 2 ** 20
+    root = Path(root)
+    try:
+        listed = subprocess.run(['git', '-C', str(root), 'ls-files', '-co', '--exclude-standard', '-z'],
+                                capture_output=True, timeout=60, check=True).stdout.decode('utf-8', 'replace').split('\0')
+    except (OSError, subprocess.SubprocessError):
+        listed = [str(p.relative_to(root)).replace(os.sep, '/') for p in root.rglob('*')
+                  if p.is_file() and not ({'.git', 'node_modules', '__pycache__', '.venv'} & set(p.parts))]
+    out_dir = Path(tempfile.mkdtemp(prefix='hb-bundle-'))
+    zp = out_dir / str(bc.get('name') or 'workspace.zip')
+    n, skipped = 0, 0
+    with zipfile.ZipFile(zp, 'w', zipfile.ZIP_DEFLATED) as z:
+        for rel in filter(None, listed):
+            p = root / rel
+            if (not p.is_file() or os.path.splitext(rel)[1].lower() in deny
+                    or any(fnmatch.fnmatch(rel, g) for g in skip_globs) or p.stat().st_size > max_file):
+                skipped += 1
+                continue
+            z.write(p, rel)
+            n += 1
+        for name in bc.get('vendor') or []:
+            spec = importlib.util.find_spec(name)
+            if not spec or not spec.origin:
+                continue
+            src = Path(spec.origin)
+            if src.name == '__init__.py':
+                for f in src.parent.rglob('*'):
+                    if f.is_file() and '__pycache__' not in f.parts:
+                        z.write(f, '_hb_vendor/' + name + '/' + str(f.relative_to(src.parent)).replace(os.sep, '/'))
+            else:
+                z.write(src, '_hb_vendor/' + src.name)
+    mb = zp.stat().st_size / 2 ** 20
+    if mb > float(bc.get('max_mb', 25)):
+        raise RuntimeError(f'工作区打包后 {mb:.1f} MB，超过 {bc.get("max_mb", 25)} MB，没有上传')
+    return zp, n, mb, skipped
 
 
 def attach(b, page, files):
@@ -316,10 +406,20 @@ def attach(b, page, files):
     import mimetypes
     att = CFG.get('attach') or {}
     groups = {True: [], False: []}
-    for p in files:
+    piece = int(att.get('chunk_chars', 1_500_000))
+    for i, p in enumerate(files):
         kind = mimetypes.guess_type(p)[0] or 'application/octet-stream'
-        groups[kind.startswith(('image/', 'video/'))].append({'name': os.path.basename(p), 'type': kind,
-                                                               'b64': base64.b64encode(Path(p).read_bytes()).decode()})
+        data = base64.b64encode(Path(p).read_bytes()).decode()
+        item = {'name': os.path.basename(p), 'type': kind}
+        if len(data) > piece:  # sent ahead in pieces, put together in the page
+            ref = f'f{i}'
+            b.js(page, f'window.__hbUp = window.__hbUp || {{}}; window.__hbUp[{J(ref)}] = ""; return true;')
+            for k in range(0, len(data), piece):
+                b.js(page, f'window.__hbUp[{J(ref)}] += {J(data[k:k + piece])}; return window.__hbUp[{J(ref)}].length;', 60000)
+            item['ref'] = ref
+        else:
+            item['b64'] = data
+        groups[kind.startswith(('image/', 'video/'))].append(item)
     for media, payload in groups.items():
         if not payload:
             continue
@@ -363,14 +463,18 @@ def send(b, page, prompt, before):
     for _ in range(15):
         time.sleep(1)
         b.pump(page)
-        if state(b, page)['queries'] > before['queries']:
+        s = state(b, page)
+        if s['queries'] > before['queries'] or set(s.get('ids') or []) - set(before.get('ids') or []):
             return
     raise RuntimeError('点了发送，但网页没有收到这条消息')
 
 
-def tidy(md, cfg=CFG):
-    """The web app labels code blocks with a line of their own ("Python") just above the fence: fold it in."""
+def tidy(md, cfg=CFG, commands=None):
+    """The web app labels code blocks with a line of their own ("Python") just above the fence: fold it in.
+    A language it does not know ("hb") becomes "Code snippet" and is lost; with restore_hb_blocks, such a block whose
+    first line is a board command (`run --seat …`, the lead's dispatch) gets its hb back, or the board never runs it."""
     labels = {str(x).lower(): str(x) for x in cfg.get('code_labels') or []}
+    commands = ACT_COMMANDS if commands is None else commands
     lines, out, i = md.split('\n'), [], 0
     while i < len(lines):
         cur = lines[i].strip()
@@ -379,6 +483,12 @@ def tidy(md, cfg=CFG):
             j += 1
         if cur.lower() in labels and j < len(lines) and lines[j].strip() == '```':
             lang = cur.lower().replace(' ', '-') if cur.lower() != 'code snippet' else ''
+            k = j + 1
+            while k < len(lines) and not lines[k].strip():
+                k += 1
+            first = lines[k].split() if k < len(lines) and lines[k].strip() != '```' else []
+            if not lang and cfg.get('restore_hb_blocks') and first and first[0] in commands:
+                lang = 'hb'
             out.append('```' + lang)
             i = j + 1
             continue
@@ -387,23 +497,49 @@ def tidy(md, cfg=CFG):
     return '\n'.join(out).strip()
 
 
-def final_markdown(b, page):
-    b.js(page, 'document.querySelectorAll("[data-hb-read]").forEach(e => e.removeAttribute("data-hb-read"));'
-               f'const all = [...document.querySelectorAll({J(CFG["response"])})];'
-               f'const el = all.length && all[all.length - 1].querySelector({J(CFG["response_text"])});'
-               'if (el) el.setAttribute("data-hb-read", "1"); return !!el;')
-    md = MARKERS.sub('', b.call('read', {'page': page, 'format': 'markdown', 'selector': '[data-hb-read="1"]'})).strip()
+def final_markdown(b, page, seen=None):
+    b.js(page, PICK_JS % {'cfg': J(CFG), 'seen': J(seen)} +
+               'document.querySelectorAll("[data-hb-read]").forEach(e => e.removeAttribute("data-hb-read"));'
+               'const el = last && last.querySelector(C.response_text);'
+               'if (!el) return false;'
+               # a line break inside a paragraph is only a soft break: the markdown read joins the lines, and three
+               # [hb] lines become one broken command (2026-11-30). Make them hard breaks; code keeps its own.
+               'const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {acceptNode: (n) =>'
+               ' n.parentElement.closest("pre, code-block, code") ? NodeFilter.FILTER_REJECT'
+               ' : (n.nodeValue.includes("\\n") && n.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP)});'
+               'const hits = []; while (w.nextNode()) hits.push(w.currentNode);'
+               'for (const n of hits) { const f = document.createDocumentFragment();'
+               ' n.nodeValue.split("\\n").forEach((p, i) => { if (i) f.append(document.createElement("br")); f.append(p); });'
+               ' n.replaceWith(f); }'
+               'el.setAttribute("data-hb-read", "1"); return true;')
+    raw = b.call('read', {'page': page, 'format': 'markdown', 'selector': '[data-hb-read="1"]'})
+    # BrowserOS cuts a read at 5000 characters and keeps the whole text in a local file it names (2026-11-30: a
+    # 5077-character reply lost the end of its ```hb block, and the dispatch in it silently never ran)
+    cut = TRUNCATED_RX.search(raw)
+    if cut:
+        full = Path(cut.group(2).strip())
+        if not full.is_file():
+            raise RuntimeError(f'回答只读到前一部分（共 {cut.group(1)} 字），全文文件找不到：{full}')
+        raw = full.read_text(encoding='utf-8', errors='replace')
+    md = MARKERS.sub('', TRUNCATED_RX.sub('', raw)).strip()
     return tidy(md)
+
+
+TRUNCATED_RX = re.compile(r'Content truncated at \d+ chars\. Full content \((\d+) chars\) saved to: *(\S[^\r\n]*)')
 
 
 def answer(b, page, before, handle):
     poll, need = float(CFG.get('poll_sec', 2)), int(CFG.get('stable_polls', 2))
     end = time.time() + float(CFG.get('answer_timeout_sec', 1800))
     shown, last_len, stable = '', -1, 0
+    labels = {str(x).strip().lower() for x in CFG.get('code_labels') or []}
+    th = CFG.get('thinking_steps') or {}
+    skip = re.compile(th['skip_rx'], re.I) if th.get('skip_rx') else None
+    seen_steps = set()
     while time.time() < end:
         time.sleep(poll)
         b.pump(page)
-        s = state(b, page)
+        s = state(b, page, before.get('ids'))
         if os.environ.get('HB_GEMINI_DEBUG'):
             sys.stderr.write('[gemini-web] state ' + J({k: s.get(k) for k in ('responses', 'queries', 'stop', 'animating',
                                                                            'footer', 'convo')}) + f' len={len(s.get("text") or "")}\n')
@@ -412,9 +548,20 @@ def answer(b, page, before, handle):
         if s['convo'] and not handle['sent']:
             emit({'event': 'init', 'conversation_id': s['convo']})
             handle.update(sent=True, id=s['convo'])
-        if s['responses'] <= before['responses']:
+        if not s.get('fresh') if before.get('ids') is not None else s['responses'] <= before['responses']:
             continue
-        text = s['text'] or ''
+        # Task mode thinks for tens of seconds before it writes: its step titles go to the live feed as they appear,
+        # like tool calls, so the bubble is not still all that time (2026-11-30)
+        for line in (s.get('thinking') or '').split('\n'):
+            line = line.strip()
+            if line and line not in seen_steps and not (skip and skip.search(line)):
+                seen_steps.add(line)
+                label = str(th.get('label') or '{text}').format(text=line[:int(th.get('chars', 60))])
+                for st in ('ACTIVE', 'DONE'):
+                    emit({'event': 'step_update', 'step_update': {'step_index': 200 + len(seen_steps), 'step_type': label,
+                                                                  'state': st}})
+        # the page's text has a code block's language on a line of its own ("Code snippet"): not part of the answer
+        text = '\n'.join(x for x in (s['text'] or '').split('\n') if x.strip().lower() not in labels)
         if text.startswith(shown) and len(text) > len(shown):
             emit({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'ACTIVE',
                                                           'text_delta': text[len(shown):]}})
@@ -466,6 +613,8 @@ def main():
     ap.add_argument('--root', action='append', default=[], help='a folder files may come from, besides the cwd')
     ap.add_argument('--tools', dest='tools', action='store_true', default=None, help='read-only local tools (default: data)')
     ap.add_argument('--no-tools', dest='tools', action='store_false')
+    ap.add_argument('--bundle', action='store_true',
+                    help="send the workspace as a zip for the web app's cloud machine (tests, scripts; data tables never)")
     a = ap.parse_args()
     prompt = sys.stdin.buffer.read().decode('utf-8', 'replace').strip()
     if not prompt:
@@ -500,11 +649,33 @@ def main():
             if files:
                 attach(b, page, files)
             emit({'event': 'step_update', 'step_update': {'step_index': 1, 'step_type': label, 'state': 'DONE'}})
+        if a.bundle:  # the workspace goes up as a zip; the note in front of the message says how to use it
+            bc = CFG.get('bundle') or {}
+            emit({'event': 'step_update', 'step_update': {'step_index': 2, 'step_type': '打包工作区', 'state': 'ACTIVE'}})
+            zp, n, mb, left_out = make_bundle(os.getcwd())
+            attach(b, page, [str(zp)])
+            label = str(bc.get('label') or '{files}').format(files=n, mb=f'{mb:.1f}', skipped=left_out)
+            emit({'event': 'step_update', 'step_update': {'step_index': 2, 'step_type': label, 'state': 'DONE'}})
+            prompt = str(bc.get('note') or '').format(name=zp.name, files=n) + prompt
+        long_dir = []
+
         def ask(message):
+            # the page's input box takes about 137 000 characters (2026-11-30: 13 whole files in one round of the
+            # read-only tools came to 204 845 and the paste fell short): a longer message goes as an attached file,
+            # with a short note in the box. The file lives in a temp folder, never in the project.
+            limit = int(CFG.get('paste_max_chars') or 0)
+            if limit and len(message) > limit:
+                if not long_dir:
+                    long_dir.append(Path(tempfile.mkdtemp(prefix='hb-gemini-')))
+                p = long_dir[0] / f'hb-message-{len(list(long_dir[0].iterdir())) + 1}.md'
+                p.write_bytes(message.encode('utf-8'))
+                attach(b, page, [str(p)])
+                message = str(CFG.get('long_message') or '{name}').format(
+                    name=p.name, chars=len(message), head=message[:int(CFG.get('long_message_head', 1500))])
             pre = state(b, page)
             send(b, page, message, pre)
             answer(b, page, pre, handle)
-            return final_markdown(b, page)
+            return final_markdown(b, page, pre.get('ids'))
 
         cfg_tools = CFG.get('tools') or {}
         use_tools = cfg_tools.get('enabled', True) if a.tools is None else a.tools
