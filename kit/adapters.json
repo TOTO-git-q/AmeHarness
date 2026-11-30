@@ -251,6 +251,7 @@
     "default_access": "read",
     "handle": "stream",
     "resume_handle_check": true,
+    "resume_fail": ["打不开原来的对话"],
     "parser": "agy-stream",
     "clear_env": [],
     "models": [
