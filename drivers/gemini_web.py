@@ -380,7 +380,13 @@ def make_bundle(root, cfg=CFG):
                     or any(fnmatch.fnmatch(rel, g) for g in skip_globs) or p.stat().st_size > max_file):
                 skipped += 1
                 continue
-            z.write(p, rel)
+            if rel in (bc.get('executable') or []):
+                info = zipfile.ZipInfo(rel, date_time=time.localtime(p.stat().st_mtime)[:6])
+                info.external_attr = 0o100755 << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                z.writestr(info, p.read_bytes())
+            else:
+                z.write(p, rel)
             n += 1
         for name in bc.get('vendor') or []:
             spec = importlib.util.find_spec(name)

@@ -581,7 +581,10 @@ def process_create_time(pid):
         return -1
     try:  # pragma: no cover
         with open(f'/proc/{pid}/stat') as f:
-            return int(f.read().rsplit(')', 1)[1].split()[19])
+            fields = f.read().rsplit(')', 1)[1].split()
+        if fields[0] == 'Z':  # exited, not yet reaped by its parent: not alive (Linux, 2026-12-01)
+            return None
+        return int(fields[19])
     except Exception:
         return -1
 
@@ -621,7 +624,11 @@ def kill_tree(pid, create_time=None) -> bool:
         r = subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True)
         return r.returncode == 0
     try:  # pragma: no cover
-        os.killpg(os.getpgid(pid), signal.SIGKILL)
+        # never the group we are in ourselves (a test's sleeper shares pytest's group, 2026-12-01)
+        if os.getpgid(pid) != os.getpgid(0):
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
         return True
     except OSError:
         return False

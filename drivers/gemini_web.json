@@ -33,6 +33,7 @@
     "max_mb": 25,
     "skip_file_mb": 3,
     "skip_globs": ["shots/*", "_attic/*", "*.zip", "*.exe", "*.dll"],
+    "executable": ["hb"],
     "vendor": ["pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments", "py"],
     "label": "打包工作区 {files} 个文件 {mb} MB",
     "note": "【云端工作区】附件 {name} 是这个工作区的代码（{files} 个文件，git 管的文件加上没提交的改动；数据表和密钥类文件不在里面）。在你的云端运行环境里解压它，在解压出的目录里做事；要跑测试用 PYTHONPATH=_hb_vendor python3 -m pytest（pytest 在 _hb_vendor 里，环境没网也能用）。命令的输出原样贴回来；在云端改过的代码，最后给出一份 unified diff（git diff 的格式），本机会照着打上去。\n\n"
