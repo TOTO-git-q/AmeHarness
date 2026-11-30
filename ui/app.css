@@ -555,6 +555,12 @@ body.offline #board { filter: grayscale(.6); }
 .hb-win .ngo-titlebar > img { width: 16px; height: 16px; }
 .hb-win .ngo-window-body { font-size: 12px; }
 .hb-win.inactive .ngo-titlebar { color: var(--ngo-muted); }
+/* `.ngo-window > :not(.ngo-titlebar)…` boxes every child of a window; the grip is only its corner, so out-rank it */
+.ngo-window > .hb-win-grip.hb-win-grip { position: absolute; right: 3px; bottom: 3px; z-index: 2; width: 12px; height: 12px;
+  cursor: nwse-resize; background: transparent; border: 0;
+  border-right: var(--ngo-bw) solid var(--ngo-ink-purple); border-bottom: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.hb-win.resized > .ngo-window-body { flex: 1; min-height: 0; overflow: auto; }
+.hb-win.resized .seat-win { width: auto; height: 100%; }
 .win-tabs { flex: none; }
 .nick-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .nick-btn { flex: none; display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 1px solid transparent; border-radius: 0; background: transparent; opacity: .45; cursor: pointer; }

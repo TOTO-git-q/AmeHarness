@@ -120,6 +120,27 @@ export function openWindow(o) {
     const up = () => { bar.removeEventListener('pointermove', mv); bar.removeEventListener('pointerup', up); };
     bar.addEventListener('pointermove', mv); bar.addEventListener('pointerup', up);
   });
+  // resize by the bottom-right corner (2026-11-30: a seat window opened low on the screen left its tabs no room and
+  // could not be made bigger); once resized the window keeps that size and its body scrolls inside it
+  const grip = h('div.hb-win-grip', { 'aria-hidden': 'true' });
+  el.append(grip);
+  grip.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const r = el.getBoundingClientRect(), sx = e.clientX, sy = e.clientY;
+    el.classList.add('resized');
+    // on the whole page, not by pointer capture on the 12px grip: capture did not deliver the moves (2026-11-30)
+    const mv = (ev) => {
+      el.style.maxWidth = 'none';
+      el.style.maxHeight = 'none';
+      el.style.minWidth = '0';
+      el.style.width = clamp(r.width + ev.clientX - sx, 280, window.innerWidth - r.left - 4) + 'px';
+      el.style.height = clamp(r.height + ev.clientY - sy, 180, window.innerHeight - r.top - 4) + 'px';
+    };
+    const up = () => { window.removeEventListener('pointermove', mv, true); window.removeEventListener('pointerup', up, true); };
+    window.addEventListener('pointermove', mv, true);
+    window.addEventListener('pointerup', up, true);
+  });
   activate(w);
   pop(el, o.origin);
   // a fit window that grows later (another tab, more rows) is nudged back inside the screen
@@ -136,7 +157,7 @@ export function openWindow(o) {
 function belowOrigin(origin, W, H, el) {
   const r = origin.getBoundingClientRect();
   const room = window.innerHeight - r.bottom - 14;
-  if (room >= Math.min(H, 320)) {
+  if (room >= H) { // only when the whole window fits below: a capped one squeezed its tabs to a sliver
     // capped to the room below, so a taller tab later scrolls inside instead of climbing over the node
     el.style.maxHeight = room + 'px';
     return { x: r.left - 4, y: r.bottom + 8 };

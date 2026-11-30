@@ -11,6 +11,14 @@
   "menu_items": "[role=\"menuitem\"], [role=\"menuitemradio\"], .mat-mdc-menu-item",
   "models": {"auto": "Auto", "hydrogen": "Hydrogen", "neon": "Neon", "carbon": "Carbon"},
   "efforts": {"low": "Low", "medium": "Medium", "high": "High"},
+  "work_mode": {
+    "_doc": "The Chat | Task switch above the input box of a new chat. default = which one a new conversation uses (task: Chat runs into the account's limit sooner, 2026-11-30); --mode overrides. The switch only exists on a new chat: a resumed conversation keeps the mode it started in. If the page has no switch, the driver says so on stderr and goes on in whatever mode the page is in.",
+    "default": "task",
+    "button": "gem-segmented-button button",
+    "pressed_attr": "aria-pressed",
+    "labels": {"chat": "Chat", "task": "Task"}
+  },
+  "task_end": "[data-test-id=\"status-footer\"], spark-waiting-for-user-banner > *",
   "response": "model-response",
   "response_text": "message-content .markdown",
   "animating": ".animating",
@@ -32,8 +40,8 @@
     "round_label": "本地工具 第 {round} 轮：{summary}"
   },
   "attach": {
-    "_doc": "Files the web seat reads: they are uploaded to Google with the message, so only what the message itself names (paths written in it, images Harness attaches) and only inside the seat's folder or its added folders; data tables never (they may hold row-level patient data under a data-use agreement). mention = turn file paths written in the message into attachments; deny_ext = never uploaded; limits per file and per message.",
-    "mention": true,
+    "_doc": "Files the web seat reads: they are uploaded to Google with the message, so only what the message itself names (paths written in it, images Harness attaches) and only inside the seat's folder or its added folders; data tables never (they may hold row-level patient data under a data-use agreement). mention = also turn file paths written in the prompt into attachments (off: a Harness prompt carries the whole discussion, so it picked up every path ever mentioned and the uploads stalled the turn, 2026-11-30; the read-only tools read files instead); deny_ext = never uploaded; limits per file and per message.",
+    "mention": false,
     "max_files": 10,
     "max_mb_each": 10,
     "max_mb_total": 20,

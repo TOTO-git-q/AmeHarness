@@ -5,7 +5,8 @@ Harness runs it like any other CLI (kit/adapters.json "gemini-web"): the prompt 
 stdout in the agy stream format the kernel already reads (init with the conversation id, text deltas, one result).
 The browser is BrowserOS, driven through its MCP endpoint over plain HTTP; nothing outside the standard library.
 
-    python gemini_web.py [--model hydrogen|neon|carbon|auto] [--effort low|medium|high] [--conversation ID] < prompt
+    python gemini_web.py [--model hydrogen|neon|carbon|auto] [--effort low|medium|high] [--mode task|chat]
+                         [--conversation ID] < prompt
 
 - A fresh conversation per new lease; resuming opens the conversation's own page again, so the web app keeps its
   memory of the thread.
@@ -140,6 +141,7 @@ return {host: location.host, convo: m ? m[1] : null, editor: !!editor,
         limit: hit(C.limit, dialogs + '\\n' + (last ? last.innerText.slice(0, 400) : '')),
         responses: resp.length, queries: document.querySelectorAll(C.user_query).length,
         stop: !!labelled(C.stop_label_rx), animating: !!(last && last.querySelector(C.animating)),
+        task_end: !!(last && C.task_end && last.querySelector(C.task_end)),
         footer: last ? last.querySelectorAll('button').length : 0,
         text: textEl ? textEl.innerText : '',
         links: [...document.querySelectorAll('a[href*="/app/"]')].slice(0, 30).map(a => a.getAttribute('href'))};
@@ -200,6 +202,26 @@ def choose(b, page, word):
     b.pump(page)
     if b.js(page, f'return !!document.querySelector({J(CFG["menu_items"])})') is True:
         b.call('act', {'page': page, 'kind': 'press', 'key': 'Escape', 'diff': 'none'})
+
+
+def work_mode(b, page, mode):
+    """Flip the Chat | Task switch of a new chat to `mode`. Clicked from page script: the switch ignores a trusted
+    click at its centre (2026-11-30). Not fatal: without the switch the turn goes on in the page's own mode."""
+    wm = CFG.get('work_mode') or {}
+    word = (wm.get('labels') or {}).get(mode or '')
+    if not word:
+        return
+    find = (f'const bs = [...document.querySelectorAll({J(wm["button"])})];'
+            f'const want = bs.find(x => (x.innerText || "").trim().toLowerCase() === {J(word.lower())});')
+    pressed = f'want.getAttribute({J(wm.get("pressed_attr", "aria-pressed"))}) === "true"'
+    for _ in range(10):
+        r = b.js(page, find + f'if (!want) return "none"; if ({pressed}) return "on"; want.click();'
+                       f'await new Promise(r => setTimeout(r, 400)); return {pressed} ? "on" : "off";')
+        if r == 'on':
+            return
+        time.sleep(1)
+        b.pump(page)
+    sys.stderr.write(f'[gemini-web] 没切到 {word} 模式（{"找不到切换按钮" if r == "none" else "点了没反应"}），按网页现在的模式发\n')
 
 
 CONTENT_RX = re.compile(r'[\s\-*#>`|]')
@@ -316,7 +338,7 @@ def attach(b, page, files):
             b.call('act', {'page': page, 'kind': 'press', 'key': 'Escape', 'diff': 'none'})
         if isinstance(s, dict) and s.get('shown', 0) >= len(names) and not s.get('busy'):
             return
-    raise RuntimeError('附件没有在规定时间内传完')
+    sys.stderr.write('[gemini-web] 附件没有在规定时间内传完，照常发送\n')  # a stuck upload must not fail the turn
 
 
 def send(b, page, prompt, before):
@@ -397,7 +419,9 @@ def answer(b, page, before, handle):
             emit({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'ACTIVE',
                                                           'text_delta': text[len(shown):]}})
             shown = text
-        done = not s['stop'] and not s['animating'] and s['footer'] > 0
+        # Chat: the reply stops animating and grows its row of buttons. Task: the first paragraph keeps its animating
+        # class and there are no buttons; the reply ends with a status line (done, or waiting for the person) instead.
+        done = not s['stop'] and (s.get('task_end') or (not s['animating'] and s['footer'] > 0))
         stable = stable + 1 if done and len(text) == last_len else 0
         last_len = len(text)
         if done and stable >= need - 1:
@@ -436,6 +460,8 @@ def main():
     ap.add_argument('--model')
     ap.add_argument('--effort')
     ap.add_argument('--conversation')
+    ap.add_argument('--mode', choices=sorted((CFG.get('work_mode') or {}).get('labels') or {}) or None,
+                    help='Chat or Task for a new conversation (default: data)')
     ap.add_argument('--file', action='append', default=[], help='a file to attach (repeatable)')
     ap.add_argument('--root', action='append', default=[], help='a folder files may come from, besides the cwd')
     ap.add_argument('--tools', dest='tools', action='store_true', default=None, help='read-only local tools (default: data)')
@@ -457,6 +483,8 @@ def main():
         before = wait_ready(b, page)
         if a.conversation and before['convo'] != a.conversation:
             fail(f'打不开原来的对话 {a.conversation}', 3)
+        if not a.conversation:  # the switch is only on a new chat; a conversation keeps the mode it started in
+            work_mode(b, page, a.mode or (CFG.get('work_mode') or {}).get('default'))
         choose(b, page, (CFG.get('models') or {}).get(a.model or '', a.model if a.model and a.model != 'auto' else None))
         choose(b, page, (CFG.get('efforts') or {}).get(a.effort or '', None))
         before = state(b, page)

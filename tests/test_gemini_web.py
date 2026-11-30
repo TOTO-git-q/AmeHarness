@@ -43,6 +43,9 @@ class FakePage:
         self.uploads = []
         self.loaded = None  # the conversation whose own page was opened (its address carries the id from the start)
         self.menu_open = False
+        self.mode = 'chat'  # a new chat starts on Chat; the driver flips the switch
+        self.has_switch = True
+        self.switched = []
 
     @property
     def answer(self):
@@ -53,10 +56,12 @@ class FakePage:
             self.polls_after += 1
         growing = bool(self.n) and self.polls_after < 3
         text = self.answer[: max(1, len(self.answer) * self.polls_after // 3)] if self.n else ''
+        task = self.mode == 'task'  # a Task reply keeps its animating class, has no buttons, and ends on a status line
         return {'host': 'gemini.google.com', 'convo': self.loaded or (self.convo if self.n and self.polls_after > 1 else None),
                 'editor': True, 'blocked': self.blocked, 'limit': self.limit,
                 'responses': self.base + self.n, 'queries': self.base + self.n,
-                'stop': growing, 'animating': growing, 'footer': 0 if growing else 5, 'text': text,
+                'stop': growing, 'animating': growing or (task and bool(self.n)),
+                'footer': 0 if growing or task else 5, 'task_end': task and bool(self.n) and not growing, 'text': text,
                 'links': ['/app/' + self.convo] if self.n else []}
 
     def tool(self, name, args):
@@ -93,6 +98,12 @@ class FakePage:
             if 'ClipboardEvent' in code:  # the driver pastes (a typed line break would send early)
                 self.typed = json.loads(code.split('setData("text/plain", ', 1)[1].split(');ed.dispatchEvent', 1)[0])
                 return WRAP.format(json.dumps(self.typed, ensure_ascii=False))
+            if 'gem-segmented-button' in code:  # the Chat | Task switch of a new chat
+                if not self.has_switch or self.loaded:
+                    return WRAP.format('"none"')
+                self.mode = json.loads(code.split('toLowerCase() === ', 1)[1].split(');', 1)[0])
+                self.switched.append(self.mode)
+                return WRAP.format('"on"')
             if 'WANT_MEDIA' in code:  # an upload: remember what went into which input
                 files = json.loads(code.split('F = ', 1)[1].split(', WANT_MEDIA', 1)[0])
                 self.uploads.append([f['name'] for f in files])
@@ -155,6 +166,25 @@ def test_a_new_conversation_streams_reports_its_id_and_closes_the_tab():
     assert ''.join(e['step_update']['text_delta'] for e in out if e['event'] == 'step_update') == '好的，收到。'
     assert page.messages[0].endswith('你好') and 'hb-tools' in page.messages[0]  # the tool primer, then the question
     assert page.opened == ['https://gemini.google.com/app'] and page.closed == [7]
+    assert page.switched == ['task']  # a new conversation goes to Task by default and finishes on its status line
+
+
+def test_chat_mode_can_be_asked_for_and_a_page_without_the_switch_still_answers():
+    page = FakePage()
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '你好', '--mode', 'chat', '--no-tools')
+        assert rc == 0 and page.switched == ['chat']
+        bare = FakePage()
+        bare.has_switch = False
+        srv2, url2 = serve(bare)
+        try:
+            rc2, out2 = run_driver(url2, '你好', '--no-tools')
+        finally:
+            srv2.shutdown()
+    finally:
+        srv.shutdown()
+    assert rc2 == 0 and out2[-1]['result']['status'] == 'SUCCESS' and bare.mode == 'chat'
 
 
 def test_resuming_opens_the_same_conversation():
@@ -167,6 +197,7 @@ def test_resuming_opens_the_same_conversation():
     assert page.opened == ['https://gemini.google.com/app/feedbeef0001']
     assert rc == 0 and out[0] == {'event': 'init', 'conversation_id': 'feedbeef0001'}
     assert [e['conversation_id'] for e in out if e['event'] == 'init'] == ['feedbeef0001']  # the same thread, once
+    assert page.switched == []  # a conversation keeps the mode it started in
 
 
 def test_a_page_that_wants_a_person_stops_the_turn_and_keeps_the_tab():
@@ -237,12 +268,14 @@ def test_only_named_files_inside_the_seats_folders_and_never_data_tables(tmp_pat
     monkeypatch.chdir(work)
     prompt = (f'请看 docs/plan.md，图在 `fig 1.png`，数据在 patients.csv，另外 {other / "secret.md"} 和 big.pdf。'
               '格式参考 a.docx @ p[14]。')
-    files, skipped = G.collect_files(prompt, [], [str(work)])
+    on = {**G.CFG, 'attach': {**G.CFG['attach'], 'mention': True}}  # path scanning is off by default; the rules hold when on
+    assert G.collect_files(prompt, [], [str(work)])[0] == []
+    files, skipped = G.collect_files(prompt, [], [str(work)], on)
     assert sorted(os.path.basename(f) for f in files) == ['fig 1.png', 'plan.md']  # unnamed.md is never sent
     why = dict((os.path.basename(n), w) for n, w in skipped)
     assert why['patients.csv'].startswith('数据表') and why['secret.md'].startswith('不在')
     assert why['big.pdf'].startswith('超过单个文件上限') and 'a.docx' not in why  # an example path, not a file: silent
-    files, _ = G.collect_files('看 ../other/secret.md', [], [str(work), str(other)])  # an added folder may be read
+    files, _ = G.collect_files('看 ../other/secret.md', [], [str(work), str(other)], on)  # an added folder may be read
     assert [os.path.basename(f) for f in files] == ['secret.md']
     files, skipped = G.collect_files('', [str(work / 'missing.png')], [str(work)])
     assert files == [] and skipped[0][1] == '找不到这个文件'  # what Harness attaches must exist
@@ -254,12 +287,13 @@ def test_a_named_file_is_uploaded_before_the_message_goes(tmp_path):
     page = FakePage()
     srv, url = serve(page)
     try:
-        rc, out = run_driver(url, '读一下 notes.md 和 shot.png，再看 rows.csv', cwd=str(tmp_path))
+        rc, out = run_driver(url, '读一下 notes.md 和这张图', '--file', 'shot.png', '--file', 'notes.md', '--file', 'rows.csv',
+                             cwd=str(tmp_path))
     finally:
         srv.shutdown()
     assert rc == 0, out
     assert sorted(page.uploads) == [['notes.md'], ['shot.png']]  # documents and pictures through their own inputs
-    assert any(e['event'] == 'step_update' and e['step_update']['step_type'].startswith('附件 2 个') for e in out)
+    assert any(e['event'] == 'step_update' and e['step_update']['step_type'] == '附件 2 个（没传 1 个）' for e in out)
 
 
 def test_the_web_model_reads_local_files_through_the_tool_loop(tmp_path):

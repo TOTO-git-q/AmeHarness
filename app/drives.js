@@ -82,6 +82,33 @@ async function openSeat(c, id, tab) {
 async function seatWindow(c) { await openSeat(c); await sleep(800); return c.done(); }
 async function seatShifts(c) { await openSeat(c, await c.js(LEASED), 'shifts'); return c.done(); }
 async function seatActions(c) { await openSeat(c, await c.js(PICK_WORKER), 'ops'); return c.done(); }
+/** A seat window fits the screen, the corner grip resizes it by a real drag, and a shrunken window scrolls its body. */
+async function seatResize(c) {
+  const id = await openSeat(c, await c.js(PICK_WORKER), 'ops');
+  const W = `.hb-win[data-win="seat:${id}"]`;
+  const box = () => c.rect(W);
+  const vh = await c.js('innerHeight');
+  const a = await box();
+  c.check('opens inside the screen', a && a.y >= 0 && a.y + a.h <= vh + 1, a && [a.y, a.h, vh]);
+  const g = await c.rect(`${W} > .hb-win-grip`);
+  c.check('corner grip', g);
+  if (!g) return c.done();
+  const drag = async (dx, dy) => {
+    const x = g.x + g.w / 2, y = g.y + g.h / 2;
+    c.wc.sendInputEvent({ type: 'mouseMove', x: Math.round(x), y: Math.round(y) }); await sleep(40);
+    c.wc.sendInputEvent({ type: 'mouseDown', x: Math.round(x), y: Math.round(y), button: 'left', clickCount: 1 }); await sleep(40);
+    for (let i = 1; i <= 8; i++) { c.wc.sendInputEvent({ type: 'mouseMove', x: Math.round(x + dx * i / 8), y: Math.round(y + dy * i / 8), modifiers: ['leftButtonDown'] }); await sleep(30); }
+    c.wc.sendInputEvent({ type: 'mouseUp', x: Math.round(x + dx), y: Math.round(y + dy), button: 'left', clickCount: 1 }); await sleep(200);
+  };
+  await drag(-120, -Math.min(260, a.h - 160));
+  const b = await box();
+  c.check('drag shrinks it', b && b.w < a.w - 60 && b.h < a.h - 60, b && [a.w, a.h, b.w, b.h]);
+  const scroll = await c.js(`(() => { const body = document.querySelector('${W} > .ngo-window-body'); body.scrollTop = 1e6;
+    return {over: body.scrollHeight > body.clientHeight + 2, top: body.scrollTop, style: getComputedStyle(body).overflowY}; })()`);
+  c.check('shrunken body scrolls to its end', scroll && scroll.over && scroll.top > 0 && scroll.style === 'auto', scroll);
+  await sleep(300); await c.move(5, 500);
+  return c.done();
+}
 async function relay(c) {
   await c.clickSel('.relay-btn');
   c.check('relay window', await c.waitFor(`document.querySelector('.hb-win[data-win="relay"] svg rect')`));
@@ -288,7 +315,7 @@ async function blackboard(c, act = false) {
   return c.done();
 }
 
-module.exports = { ctx, 'hover-node': hoverNode, 'hover-badge': hoverBadge, 'seat-window': seatWindow, 'seat-shifts': seatShifts, 'seat-actions': seatActions,
+module.exports = { ctx, 'hover-node': hoverNode, 'hover-badge': hoverBadge, 'seat-window': seatWindow, 'seat-shifts': seatShifts, 'seat-actions': seatActions, 'seat-resize': seatResize,
   relay, inspector, sessions, 'delete-confirm': deleteConfirm, 'anchor-to-chat': anchorToChat, compare, settle, blackboard, 'blackboard-act': (c) => blackboard(c, true),
   workbench, workbenchChecks };
 module.exports.probe = async (c) => {
