@@ -383,7 +383,10 @@ class Handler(BaseHTTPRequestHandler):
             if method == 'GET':
                 return J({'ok': True, 'seats': B.get_state(sid)['seats']})
             if method == 'POST':
-                return J({'ok': True, 'seat': B.add_seat(sid, self._body())})
+                body = self._body()
+                if not isinstance(body, dict):
+                    raise B.BoardError('seat body must be a JSON object')
+                return J({'ok': True, 'seat': B.add_seat(sid, body)})
         m = re.match(r'^/seats/([^/]+)(?:/(run|stop|release|preview|fork|queue|worktree(?:/merge)?))?$', rest)
         if m:
             seat, act = m.group(1), m.group(2)
