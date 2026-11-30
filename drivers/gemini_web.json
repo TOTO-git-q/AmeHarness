@@ -26,7 +26,7 @@
   "user_query": "user-query",
   "signin_hosts": ["accounts.google.com"],
   "blocked": ["unusual traffic", "not a robot", "captcha", "verify it's you", "异常流量", "不是机器人", "验证您的身份"],
-  "limit": ["reached your limit", "limit reached", "come back later", "已达到上限", "稍后再试"],
+  "limit": ["reached your limit", "reached your current usage limit", "limit reached", "come back later", "已达到上限", "稍后再试", "用量上限"],
   "bundle": {
     "_doc": "--bundle: the seat's workspace goes up as one zip, for the web app's cloud machine (Linux, 2 cores, 8 GB, Python 3.11, git, node; no network unless the person turns it on in Gemini's settings; files last for the conversation). The files git knows about, minus attach.deny_ext (data tables and keys never leave), skip_globs and files over skip_file_mb; vendor = local packages copied under _hb_vendor/ (pytest is not installed there and cannot be fetched). note = what goes in front of the message; label = the live-feed line.",
     "name": "workspace.zip",

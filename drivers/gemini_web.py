@@ -168,12 +168,19 @@ const textEl = last && last.querySelector(C.response_text);
 const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], snack-bar-container, .mat-mdc-snack-bar-container')].map(d => d.innerText).join('\\n');
 const pageText = editor ? dialogs : document.body.innerText;
 const hit = (words, text) => (words || []).find(w => low(text).includes(low(w))) || null;
+// the line that says it, so the person reads when it comes back ("Tasks will be available again on Dec 1 at 5:26 AM")
+const said = (words, text) => { const w = hit(words, text); if (!w) return null;
+  const lines = String(text || '').split('\\n').map(x => x.trim()).filter(Boolean);
+  const i = lines.findIndex(x => low(x).includes(low(w)));
+  return lines.slice(i, i + 2).join(' ').slice(0, 200) || w; };
 const m = location.pathname.match(new RegExp(C.conversation_rx));
 return {host: location.host, convo: m ? m[1] : null, editor: !!editor,
         blocked: C.signin_hosts.includes(location.host) ? 'sign-in' : hit(C.blocked, pageText),
         // a quota notice is a dialog, or a short reply that already stopped; a reply that only talks about limits
         // ("已达到上限" while reviewing this driver) is not one (cloud review, 2026-12-01)
-        limit: hit(C.limit, dialogs) || (last && !labelled(C.stop_label_rx) && (textEl ? textEl.innerText : '').length < (C.limit_reply_chars || 200)
+        // with the input box gone, a usage-limit banner under the conversation is the reason (2026-12-01: Task
+        // mode's allowance ran out, the box went grey and the model button fell back to Hydrogen)
+        limit: said(C.limit, dialogs) || (!editor ? said(C.limit, pageText) : null) || (last && !labelled(C.stop_label_rx) && (textEl ? textEl.innerText : '').length < (C.limit_reply_chars || 200)
                ? hit(C.limit, last.innerText.slice(0, 400)) : null),
         responses: resp.length, queries: document.querySelectorAll(C.user_query).length, ids: exIds, fresh: !!last,
         stop: !!labelled(C.stop_label_rx), animating: !!(last && last.querySelector(C.animating)),
@@ -209,6 +216,8 @@ def wait_ready(b, page):
         s = state(b, page)
         if s['editor']:
             return s
+        if s.get('limit'):  # the box is grey because the allowance is used up: say so now, not after the timeout
+            raise RuntimeError(f'Gemini 网页额度用完了：{s["limit"]}')
         time.sleep(1)
     raise RuntimeError('Gemini 网页没有打开输入框（超时）')
 
