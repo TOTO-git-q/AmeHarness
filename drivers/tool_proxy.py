@@ -12,7 +12,8 @@ The model asks in its reply with one fenced block whose info string is `hb-tools
 The caller runs the requests here, on this machine, and sends the results back into the same conversation; a reply
 without such a block is the final answer. Only folders the caller allows (the seat's working folder and its added
 folders) are visible, through their real paths (no link leads out); files with a denied extension (data tables, keys)
-are never read or searched; binary files are skipped; every result, every round and the number of rounds have caps.
+are never read or searched; binary files are skipped; results, rounds and their number can be capped (null in the data
+= no cap; the web seat runs without caps since 2026-11-30, only the minimum gap between messages stays).
 Nothing is ever written, run or fetched. Standard library only, so any driver can use it (drivers/gemini_web.py does).
 
     proxy = ToolProxy(roots, deny_ext=..., limits=...)
@@ -30,6 +31,7 @@ BLOCK_RX = re.compile(r'(?:^|\n)[ \t]*(?:```|~~~)[ \t]*hb-tools[ \t]*\n(.*?)\n[ 
 LABELLED_RX = re.compile(r'(?:^|\n)[ \t]*hb-tools[ \t]*\n(?:[ \t]*\n)*[ \t]*```[ \t]*\n(.*?)\n[ \t]*```[ \t]*(?=\n|$)',
                          re.S | re.I)
 FENCE_LINE_RX = re.compile(r'^[ \t]{0,3}(`{3,}|~{3,})(.*)$')
+NO_LIMIT = 10 ** 12
 DEFAULTS = {'max_rounds': 6, 'max_requests': 8, 'max_chars_per_result': 6000, 'max_chars_per_round': 24000,
             'max_read_lines': 300, 'max_grep_hits': 60, 'max_list_entries': 200, 'max_find_hits': 100,
             'max_depth': 3, 'max_file_mb': 2, 'min_gap_sec': 6}
@@ -107,6 +109,8 @@ class ToolProxy:
         self.roots = [os.path.realpath(r) for r in roots if r and os.path.isdir(r)]
         self.deny = {str(x).lower() for x in deny_ext or []}
         self.lim = {**DEFAULTS, **(limits or {})}
+        # a limit set to null in the data means no limit (2026-11-30: the owner wants the web model to read freely)
+        self.lim = {k: (NO_LIMIT if v is None and k != 'min_gap_sec' else v) for k, v in self.lim.items()}
         self.skip = set(skip_dirs or ())
         self.base = self.roots[0] if self.roots else os.getcwd()
 
@@ -267,7 +271,8 @@ class ToolProxy:
 
 def render(results, round_no, rounds, words):
     """The message that carries one round's results back to the model."""
-    parts = [words['results_head'].format(round=round_no, rounds=rounds)]
+    head = words['results_head_open'] if rounds >= NO_LIMIT else words['results_head']
+    parts = [head.format(round=round_no, rounds=rounds)]
     for i, (line, res) in enumerate(results, 1):
         parts.append(f'### {i}. {line}\n{res}')
     parts.append(words['last_round'] if round_no >= rounds else words['next'])
@@ -275,6 +280,7 @@ def render(results, round_no, rounds, words):
 
 
 WORDS = {'results_head': '【本地工具结果 第 {round}/{rounds} 轮】',
+         'results_head_open': '【本地工具结果 第 {round} 轮】',
          'next': '还要看别的就再写一个 hb-tools 代码块；看够了就直接给最终答复，最终答复里不要再写 hb-tools 块。',
          'last_round': '工具轮数已经用完。请根据已有的信息直接给出最终答复，不要再写 hb-tools 块。',
          'ran_out': '（工具轮数用完了，以上是根据已经看到的内容给出的答复）'}
@@ -284,10 +290,12 @@ def run_loop(ask, first, proxy, words=None, on_round=None, sleep=time.sleep, clo
     """Talk to a text-only model until it gives a final answer. ask(text) -> its reply; on_round(n, requests) is told
     before each round runs; a minimum gap is kept between messages so the page is not hammered."""
     w = {**WORDS, **(words or {})}
-    rounds, gap = int(proxy.lim['max_rounds']), float(proxy.lim['min_gap_sec'])
+    rounds, gap = int(proxy.lim['max_rounds']), float(proxy.lim['min_gap_sec'] or 0)
     last = clock()  # when the last message went out: the gap counts from send to send
     reply = ask(first)
-    for n in range(1, rounds + 1):
+    n = 0
+    while n < rounds:
+        n += 1
         requests = parse(reply)
         if requests is None:
             return reply

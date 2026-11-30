@@ -469,7 +469,7 @@ worktree 的去留跟着会话生命周期：**归档**原样保留；**永久�
 
 ### 8.21 自带驱动：网页版 Gemini 席位（2026-11-30）
 
-`drivers/gemini_web.py` 通过 BrowserOS 操作网页版 Gemini（人自己的订阅，额度和 agy 分开），对内核来说就是一个 CLI：适配器 `gemini-web`，输出照 agy 流格式，对话 id 当租约 handle。适配器的 `exe` 可以写 `{python}`（内核自己的 Python）和 `{root}`（安装目录），自带驱动因此在没有 Python 的电脑上也能跑。新对话默认切到网页的 Task 模式（Chat 更容易撞额度；`--mode chat` 可改，已有对话保持开头的模式），Task 的回答以底部状态行收尾，驱动据此判断答完。驱动带两样可复用能力：`--file` 指名的文件作为附件上传（只在席位目录、数据表永不上传；从提示词里扫路径默认关，Harness 的提示词带整段讨论，会扫出一堆旧路径把回合卡住），以及纯文本协议的本地只读工具循环（`drivers/tool_proxy.py`：ls / find / grep / read，有轮数、长度和间隔上限）。细节和网页上"导入代码"入口的调查结论见 `drivers/README.md`。
+`drivers/gemini_web.py` 通过 BrowserOS 操作网页版 Gemini（人自己的订阅，额度和 agy 分开），对内核来说就是一个 CLI：适配器 `gemini-web`，输出照 agy 流格式，对话 id 当租约 handle。适配器的 `exe` 可以写 `{python}`（内核自己的 Python）和 `{root}`（安装目录），自带驱动因此在没有 Python 的电脑上也能跑。新对话默认切到网页的 Task 模式（Chat 更容易撞额度；`--mode chat` 可改，已有对话保持开头的模式），Task 的回答以底部状态行收尾，驱动据此判断答完。驱动带两样可复用能力：`--file` 指名的文件作为附件上传（只在席位目录、数据表永不上传；从提示词里扫路径默认关，Harness 的提示词带整段讨论，会扫出一堆旧路径把回合卡住），以及纯文本协议的本地只读工具循环（`drivers/tool_proxy.py`：ls / find / grep / read；轮数、请求数、长度都可以在数据里设上限，网页席位全部不设，只保留两条消息之间的最短间隔）。细节和网页上"导入代码"入口的调查结论见 `drivers/README.md`。
 
 ### 8.22 闹钟：席位到点自己接着干（2026-11-30）
 

@@ -356,7 +356,8 @@ def test_the_web_model_reads_local_files_through_the_tool_loop(tmp_path):
     assert out[-1]['result']['response'] == '最终答复：标题是「笔记标题」。'
     assert len(page.messages) == 2 and page.uploads == []
     back = page.messages[1]  # the results go back into the same conversation
-    assert back.startswith('【本地工具结果 第 1/6 轮】') and '1| # 笔记标题' in back
+    assert back.startswith('【本地工具结果 第 1 轮】') and '1| # 笔记标题' in back  # no cap on rounds for the web seat
+    assert '最多' not in page.messages[0].split('---')[0]  # and the primer promises none
     assert '数据表和密钥类文件不读' in back and 'rows.csv' in back
     assert any('本地工具 第 1 轮' in e['step_update']['step_type'] for e in out if e['event'] == 'step_update')
 
