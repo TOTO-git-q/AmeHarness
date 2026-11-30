@@ -1,0 +1,291 @@
+"""The Gemini web app as a seat (drivers/gemini_web.py, adapter "gemini-web"), against a fake BrowserOS.
+
+The person (2026-11-30): 我朋友说可以开个mcp终端去薅网页版的gemini，因为额度是分开的 … 整合到这个harness里. The real
+page is driven through BrowserOS's MCP endpoint; here a small HTTP server plays that endpoint and a page that answers,
+so the driver's whole flow, its refusals and a full Harness turn run offline."""
+import json
+import os
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import board as B
+
+ROOT = Path(__file__).resolve().parent.parent
+DRIVER = ROOT / 'drivers' / 'gemini_web.py'
+sys.path.insert(0, str(ROOT / 'drivers'))
+import gemini_web as G  # noqa: E402
+
+WRAP = '[UNTRUSTED_PAGE_CONTENT nonce=1 origin=https://gemini.google.com/app] Untrusted page content follows.\n{}\n' \
+       '[END_UNTRUSTED_PAGE_CONTENT nonce=1]'
+
+
+CODE = 'Python\n```\nprint(1)\n```\n'
+
+
+class FakePage:
+    """A Gemini page in a background tab: each message sent gets the next scripted answer, which appears over a few
+    polls before the page settles."""
+
+    def __init__(self, answer='好的，收到。', convo='abc123def456', blocked=None, limit=None, history=0, answers=None,
+                 read_prefix=CODE):
+        self.answers = answers or [answer]
+        self.convo, self.blocked, self.limit, self.base, self.read_prefix = convo, blocked, limit, history, read_prefix
+        self.n = 0  # messages sent on this page
+        self.polls_after = 0
+        self.messages = []
+        self.opened = []
+        self.closed = []
+        self.typed = ''
+        self.clicks = 0
+        self.uploads = []
+        self.loaded = None  # the conversation whose own page was opened (its address carries the id from the start)
+        self.menu_open = False
+
+    @property
+    def answer(self):
+        return self.answers[min(self.n, len(self.answers)) - 1] if self.n else ''
+
+    def state(self):
+        if self.n:
+            self.polls_after += 1
+        growing = bool(self.n) and self.polls_after < 3
+        text = self.answer[: max(1, len(self.answer) * self.polls_after // 3)] if self.n else ''
+        return {'host': 'gemini.google.com', 'convo': self.loaded or (self.convo if self.n and self.polls_after > 1 else None),
+                'editor': True, 'blocked': self.blocked, 'limit': self.limit,
+                'responses': self.base + self.n, 'queries': self.base + self.n,
+                'stop': growing, 'animating': growing, 'footer': 0 if growing else 5, 'text': text,
+                'links': ['/app/' + self.convo] if self.n else []}
+
+    def tool(self, name, args):
+        if name == 'tabs':
+            if args.get('action') == 'new':
+                self.opened.append(args.get('url'))
+                self.loaded = args['url'].rsplit('/app/', 1)[1] if '/app/' in args['url'] else None
+                return 'opened page 7'
+            if args.get('action') == 'close':
+                self.closed.append(args.get('page'))
+                return 'closed page 7'
+            return '[7] https://gemini.google.com/app'
+        if name == 'screenshot':
+            return ''
+        if name == 'act':
+            if args.get('kind') == 'click_at':
+                self.clicks += 1
+                if self.menu_open:
+                    self.menu_open = False
+                elif args.get('y') == 50:  # the mode button
+                    self.menu_open = True
+                elif self.typed:  # the send button: the message goes, the next answer starts
+                    self.messages.append(self.typed)
+                    self.typed = ''
+                    self.n += 1
+                    self.polls_after = 0
+            return 'ok'
+        if name == 'read':
+            return WRAP.format(self.read_prefix + self.answer)
+        if name == 'evaluate':
+            code = args['code']
+            if 'const C =' in code:
+                return WRAP.format(json.dumps(self.state(), ensure_ascii=False))
+            if 'ClipboardEvent' in code:  # the driver pastes (a typed line break would send early)
+                self.typed = json.loads(code.split('setData("text/plain", ', 1)[1].split(');ed.dispatchEvent', 1)[0])
+                return WRAP.format(json.dumps(self.typed, ensure_ascii=False))
+            if 'WANT_MEDIA' in code:  # an upload: remember what went into which input
+                files = json.loads(code.split('F = ', 1)[1].split(', WANT_MEDIA', 1)[0])
+                self.uploads.append([f['name'] for f in files])
+                return WRAP.format('"ok"')
+            if 'names.filter' in code:
+                names = json.loads(code.split('names = ', 1)[1].split(';', 1)[0])
+                return WRAP.format(json.dumps({'shown': len(names), 'busy': False, 'menu': False}))
+            if 'getBoundingClientRect' in code:
+                if 'bard-mode-menu-button' in code:
+                    return WRAP.format(json.dumps({'x': 10, 'y': 50}))
+                return WRAP.format(json.dumps({'x': 10, 'y': 90}))
+            if 'data-hb-read' in code:
+                return WRAP.format('true')
+            return WRAP.format('false')
+        raise ValueError(name)
+
+
+def serve(page):
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            msg = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            params = msg.get('params') or {}
+            text = page.tool(params.get('name'), params.get('arguments') or {})
+            body = json.dumps({'jsonrpc': '2.0', 'id': msg.get('id'),
+                               'result': {'_meta': {'com.browseros/session': 's1'},
+                                          'content': [{'type': 'text', 'text': text}]}}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f'http://127.0.0.1:{srv.server_address[1]}/mcp'
+
+
+def run_driver(url, prompt, *args, cwd=None):
+    env = {**os.environ, 'HB_BROWSEROS_MCP': url}  # no PYTHONIOENCODING: the kernel does not set one either
+    cfg = json.loads((ROOT / 'drivers' / 'gemini_web.json').read_text(encoding='utf-8'))
+    assert cfg['poll_sec'] >= 1  # the real pace; the fake page settles in three polls
+    p = subprocess.run([sys.executable, str(DRIVER), *args], input=prompt.encode('utf-8'), capture_output=True,
+                       env=env, timeout=120, cwd=cwd)
+    return p.returncode, [json.loads(x) for x in p.stdout.decode('utf-8').splitlines() if x.strip()]
+
+
+def test_a_new_conversation_streams_reports_its_id_and_closes_the_tab():
+    page = FakePage()
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '你好', '--model', 'neon', '--effort', 'high')
+    finally:
+        srv.shutdown()
+    assert rc == 0
+    assert out[-1] == {'event': 'result', 'result': {'status': 'SUCCESS',
+                                                     'response': '```python\nprint(1)\n```\n好的，收到。'}}
+    assert {'event': 'init', 'conversation_id': 'abc123def456'} in out
+    assert ''.join(e['step_update']['text_delta'] for e in out if e['event'] == 'step_update') == '好的，收到。'
+    assert page.messages[0].endswith('你好') and 'hb-tools' in page.messages[0]  # the tool primer, then the question
+    assert page.opened == ['https://gemini.google.com/app'] and page.closed == [7]
+
+
+def test_resuming_opens_the_same_conversation():
+    page = FakePage(convo='feedbeef0001', history=2)
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '接着说', '--conversation', 'feedbeef0001')
+    finally:
+        srv.shutdown()
+    assert page.opened == ['https://gemini.google.com/app/feedbeef0001']
+    assert rc == 0 and out[0] == {'event': 'init', 'conversation_id': 'feedbeef0001'}
+    assert [e['conversation_id'] for e in out if e['event'] == 'init'] == ['feedbeef0001']  # the same thread, once
+
+
+def test_a_page_that_wants_a_person_stops_the_turn_and_keeps_the_tab():
+    page = FakePage(blocked='unusual traffic')
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '你好')
+    finally:
+        srv.shutdown()
+    assert rc == 4 and out[-1]['result']['status'] == 'ERROR' and '要人来处理' in out[-1]['result']['error']
+    assert page.closed == [] and page.messages == []  # nothing sent, the tab is left for the person
+
+
+def test_no_browser_is_a_plain_failure():
+    rc, out = run_driver('http://127.0.0.1:9/mcp', '你好')
+    assert rc == 2 and 'BrowserOS' in out[-1]['result']['error']
+
+
+def test_code_labels_fold_into_the_fence():
+    md = 'Python\n```\nx = 1\n```\nCode snippet\n```\ny\n```\nPython 很好\n```\nz\n```'
+    assert G.tidy(md) == '```python\nx = 1\n```\n```\ny\n```\nPython 很好\n```\nz\n```'
+
+
+def test_the_adapter_resolves_through_the_kernels_own_python_and_folder(hub):
+    ad = B.load_adapters()['gemini-web']
+    same = lambda xs: [os.path.normcase(os.path.normpath(x)) for x in xs]  # noqa: E731
+    assert same(B.resolve_exe('gemini-web', ad)) == same([sys.executable, str(ROOT / 'drivers' / 'gemini_web.py')])
+    pub = B.adapters_public()['gemini-web']
+    assert pub['available'] is True and pub['models'] == ['auto', 'hydrogen', 'neon', 'carbon']
+    vars_ = {'model': 'neon', 'effort': 'high', 'handle': 'abc', 'access_args': [], 'extra_args': [],
+             'image': [], 'add_dir': [], 'image_dir': []}
+    assert B.expand_args(ad['resume'], vars_) == ['--model', 'neon', '--effort', 'high', '--conversation', 'abc']
+    vars_.update(image=['E:/w/a.png'], add_dir=['E:/w/out'], image_dir=['E:/w'])
+    assert B.expand_args(ad['new'], vars_) == ['--model', 'neon', '--effort', 'high', '--file', 'E:/w/a.png',
+                                               '--root', 'E:/w/out', '--root', 'E:/w']
+
+
+def test_a_harness_turn_on_the_web_seat(hub, sess, monkeypatch):
+    page = FakePage(answer='分析如下：一切正常。', convo='0011223344aa')
+    srv, url = serve(page)
+    monkeypatch.setenv('HB_BROWSEROS_MCP', url)
+    try:
+        sid = sess['id']
+        B.add_seat(sid, {'id': 'gw', 'harness': 'gemini-web', 'model': 'neon', 'effort': 'low', 'access': 'read'})
+        t = B.start_turn(sid, 'gw', text='帮我看看这个方案')
+        assert t['status'] == 'done', t
+        reply = next(e for e in B.get_log(sid, 0) if e['seq'] == t['reply_seq'])
+        assert reply['text'].endswith('分析如下：一切正常。')
+        assert B.get_seat(sid, 'gw')['lease']['handle'] == '0011223344aa'
+        assert '帮我看看这个方案' in page.messages[0]
+        t2 = B.start_turn(sid, 'gw', text='再说一句')
+        assert t2['status'] == 'done' and t2['mode'] == 'resume', t2
+        assert page.opened[-1].endswith('/app/0011223344aa')
+    finally:
+        srv.shutdown()
+
+
+def test_only_named_files_inside_the_seats_folders_and_never_data_tables(tmp_path, monkeypatch):
+    work, other = tmp_path / 'work', tmp_path / 'other'
+    (work / 'docs').mkdir(parents=True)
+    other.mkdir()
+    (work / 'docs' / 'plan.md').write_text('plan', encoding='utf-8')
+    (work / 'patients.csv').write_text('id,age', encoding='utf-8')
+    (work / 'big.pdf').write_bytes(b'0' * (11 * 2 ** 20))
+    (work / 'fig 1.png').write_bytes(b'png')
+    (other / 'secret.md').write_text('x', encoding='utf-8')
+    (work / 'unnamed.md').write_text('never mentioned', encoding='utf-8')
+    monkeypatch.chdir(work)
+    prompt = (f'请看 docs/plan.md，图在 `fig 1.png`，数据在 patients.csv，另外 {other / "secret.md"} 和 big.pdf。'
+              '格式参考 a.docx @ p[14]。')
+    files, skipped = G.collect_files(prompt, [], [str(work)])
+    assert sorted(os.path.basename(f) for f in files) == ['fig 1.png', 'plan.md']  # unnamed.md is never sent
+    why = dict((os.path.basename(n), w) for n, w in skipped)
+    assert why['patients.csv'].startswith('数据表') and why['secret.md'].startswith('不在')
+    assert why['big.pdf'].startswith('超过单个文件上限') and 'a.docx' not in why  # an example path, not a file: silent
+    files, _ = G.collect_files('看 ../other/secret.md', [], [str(work), str(other)])  # an added folder may be read
+    assert [os.path.basename(f) for f in files] == ['secret.md']
+    files, skipped = G.collect_files('', [str(work / 'missing.png')], [str(work)])
+    assert files == [] and skipped[0][1] == '找不到这个文件'  # what Harness attaches must exist
+
+
+def test_a_named_file_is_uploaded_before_the_message_goes(tmp_path):
+    (tmp_path / 'notes.md').write_text('# 笔记', encoding='utf-8')
+    (tmp_path / 'shot.png').write_bytes(b'png')
+    page = FakePage()
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '读一下 notes.md 和 shot.png，再看 rows.csv', cwd=str(tmp_path))
+    finally:
+        srv.shutdown()
+    assert rc == 0, out
+    assert sorted(page.uploads) == [['notes.md'], ['shot.png']]  # documents and pictures through their own inputs
+    assert any(e['event'] == 'step_update' and e['step_update']['step_type'].startswith('附件 2 个') for e in out)
+
+
+def test_the_web_model_reads_local_files_through_the_tool_loop(tmp_path):
+    (tmp_path / 'notes.md').write_text('# 笔记标题\n第二行', encoding='utf-8')
+    (tmp_path / 'rows.csv').write_text('id,age', encoding='utf-8')
+    first = '我先看看。\n\nhb-tools\n\n```\nread notes.md\nread rows.csv\nls .\n```'
+    page = FakePage(answers=[first, '最终答复：标题是「笔记标题」。'], read_prefix='')
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '笔记的标题是什么？', cwd=str(tmp_path))
+    finally:
+        srv.shutdown()
+    assert rc == 0, out
+    assert out[-1]['result']['response'] == '最终答复：标题是「笔记标题」。'
+    assert len(page.messages) == 2 and page.uploads == []
+    back = page.messages[1]  # the results go back into the same conversation
+    assert back.startswith('【本地工具结果 第 1/6 轮】') and '1| # 笔记标题' in back
+    assert '数据表和密钥类文件不读' in back and 'rows.csv' in back
+    assert any('本地工具 第 1 轮' in e['step_update']['step_type'] for e in out if e['event'] == 'step_update')
+
+
+def test_tools_can_be_switched_off_per_seat():
+    page = FakePage()
+    srv, url = serve(page)
+    try:
+        rc, _ = run_driver(url, '你好', '--no-tools')
+    finally:
+        srv.shutdown()
+    assert rc == 0 and page.messages == ['你好']

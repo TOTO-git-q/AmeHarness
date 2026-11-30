@@ -1269,8 +1269,12 @@ def get_adapter(name) -> dict:
 
 
 def resolve_exe(name, ad) -> list:
+    """{python} = the interpreter running this kernel, {root} = the folder it was installed in: what an adapter whose
+    "CLI" is a driver shipped with Harness (drivers/) needs, also on a machine with no Python of its own."""
+    own = {'python': sys.executable, 'root': str(ROOT)}
     for cand in ad.get('exe') or []:
-        argv = [os.path.expandvars(os.path.expanduser(x)) for x in ([cand] if isinstance(cand, str) else cand)]
+        argv = [os.path.expandvars(os.path.expanduser(_PH.sub(lambda m: own.get(m.group(1), m.group(0)), x)))
+                for x in ([cand] if isinstance(cand, str) else cand)]
         if not argv:
             continue
         first = argv[0] if os.path.isfile(argv[0]) else shutil.which(argv[0])

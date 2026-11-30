@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""The Gemini web app (gemini.google.com, the person's own signed-in subscription) as a Harness seat.
+
+Harness runs it like any other CLI (kit/adapters.json "gemini-web"): the prompt comes on stdin, the answer goes to
+stdout in the agy stream format the kernel already reads (init with the conversation id, text deltas, one result).
+The browser is BrowserOS, driven through its MCP endpoint over plain HTTP; nothing outside the standard library.
+
+    python gemini_web.py [--model hydrogen|neon|carbon|auto] [--effort low|medium|high] [--conversation ID] < prompt
+
+- A fresh conversation per new lease; resuming opens the conversation's own page again, so the web app keeps its
+  memory of the thread.
+- Background tab only: nothing takes the person's focus. A background tab does not paint, and the web app finishes
+  an answer only when it paints, so every poll takes a tiny screenshot (that makes the page render one frame).
+- When Google asks for a person (sign-in, unusual traffic, a robot check) or says the quota is used up, the driver
+  stops, says so, and leaves the tab open for the person. It never tries to get past such a page.
+- Every selector and every word it looks for is data: drivers/gemini_web.json.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tool_proxy import ToolProxy, run_loop  # noqa: E402
+
+CFG = json.loads(Path(__file__).with_name('gemini_web.json').read_text(encoding='utf-8'))
+MARKERS = re.compile(r'^\[(?:END_)?UNTRUSTED_PAGE_CONTENT[^\]]*\].*$', re.M)
+
+
+class Unavailable(Exception):
+    pass
+
+
+class NeedsPerson(Exception):
+    pass
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + '\n')
+    sys.stdout.flush()
+
+
+def fail(message, code=1):
+    emit({'event': 'result', 'result': {'status': 'ERROR', 'error': message}})
+    sys.exit(code)
+
+
+class Browser:
+    """BrowserOS MCP over plain HTTP (JSON-RPC). Keeps the browser session it is handed, so the tab stays its own."""
+
+    def __init__(self, url):
+        self.url, self.n, self.session = url, 0, None
+
+    def call(self, name, args, timeout=90):
+        self.n += 1
+        args = dict(args)
+        if self.session:
+            args['session'] = self.session
+        body = json.dumps({'jsonrpc': '2.0', 'id': self.n, 'method': 'tools/call',
+                           'params': {'name': name, 'arguments': args}}).encode('utf-8')
+        req = urllib.request.Request(self.url, data=body, method='POST',
+                                     headers={'Content-Type': 'application/json',
+                                              'Accept': 'application/json, text/event-stream'})
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw, ctype = r.read().decode('utf-8', 'replace'), r.headers.get('Content-Type', '')
+        except TimeoutError:
+            self.log(name, t0, 'timeout')
+            raise RuntimeError(f'{name}: BrowserOS 没在 {timeout} 秒内答复') from None
+        except urllib.error.URLError as ex:
+            self.log(name, t0, repr(ex.reason))
+            if isinstance(ex.reason, TimeoutError):
+                raise RuntimeError(f'{name}: BrowserOS 没在 {timeout} 秒内答复') from None
+            raise Unavailable(str(ex)) from None
+        except ConnectionError as ex:
+            self.log(name, t0, repr(ex))
+            raise Unavailable(str(ex)) from None
+        self.log(name, t0)
+        if 'event-stream' in ctype:
+            raw = [line[5:].strip() for line in raw.splitlines() if line.startswith('data:')][-1]
+        msg = json.loads(raw)
+        if msg.get('error'):
+            raise RuntimeError(f"{name}: {msg['error'].get('message')}")
+        res = msg.get('result') or {}
+        self.session = (res.get('_meta') or {}).get('com.browseros/session') or self.session
+        text = ''.join(c.get('text', '') for c in res.get('content') or [] if c.get('type') == 'text')
+        if res.get('isError'):
+            raise RuntimeError(f'{name}: {text[:300]}')
+        return text
+
+    @staticmethod
+    def log(name, t0, error=None):
+        if os.environ.get('HB_GEMINI_DEBUG'):
+            sys.stderr.write(f'[gemini-web] {name} {time.time() - t0:.1f}s{" " + error if error else ""}\n')
+            sys.stderr.flush()
+
+    def js(self, page, code, timeout_ms=25000):
+        out = MARKERS.sub('', self.call('evaluate', {'page': page, 'code': code, 'timeout': timeout_ms,
+                                                       'maxChars': 200000})).strip()
+        try:
+            return json.loads(out)
+        except ValueError:
+            return out
+
+    def click(self, page, x, y):
+        self.call('act', {'page': page, 'kind': 'click_at', 'x': x, 'y': y, 'diff': 'none'})
+
+    def pump(self, page):
+        """One tiny screenshot: makes a background tab render a frame (see the module note)."""
+        p = CFG.get('pump') or {}
+        try:  # best effort: a frame that does not come now comes with the next poll
+            self.call('screenshot', {'page': page, 'format': 'jpeg', 'quality': int(p.get('quality', 10)),
+                                     'size': {'width': int(p.get('width', 160)), 'height': int(p.get('height', 120))}},
+                      timeout=15)
+        except RuntimeError:
+            pass
+
+
+J = json.dumps
+STATE_JS = '''
+const C = %(cfg)s;
+const low = (s) => String(s || '').toLowerCase();
+const labelled = (rx) => [...document.querySelectorAll('button')].find(b => new RegExp(rx, 'i').test(b.getAttribute('aria-label') || ''));
+const editor = document.querySelector(C.editor);
+const resp = [...document.querySelectorAll(C.response)];
+const last = resp[resp.length - 1];
+const textEl = last && last.querySelector(C.response_text);
+const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], snack-bar-container, .mat-mdc-snack-bar-container')].map(d => d.innerText).join('\\n');
+const pageText = editor ? dialogs : document.body.innerText;
+const hit = (words, text) => (words || []).find(w => low(text).includes(low(w))) || null;
+const m = location.pathname.match(new RegExp(C.conversation_rx));
+return {host: location.host, convo: m ? m[1] : null, editor: !!editor,
+        blocked: C.signin_hosts.includes(location.host) ? 'sign-in' : hit(C.blocked, pageText),
+        limit: hit(C.limit, dialogs + '\\n' + (last ? last.innerText.slice(0, 400) : '')),
+        responses: resp.length, queries: document.querySelectorAll(C.user_query).length,
+        stop: !!labelled(C.stop_label_rx), animating: !!(last && last.querySelector(C.animating)),
+        footer: last ? last.querySelectorAll('button').length : 0,
+        text: textEl ? textEl.innerText : '',
+        links: [...document.querySelectorAll('a[href*="/app/"]')].slice(0, 30).map(a => a.getAttribute('href'))};
+'''
+
+
+def state(b, page):
+    s = b.js(page, STATE_JS % {'cfg': J(CFG)})
+    if not isinstance(s, dict):
+        raise RuntimeError(f'page state unreadable: {str(s)[:200]}')
+    if s.get('blocked'):
+        raise NeedsPerson(f'Gemini 网页要人来处理（{s["blocked"]}），标签页留着，处理好再重试')
+    return s
+
+
+def rect(b, page, code):
+    """Centre of the element the code finds (CSS pixels of the viewport), or None."""
+    r = b.js(page, 'const el = (() => { %s })(); if (!el) return null; el.scrollIntoView({block: "nearest"}); '
+                   'const r = el.getBoundingClientRect(); return {x: Math.round(r.left + r.width / 2), '
+                   'y: Math.round(r.top + r.height / 2)};' % code)
+    return r if isinstance(r, dict) else None
+
+
+def wait_ready(b, page):
+    end = time.time() + float(CFG.get('ready_timeout_sec', 45))
+    while time.time() < end:
+        b.pump(page)
+        s = state(b, page)
+        if s['editor']:
+            return s
+        time.sleep(1)
+    raise RuntimeError('Gemini 网页没有打开输入框（超时）')
+
+
+def choose(b, page, word):
+    """Open the mode menu and click the entry that shows `word` (a model or a thinking level)."""
+    if not word:
+        return
+    btn = None
+    for _ in range(15):  # the button renders a little after the input box, slower still in a background tab
+        btn = rect(b, page, f'return document.querySelector({J(CFG["mode_button"])});')
+        if btn:
+            break
+        time.sleep(1)
+        b.pump(page)
+    if not btn:
+        raise RuntimeError('找不到切换模型的按钮')
+    b.click(page, btn['x'], btn['y'])
+    time.sleep(0.6)
+    b.pump(page)
+    item = rect(b, page, f'return [...document.querySelectorAll({J(CFG["menu_items"])})]'
+                         f'.find(e => (e.innerText || "").toLowerCase().includes({J(word.lower())}));')
+    if not item:
+        b.call('act', {'page': page, 'kind': 'press', 'key': 'Escape', 'diff': 'none'})
+        raise RuntimeError(f'模型菜单里没有「{word}」')
+    b.click(page, item['x'], item['y'])
+    time.sleep(0.6)
+    b.pump(page)
+    if b.js(page, f'return !!document.querySelector({J(CFG["menu_items"])})') is True:
+        b.call('act', {'page': page, 'kind': 'press', 'key': 'Escape', 'diff': 'none'})
+
+
+CONTENT_RX = re.compile(r'[\s\-*#>`|]')
+QUOTED_RX = re.compile(r'`([^`\n]+)`|"([^"\n]+)"|「([^」\n]+)」')
+TOKEN_RX = re.compile(r'(?:[A-Za-z]:[\\/])?[\w.\-\\/一-鿿]*\.[A-Za-z0-9]{1,8}')
+TRIM = '，。；：！？、）)】」,.;:!?\'"'
+
+
+def mentions(prompt):
+    """File paths written in the message: anything in backticks or quotes, and space-free path-like words."""
+    found = [next(g for g in m.groups() if g) for m in QUOTED_RX.finditer(prompt)]
+    found += TOKEN_RX.findall(prompt)
+    return [x.strip().rstrip(TRIM).split(' @ ')[0].strip() for x in found if x.strip()]
+
+
+def _under(path, root):
+    a, b = os.path.normcase(os.path.realpath(path)), os.path.normcase(os.path.realpath(root))
+    try:
+        return os.path.commonpath([a, b]) == b
+    except ValueError:  # another drive
+        return False
+
+
+def collect_files(prompt, explicit, roots, cfg=CFG):
+    """(files to upload, [(name, why not)]). Only files the message names, inside the seat's folders, never a data
+    table, within the size and count limits (drivers/gemini_web.json `attach`)."""
+    att = cfg.get('attach') or {}
+    deny = {str(x).lower() for x in att.get('deny_ext') or []}
+    each, cap = float(att.get('max_mb_each', 10)) * 2 ** 20, float(att.get('max_mb_total', 20)) * 2 ** 20
+    cands = [(p, True) for p in explicit or []]
+    if att.get('mention', True):
+        cands += [(p, False) for p in mentions(prompt)]
+    seen, files, skipped, total = set(), [], [], 0
+    for raw, named in cands:
+        p = os.path.realpath(raw if os.path.isabs(raw) else os.path.join(os.getcwd(), raw))
+        key = os.path.normcase(p)
+        if key in seen or not os.path.isfile(p):
+            if named and key not in seen:
+                skipped.append((raw, '找不到这个文件'))
+            seen.add(key)
+            continue
+        seen.add(key)
+        size = os.path.getsize(p)
+        if os.path.splitext(p)[1].lower() in deny:
+            skipped.append((raw, '数据表和密钥类文件不上传'))
+        elif not any(_under(p, r) for r in roots if r):
+            skipped.append((raw, '不在这个席位的工作目录里'))
+        elif size > each:
+            skipped.append((raw, f'超过单个文件上限 {att.get("max_mb_each", 10)} MB'))
+        elif total + size > cap or len(files) >= int(att.get('max_files', 10)):
+            skipped.append((raw, '超过这一条消息的附件上限'))
+        else:
+            files.append(p)
+            total += size
+    return files, skipped
+
+
+ATTACH_JS = '''
+const A = __ATT__, F = __FILES__, WANT_MEDIA = __MEDIA__;
+const pick = () => [...document.querySelectorAll(A.file_input)].find(i => new RegExp(A.media_accept_rx, 'i').test(i.accept || '') === WANT_MEDIA);
+if (!pick()) {
+  const btn = [...document.querySelectorAll('button')].find(b => new RegExp(A.upload_button_rx, 'i').test(b.getAttribute('aria-label') || ''));
+  if (!btn) return 'no upload button';
+  btn.click();
+  for (let i = 0; i < 40 && !pick(); i++) await new Promise(r => setTimeout(r, 200));
+}
+const input = pick();
+if (!input) return 'no file input';
+const dt = new DataTransfer();
+for (const f of F) {
+  const bin = atob(f.b64), u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  dt.items.add(new File([u], f.name, {type: f.type}));
+}
+input.files = dt.files;
+input.dispatchEvent(new Event('change', {bubbles: true}));
+return 'ok';
+'''
+SETTLED_JS = '''
+const A = __ATT__, names = __NAMES__;
+const box = document.querySelector('input-container') || document.body;
+const text = box.textContent || '';
+return {shown: names.filter(n => text.includes(n)).length, busy: !!box.querySelector(A.busy),
+        menu: !!document.querySelector('.cdk-overlay-pane')};
+'''
+
+
+def attach(b, page, files):
+    """Upload the files into the message being written (pictures and video through the media input, the rest
+    through the document input), then wait until the page shows each of them and has finished uploading."""
+    import base64
+    import mimetypes
+    att = CFG.get('attach') or {}
+    groups = {True: [], False: []}
+    for p in files:
+        kind = mimetypes.guess_type(p)[0] or 'application/octet-stream'
+        groups[kind.startswith(('image/', 'video/'))].append({'name': os.path.basename(p), 'type': kind,
+                                                               'b64': base64.b64encode(Path(p).read_bytes()).decode()})
+    for media, payload in groups.items():
+        if not payload:
+            continue
+        out = b.js(page, ATTACH_JS.replace('__ATT__', J(att)).replace('__FILES__', J(payload))
+                   .replace('__MEDIA__', 'true' if media else 'false'), 60000)
+        if out != 'ok':
+            raise RuntimeError(f'上传附件失败：{out}')
+        b.pump(page)
+    names = [os.path.basename(p) for p in files]
+    end = time.time() + float(att.get('settle_timeout_sec', 90))
+    while time.time() < end:
+        time.sleep(1)
+        b.pump(page)
+        s = b.js(page, SETTLED_JS.replace('__ATT__', J(att)).replace('__NAMES__', J(names)))
+        if isinstance(s, dict) and s.get('menu'):
+            b.call('act', {'page': page, 'kind': 'press', 'key': 'Escape', 'diff': 'none'})
+        if isinstance(s, dict) and s.get('shown', 0) >= len(names) and not s.get('busy'):
+            return
+    raise RuntimeError('附件没有在规定时间内传完')
+
+
+def send(b, page, prompt, before):
+    # Pasted, not typed: in this editor a typed line break is Enter, and Enter sends — the first paragraph alone
+    # would go out (seen 2026-11-30). A paste keeps every line; the editor turns markdown lists into its own lists.
+    filled = b.js(page, f'const ed = document.querySelector({J(CFG["editor"])}); ed.focus();'
+                        'document.execCommand("selectAll", false, null); document.execCommand("delete", false, null);'
+                        f'const dt = new DataTransfer(); dt.setData("text/plain", {J(prompt)});'
+                        'ed.dispatchEvent(new ClipboardEvent("paste", {clipboardData: dt, bubbles: true, cancelable: true}));'
+                        'await new Promise(r => setTimeout(r, 600)); return ed.innerText;', 60000)
+    want = len(CONTENT_RX.sub('', prompt))
+    got = len(CONTENT_RX.sub('', filled)) if isinstance(filled, str) else 0
+    if got < 0.95 * want:
+        raise RuntimeError(f'输入框没收全（{got} / {want} 字）')
+    time.sleep(0.5)
+    b.pump(page)
+    btn = rect(b, page, f'return [...document.querySelectorAll("button")].find(x => new RegExp({J(CFG["send_label_rx"])}, "i")'
+                        f'.test(x.getAttribute("aria-label") || ""));')
+    if not btn:
+        raise RuntimeError('找不到发送按钮')
+    b.click(page, btn['x'], btn['y'])
+    for _ in range(15):
+        time.sleep(1)
+        b.pump(page)
+        if state(b, page)['queries'] > before['queries']:
+            return
+    raise RuntimeError('点了发送，但网页没有收到这条消息')
+
+
+def tidy(md, cfg=CFG):
+    """The web app labels code blocks with a line of their own ("Python") just above the fence: fold it in."""
+    labels = {str(x).lower(): str(x) for x in cfg.get('code_labels') or []}
+    lines, out, i = md.split('\n'), [], 0
+    while i < len(lines):
+        cur = lines[i].strip()
+        j = i + 1
+        while j < len(lines) and not lines[j].strip():  # the page puts a blank line between the label and the fence
+            j += 1
+        if cur.lower() in labels and j < len(lines) and lines[j].strip() == '```':
+            lang = cur.lower().replace(' ', '-') if cur.lower() != 'code snippet' else ''
+            out.append('```' + lang)
+            i = j + 1
+            continue
+        out.append(lines[i])
+        i += 1
+    return '\n'.join(out).strip()
+
+
+def final_markdown(b, page):
+    b.js(page, 'document.querySelectorAll("[data-hb-read]").forEach(e => e.removeAttribute("data-hb-read"));'
+               f'const all = [...document.querySelectorAll({J(CFG["response"])})];'
+               f'const el = all.length && all[all.length - 1].querySelector({J(CFG["response_text"])});'
+               'if (el) el.setAttribute("data-hb-read", "1"); return !!el;')
+    md = MARKERS.sub('', b.call('read', {'page': page, 'format': 'markdown', 'selector': '[data-hb-read="1"]'})).strip()
+    return tidy(md)
+
+
+def answer(b, page, before, handle):
+    poll, need = float(CFG.get('poll_sec', 2)), int(CFG.get('stable_polls', 2))
+    end = time.time() + float(CFG.get('answer_timeout_sec', 1800))
+    shown, last_len, stable = '', -1, 0
+    while time.time() < end:
+        time.sleep(poll)
+        b.pump(page)
+        s = state(b, page)
+        if os.environ.get('HB_GEMINI_DEBUG'):
+            sys.stderr.write('[gemini-web] state ' + J({k: s.get(k) for k in ('responses', 'queries', 'stop', 'animating',
+                                                                           'footer', 'convo')}) + f' len={len(s.get("text") or "")}\n')
+        if s.get('limit'):
+            raise RuntimeError(f'Gemini 网页额度用完了（{s["limit"]}）')
+        if s['convo'] and not handle['sent']:
+            emit({'event': 'init', 'conversation_id': s['convo']})
+            handle.update(sent=True, id=s['convo'])
+        if s['responses'] <= before['responses']:
+            continue
+        text = s['text'] or ''
+        if text.startswith(shown) and len(text) > len(shown):
+            emit({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'ACTIVE',
+                                                          'text_delta': text[len(shown):]}})
+            shown = text
+        done = not s['stop'] and not s['animating'] and s['footer'] > 0
+        stable = stable + 1 if done and len(text) == last_len else 0
+        last_len = len(text)
+        if done and stable >= need - 1:
+            if not handle['sent']:  # the address only changes on paint; the history list has it already
+                fresh = [h for h in s['links'] if h not in before['links']]
+                m = re.search(CFG['conversation_rx'], fresh[0]) if fresh else None
+                if m:
+                    emit({'event': 'init', 'conversation_id': m.group(1)})
+                    handle.update(sent=True, id=m.group(1))
+            return
+    raise RuntimeError('等 Gemini 网页回答超时')
+
+
+def primer(proxy, cfg_tools):
+    """The instruction that opens a turn's first message when the local tools are on (drivers/<prompt file>)."""
+    tpl = Path(__file__).with_name(cfg_tools.get('prompt') or 'tool_proxy.prompt.md').read_text(encoding='utf-8')
+    roots = '、'.join(['.（' + os.path.basename(proxy.base) + '）'] + [proxy.show(r) for r in proxy.roots[1:]])
+    return tpl.format(roots=roots, **proxy.lim)
+
+
+def tool_round(n, requests, cfg_tools):
+    """One round of local tools, shown in the live feed like a tool call."""
+    counts = {}
+    for r in requests:
+        counts[r[0]] = counts.get(r[0], 0) + 1
+    summary = '、'.join(f'{k} ×{v}' for k, v in counts.items())
+    label = str(cfg_tools.get('round_label') or '{summary}').format(round=n, summary=summary)
+    for st in ('ACTIVE', 'DONE'):
+        emit({'event': 'step_update', 'step_update': {'step_index': 100 + n, 'step_type': label, 'state': st}})
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):  # the kernel reads UTF-8, whatever this machine's code page is
+        stream.reconfigure(encoding='utf-8')
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('--model')
+    ap.add_argument('--effort')
+    ap.add_argument('--conversation')
+    ap.add_argument('--file', action='append', default=[], help='a file to attach (repeatable)')
+    ap.add_argument('--root', action='append', default=[], help='a folder files may come from, besides the cwd')
+    ap.add_argument('--tools', dest='tools', action='store_true', default=None, help='read-only local tools (default: data)')
+    ap.add_argument('--no-tools', dest='tools', action='store_false')
+    a = ap.parse_args()
+    prompt = sys.stdin.buffer.read().decode('utf-8', 'replace').strip()
+    if not prompt:
+        fail('没有收到要发的内容')
+    files, skipped = collect_files(prompt, a.file, [os.getcwd(), *a.root])
+    b = Browser(os.environ.get('HB_BROWSEROS_MCP') or CFG['mcp'])
+    try:
+        b.call('tabs', {'action': 'list'})
+    except Unavailable:
+        fail('连不上 BrowserOS（要先打开 BrowserOS 浏览器）', 2)
+    url = CFG['conversation_url'].format(id=a.conversation) if a.conversation else CFG['url']
+    page = int(re.search(r'\d+', b.call('tabs', {'action': 'new', 'url': url, 'background': True})).group())
+    keep = False
+    try:
+        before = wait_ready(b, page)
+        if a.conversation and before['convo'] != a.conversation:
+            fail(f'打不开原来的对话 {a.conversation}', 3)
+        choose(b, page, (CFG.get('models') or {}).get(a.model or '', a.model if a.model and a.model != 'auto' else None))
+        choose(b, page, (CFG.get('efforts') or {}).get(a.effort or '', None))
+        before = state(b, page)
+        handle = {'sent': False, 'id': a.conversation}
+        if a.conversation:
+            emit({'event': 'init', 'conversation_id': a.conversation})
+            handle['sent'] = True
+        if files or skipped:  # shown in the live feed; the reasons also go to the turn's stderr
+            label = f'附件 {len(files)} 个' + (f'（没传 {len(skipped)} 个）' if skipped else '')
+            emit({'event': 'step_update', 'step_update': {'step_index': 1, 'step_type': label, 'state': 'ACTIVE'}})
+            for name, why in skipped:
+                sys.stderr.write(f'[gemini-web] 没传 {name}：{why}\n')
+            if files:
+                attach(b, page, files)
+            emit({'event': 'step_update', 'step_update': {'step_index': 1, 'step_type': label, 'state': 'DONE'}})
+        def ask(message):
+            pre = state(b, page)
+            send(b, page, message, pre)
+            answer(b, page, pre, handle)
+            return final_markdown(b, page)
+
+        cfg_tools = CFG.get('tools') or {}
+        use_tools = cfg_tools.get('enabled', True) if a.tools is None else a.tools
+        if use_tools:
+            proxy = ToolProxy([os.getcwd(), *a.root], deny_ext=(CFG.get('attach') or {}).get('deny_ext'),
+                              limits=cfg_tools.get('limits'))
+            text = run_loop(ask, primer(proxy, cfg_tools) + prompt, proxy, on_round=lambda n, req: tool_round(n, req, cfg_tools))
+        else:
+            text = ask(prompt)
+        if not text:
+            fail('Gemini 网页的回答读出来是空的')
+        emit({'event': 'result', 'result': {'status': 'SUCCESS', 'response': text}})
+    except NeedsPerson as ex:
+        keep = True
+        fail(str(ex), 4)
+    except Unavailable:
+        fail('BrowserOS 中途断开了', 2)
+    except RuntimeError as ex:
+        fail(str(ex))
+    finally:
+        if not keep:
+            try:
+                b.call('tabs', {'action': 'close', 'page': page})
+            except Exception:  # noqa: BLE001 - closing is best effort
+                pass
+
+
+if __name__ == '__main__':
+    main()

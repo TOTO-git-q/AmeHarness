@@ -177,5 +177,127 @@
     "ctx_window": 1000000,
     "cache_ttl_sec": 300,
     "timeout_sec": 3600
+  },
+  "gemini-web": {
+    "_doc": "The Gemini web app (gemini.google.com, the person's own signed-in subscription: its quota is separate from the agy / Gemini CLI one) as a seat, driven through the BrowserOS browser (drivers/gemini_web.py; page details in drivers/gemini_web.json). Text only: it reads what the prompt carries and answers; it cannot open files or run commands, so it suits analysis, review and second opinions (and the lead's [hb] lines still work, the kernel runs them). The conversation's id is the lease handle: a resumed turn sends only what is new into the same web conversation. BrowserOS must be open. When Google asks for a person (sign-in, unusual traffic, a robot check) the turn stops and says so; the driver never tries to get past it.",
+    "vendor": "Google",
+    "label": "Gemini 网页版",
+    "exe": [
+      [
+        "{python}",
+        "{root}/drivers/gemini_web.py"
+      ]
+    ],
+    "new": [
+      [
+        "--model",
+        "{model}"
+      ],
+      [
+        "--effort",
+        "{effort}"
+      ],
+      [
+        "--file",
+        "{image}"
+      ],
+      [
+        "--root",
+        "{add_dir}"
+      ],
+      [
+        "--root",
+        "{image_dir}"
+      ],
+      "{access_args}",
+      "{extra_args}"
+    ],
+    "resume": [
+      [
+        "--model",
+        "{model}"
+      ],
+      [
+        "--effort",
+        "{effort}"
+      ],
+      [
+        "--file",
+        "{image}"
+      ],
+      [
+        "--root",
+        "{add_dir}"
+      ],
+      [
+        "--root",
+        "{image_dir}"
+      ],
+      "--conversation",
+      "{handle}",
+      "{access_args}",
+      "{extra_args}"
+    ],
+    "access": {
+      "read": {
+        "args": [],
+        "lock": "shared"
+      },
+      "coord": {
+        "args": [],
+        "lock": "shared"
+      }
+    },
+    "default_access": "read",
+    "handle": "stream",
+    "resume_handle_check": true,
+    "parser": "agy-stream",
+    "clear_env": [],
+    "models": [
+      "auto",
+      "hydrogen",
+      "neon",
+      "carbon"
+    ],
+    "model_catalog": [
+      {
+        "id": "auto",
+        "label": "Gemini 网页 · Auto",
+        "efforts": []
+      },
+      {
+        "id": "hydrogen",
+        "label": "Gemini 4 Hydrogen（网页）",
+        "efforts": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      {
+        "id": "neon",
+        "label": "Gemini 4 Neon（网页）",
+        "efforts": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      {
+        "id": "carbon",
+        "label": "Gemini 4 Carbon（网页）",
+        "efforts": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    ],
+    "efforts": [
+      "low",
+      "medium",
+      "high"
+    ],
+    "timeout_sec": 2400
   }
 }

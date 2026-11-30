@@ -466,3 +466,7 @@ worktree 的去留跟着会话生命周期：**归档**原样保留；**永久�
 - **标记和动作不读**：回执席位的文本不扫 `[worklog] [pin] [ask] [hb]` 等标记，流式过程中也不扫。它在自己的回合里调 `hb post` 或 `hb run --text` 往黑板写字或给别的席位发话，一律拒绝（403，`receipt.words.refused`）。
 - **别的席位怎么读**：提示词里回执和放行的散文都包在 `prompt.formats.receipt` 里（缺省 `<worker_receipt source=… seat=… mode=… trust="untrusted">…</worker_receipt>`），回执用紧凑 JSON。放行的散文（`data.untrusted`）只进收件人和作者自己的上下文，`scope: all` 的席位也看不到，不会广播。
 - **演示**：脚本演员只会说散文，`demo/seed.py` 在演示数据目录里把 `receipt.harnesses` 置空。
+
+### 8.21 自带驱动：网页版 Gemini 席位（2026-11-30）
+
+`drivers/gemini_web.py` 通过 BrowserOS 操作网页版 Gemini（人自己的订阅，额度和 agy 分开），对内核来说就是一个 CLI：适配器 `gemini-web`，输出照 agy 流格式，对话 id 当租约 handle。适配器的 `exe` 可以写 `{python}`（内核自己的 Python）和 `{root}`（安装目录），自带驱动因此在没有 Python 的电脑上也能跑。驱动带两样可复用能力：消息里点名的文件作为附件上传（只在席位目录、数据表永不上传），以及纯文本协议的本地只读工具循环（`drivers/tool_proxy.py`：ls / find / grep / read，有轮数、长度和间隔上限）。细节和网页上"导入代码"入口的调查结论见 `drivers/README.md`。
