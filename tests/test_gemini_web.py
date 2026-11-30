@@ -362,6 +362,20 @@ def test_the_web_model_reads_local_files_through_the_tool_loop(tmp_path):
     assert any('本地工具 第 1 轮' in e['step_update']['step_type'] for e in out if e['event'] == 'step_update')
 
 
+def test_a_round_too_long_for_the_input_box_goes_as_an_attachment(tmp_path):
+    # unlimited reads: 13 whole files came to 204 845 characters and the box took 136 998 (2026-11-30)
+    (tmp_path / 'big.py').write_text('x = 1\n' * 20000, encoding='utf-8')
+    page = FakePage(answers=['```hb-tools\nread big.py\n```', '读完了。'])
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '读一下 big.py', cwd=str(tmp_path))
+    finally:
+        srv.shutdown()
+    assert rc == 0 and out[-1]['result']['response'].endswith('读完了。')
+    assert page.uploads == [['hb-message-1.md']]  # the round's results went as a file
+    assert len(page.messages[1]) < 5000 and 'hb-message-1.md' in page.messages[1]
+
+
 def test_tools_can_be_switched_off_per_seat():
     page = FakePage()
     srv, url = serve(page)

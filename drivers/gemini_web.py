@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -337,7 +338,8 @@ SETTLED_JS = '''
 const A = __ATT__, names = __NAMES__;
 const box = document.querySelector('input-container') || document.body;
 const text = box.textContent || '';
-return {shown: names.filter(n => text.includes(n)).length, busy: !!box.querySelector(A.busy),
+// a document's chip shows its name without the extension ("hb-message-1" for hb-message-1.md, 2026-11-30)
+return {shown: names.filter(n => text.includes(n) || text.includes(n.replace(/\\.[^.]+$/, ''))).length, busy: !!box.querySelector(A.busy),
         menu: !!document.querySelector('.cdk-overlay-pane')};
 '''
 
@@ -565,7 +567,21 @@ def main():
             if files:
                 attach(b, page, files)
             emit({'event': 'step_update', 'step_update': {'step_index': 1, 'step_type': label, 'state': 'DONE'}})
+        long_dir = []
+
         def ask(message):
+            # the page's input box takes about 137 000 characters (2026-11-30: 13 whole files in one round of the
+            # read-only tools came to 204 845 and the paste fell short): a longer message goes as an attached file,
+            # with a short note in the box. The file lives in a temp folder, never in the project.
+            limit = int(CFG.get('paste_max_chars') or 0)
+            if limit and len(message) > limit:
+                if not long_dir:
+                    long_dir.append(Path(tempfile.mkdtemp(prefix='hb-gemini-')))
+                p = long_dir[0] / f'hb-message-{len(list(long_dir[0].iterdir())) + 1}.md'
+                p.write_bytes(message.encode('utf-8'))
+                attach(b, page, [str(p)])
+                message = str(CFG.get('long_message') or '{name}').format(
+                    name=p.name, chars=len(message), head=message[:int(CFG.get('long_message_head', 1500))])
             pre = state(b, page)
             send(b, page, message, pre)
             answer(b, page, pre, handle)
