@@ -213,32 +213,51 @@ def wait_ready(b, page):
     raise RuntimeError('Gemini 网页没有打开输入框（超时）')
 
 
-def choose(b, page, word):
-    """Open the mode menu and click the entry that shows `word` (a model or a thinking level)."""
+def choose(b, page, word, verify=True):
+    """Open the mode menu and click the entry that shows `word` (a model or a thinking level). Returns None when the
+    page is on it, or a note when it could not be picked: the turn then goes on with whatever the page shows (a menu
+    that renders late in a background tab, or an entry missing for a while, used to throw the whole turn away,
+    2026-12-01)."""
     if not word:
-        return
-    btn = None
-    for _ in range(15):  # the button renders a little after the input box, slower still in a background tab
-        btn = rect(b, page, f'return document.querySelector({J(CFG["mode_button"])});')
-        if btn:
-            break
-        time.sleep(1)
+        return None
+    want = word.lower()
+    current = lambda: str(b.js(page, f'const e = document.querySelector({J(CFG["mode_button"])});'
+                                     f'return e ? (e.innerText || "") : "";') or '').strip()
+    find_item = (f'return [...document.querySelectorAll({J(CFG["menu_items"])})]'
+                 f'.find(e => (e.innerText || "").toLowerCase().includes({J(want)}));')
+    for attempt in range(3):
+        btn = None
+        for _ in range(15):  # the button renders a little after the input box, slower still in a background tab
+            btn = rect(b, page, f'return document.querySelector({J(CFG["mode_button"])});')
+            if btn:
+                break
+            time.sleep(1)
+            b.pump(page)
+        if not btn:
+            return f'找不到切换模型的按钮，按网页现在的设置发'
+        if verify and want in current().lower():
+            return None  # already on it: opening the menu could only change something
+        b.click(page, btn['x'], btn['y'])
+        item = None
+        for _ in range(12):  # the menu items render after the click; give a background tab time
+            time.sleep(0.5)
+            b.pump(page)
+            item = rect(b, page, find_item)
+            if item:
+                break
+        if item:
+            b.click(page, item['x'], item['y'])
+            time.sleep(0.6)
+            b.pump(page)
+        if b.js(page, f'return !!document.querySelector({J(CFG["menu_items"])})') is True:
+            b.call('act', {'page': page, 'kind': 'press', 'key': 'Escape', 'diff': 'none'})
+        if item and (not verify or want in current().lower()):  # the button shows the model, not the level
+            return None
+        time.sleep(1 + attempt)
         b.pump(page)
-    if not btn:
-        raise RuntimeError('找不到切换模型的按钮')
-    b.click(page, btn['x'], btn['y'])
-    time.sleep(0.6)
-    b.pump(page)
-    item = rect(b, page, f'return [...document.querySelectorAll({J(CFG["menu_items"])})]'
-                         f'.find(e => (e.innerText || "").toLowerCase().includes({J(word.lower())}));')
-    if not item:
-        b.call('act', {'page': page, 'kind': 'press', 'key': 'Escape', 'diff': 'none'})
-        raise RuntimeError(f'模型菜单里没有「{word}」')
-    b.click(page, item['x'], item['y'])
-    time.sleep(0.6)
-    b.pump(page)
-    if b.js(page, f'return !!document.querySelector({J(CFG["menu_items"])})') is True:
-        b.call('act', {'page': page, 'kind': 'press', 'key': 'Escape', 'diff': 'none'})
+    now = current()
+    sys.stderr.write(f'[gemini-web] 模型菜单里选不到「{word}」，按网页现在的「{now}」发\n')
+    return f'没选到 {word}，按网页现在的 {now or "设置"} 发'
 
 
 def work_mode(b, page, mode):
@@ -634,8 +653,10 @@ def main():
             fail(f'打不开原来的对话 {a.conversation}', 3)
         if not a.conversation:  # the switch is only on a new chat; a conversation keeps the mode it started in
             work_mode(b, page, a.mode or (CFG.get('work_mode') or {}).get('default'))
-        choose(b, page, (CFG.get('models') or {}).get(a.model or '', a.model if a.model and a.model != 'auto' else None))
-        choose(b, page, (CFG.get('efforts') or {}).get(a.effort or '', None))
+        notes = [choose(b, page, (CFG.get('models') or {}).get(a.model or '', a.model if a.model and a.model != 'auto' else None)),
+                 choose(b, page, (CFG.get('efforts') or {}).get(a.effort or '', None), verify=False)]
+        for i, note in enumerate(n for n in notes if n):  # shown in the live feed instead of failing the turn
+            emit({'event': 'step_update', 'step_update': {'step_index': 5 + i, 'step_type': note, 'state': 'DONE'}})
         before = state(b, page)
         handle = {'sent': False, 'id': a.conversation}
         if a.conversation:

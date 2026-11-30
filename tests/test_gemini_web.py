@@ -43,6 +43,8 @@ class FakePage:
         self.uploads = []
         self.loaded = None  # the conversation whose own page was opened (its address carries the id from the start)
         self.menu_open = False
+        self.model_label, self.pending = 'Auto', None  # what the mode button shows; the entry under the pointer
+        self.missing = None  # a menu entry the page does not offer right now
         self.mode = 'chat'  # a new chat starts on Chat; the driver flips the switch
         self.has_switch = True
         self.switched = []
@@ -85,10 +87,14 @@ class FakePage:
         if name == 'screenshot':
             return ''
         if name == 'act':
+            if args.get('kind') == 'press' and args.get('key') == 'Escape':
+                self.menu_open = False
             if args.get('kind') == 'click_at':
                 self.clicks += 1
                 if self.menu_open:
                     self.menu_open = False
+                    if args.get('y') != 50 and self.pending in ('auto', 'hydrogen', 'neon', 'carbon'):  # a model entry
+                        self.model_label = self.pending.title()
                 elif args.get('y') == 50:  # the mode button
                     self.menu_open = True
                 elif self.typed:  # the send button: the message goes, the next answer starts
@@ -125,7 +131,15 @@ class FakePage:
             if 'names.filter' in code:
                 names = json.loads(code.split('names = ', 1)[1].split(';', 1)[0])
                 return WRAP.format(json.dumps({'shown': len(names), 'busy': False, 'menu': False}))
+            if code.startswith('return !!document.querySelector(') and 'menuitem' in code:  # is the menu still open
+                return WRAP.format(json.dumps(self.menu_open))
+            if 'bard-mode-menu-button' in code and 'getBoundingClientRect' not in code:  # the button's own words
+                return WRAP.format(json.dumps(self.model_label))
             if 'getBoundingClientRect' in code:
+                if '.includes(' in code:
+                    self.pending = json.loads(code.split('.includes(', 1)[1].split('))', 1)[0])
+                    if self.pending == self.missing:
+                        return WRAP.format('null')
                 if 'bard-mode-menu-button' in code:
                     return WRAP.format(json.dumps({'x': 10, 'y': 50}))
                 return WRAP.format(json.dumps({'x': 10, 'y': 90}))
@@ -181,6 +195,19 @@ def test_a_new_conversation_streams_reports_its_id_and_closes_the_tab():
     assert page.messages[0].endswith('你好') and 'hb-tools' in page.messages[0]  # the tool primer, then the question
     assert page.opened == ['https://gemini.google.com/app'] and page.closed == [7]
     assert page.switched == ['task']  # a new conversation goes to Task by default and finishes on its status line
+
+
+def test_a_model_missing_from_the_menu_does_not_fail_the_turn():
+    # 2026-12-01: the menu once came up without Carbon for a moment and the lead's whole turn was thrown away
+    page = FakePage()
+    page.missing = 'carbon'
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '你好', '--model', 'carbon', '--no-tools')
+    finally:
+        srv.shutdown()
+    assert rc == 0 and out[-1]['result']['status'] == 'SUCCESS'
+    assert any('没选到 Carbon' in (e.get('step_update') or {}).get('step_type', '') for e in out)
 
 
 def test_chat_mode_can_be_asked_for_and_a_page_without_the_switch_still_answers():
