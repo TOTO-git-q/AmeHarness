@@ -134,10 +134,20 @@ async function run(c) {
   const back = await c.waitFor(`!document.body.classList.contains('archived') && document.querySelector('.cab-card.active[data-sid="${sid}"]') ? true : null`, 10000);
   c.check('5 take out: active again', back);
 
-  /* 6 ------------------------------------------------------------------ destroy needs the exact name */
-  const other = await c.js(`(() => { const r = [...document.querySelectorAll('.dz-row')].findIndex((b) => !b.textContent.includes(window.__HB.store.session.title)); return r; })()`);
-  if (other >= 0) {
-    await c.clickSel(`.dz-row:nth-child(${other + 1})`);
+  /* 6 ------------------------------------------------------------------ destroy: only from the archive, needs the exact name */
+  c.check('6 no delete key on a live session', await c.js(`!document.querySelector('.cab-card.active .del-btn')`));
+  let other = await c.js(`document.querySelector('.cab-card.drawer:not(.current)')?.dataset.sid || null`);
+  if (!other) { // archive another live session first: delete is the archive's job
+    const live = await c.js(`document.querySelector('.cab-card.active:not(.current)')?.dataset.sid || null`);
+    if (live) {
+      await c.js(`document.querySelector('.cab-card.active[data-sid="${live}"] .archive-btn')?.scrollIntoView({ block: 'center' })`);
+      await c.clickSel(`.cab-card.active[data-sid="${live}"] .archive-btn`);
+      other = await c.waitFor(`document.querySelector('.cab-card.drawer[data-sid="${live}"]') ? ${JSON.stringify(live)} : null`, 10000);
+    }
+  }
+  if (other) {
+    await c.js(`document.querySelector('.cab-card.drawer[data-sid="${other}"] .del-btn')?.scrollIntoView({ block: 'center' })`);
+    await c.clickSel(`.cab-card.drawer[data-sid="${other}"] .del-btn`);
     await c.waitFor(`document.querySelector('.hb-win[data-win="destroy"] .dd-in')`);
     const name = await c.js(`document.querySelector('.hb-win[data-win="destroy"] .dd-name').textContent`);
     await typeInto(c, '.hb-win[data-win="destroy"] .dd-in', name.slice(0, -1) + '×');

@@ -512,35 +512,40 @@ function openSessionsWin(store, ui, origin) {
           if (cur) await store.refreshState?.();
         } catch (e) { toast(e.message, 'bad'); }
       }, () => { if (paintDeferred) paint(); });
-      const c = h(`div.cab-card.active${cur ? '.current' : ''}`, { dataset: { sid: s.id } },
+      // the card is the way in (2026-11-30: a separate 打开 key on some cards and not on others read as broken);
+      // the current one is where you already are
+      const c = h(`div.cab-card.active${cur ? '.current' : '.openable'}`, { dataset: { sid: s.id }, onclick: cur ? null : (e) => openCard(e, s) },
         thumb, h('div.nick-row', nickname),
         h('div.cc-glyphs', h('span.cc-seats', Array.from({ length: Math.min(s.seats || 0, 8) }, () => h('i'))), s.running ? h('span.typing', h('i'), h('i'), h('i')) : null, s.open_asks ? h('span.bang.sm', '!') : null),
         h('div.cc-actions',
-          cur ? null : h('button.ngo-btn.primary', { onclick: () => { location.search = `?session=${encodeURIComponent(s.id)}`; } }, icon('folderopen', 16), '打开'),
-          h('button.ngo-btn.archive-btn', { disabled: !lifecycle, onclick: () => archive(s) }, h('img', { src: '/ui/img/installer.png', width: 16, height: 16, alt: '' }), h('span.ab-text', h('b', '归档'), h('small', '随时可取出')))));
+          h('button.ngo-btn.archive-btn', { disabled: !lifecycle, onclick: () => archive(s) }, h('img', { src: '/ui/img/installer.png', width: 16, height: 16, alt: '' }), '归档')));
       tip(c.querySelector('.cc-title'), () => kv([['id', s.id], ['cwd', s.cwd], ['created', fmtTime(s.created)], ['last_ts', fmtTime(s.last_ts)], ['seats', s.seats ?? '—'], ['running', s.running ?? '—'], ['open_asks', s.open_asks ?? '—'], ['steps', s.steps ?? '—']]));
       return c;
     };
+    // archived = the recycle bin: open it read-only by the card, take it out, or delete it for good. Delete lives only
+    // here (2026-11-30: a third column listed every session again, running ones too, with a red ✕ each)
     const archCard = (s) => {
-      const c = h('div.cab-card.drawer', { dataset: { sid: s.id } }, h('img.drawer-ico', { src: '/ui/img/installer.png', width: 32, height: 32, alt: '' }), h('div.cc-title', s.title || s.id),
+      const cur = s.id === store.sid;
+      const c = h(`div.cab-card.drawer${cur ? '.current' : '.openable'}`, { dataset: { sid: s.id }, onclick: cur ? null : (e) => openCard(e, s) },
+        h('img.drawer-ico', { src: '/ui/img/installer.png', width: 32, height: 32, alt: '' }), h('div.cc-title', s.title || s.id),
         h('div.cc-actions', h('button.ngo-btn', { onclick: () => guard(api.unarchive(s.id).then(() => { paint(); if (s.id === store.sid) store.refreshState?.(); }), '↥') }, icon('upload', 16), '取出'),
-          s.id !== store.sid ? h('button.ngo-btn.text', { onclick: () => { location.search = `?session=${encodeURIComponent(s.id)}`; } }, '只读查看') : null));
+          h('button.ngo-btn.del-btn', { disabled: !lifecycle, onclick: () => toggleWindow('destroy', () => destroyDialog(store, api, s, paint), (w) => w._sessionId === s.id) }, h('span.dz-x'), '删除')));
       tip(c.querySelector('.cc-title'), () => kv([['id', s.id], ['archived_at', fmtTime(s.archived_at)], ['steps', s.steps ?? '—']]));
       return c;
     };
-    const danger = h('div.cab-zone.danger-zone',
-      h('div.zone-h.danger', h('img', { src: '/ui/img/binfull.png', width: 64, height: 64, alt: '' }), h('span', '删除会话')),
-      h('div.dz-list', list.length ? list.map((s) => h('button.dz-row', { disabled: !lifecycle, onclick: () => toggleWindow('destroy', () => destroyDialog(store, api, s, paint), (w) => w._sessionId === s.id) }, h('span.dz-x'), h('span', s.title || s.id), s.status === 'archived' ? h('img', { src: '/ui/img/installer.png', width: 16, height: 16, alt: '', class: 'dz-arch' }) : null)) : h('div.drawer-empty')));
     fill(body, topBar, h('div.cab-grid',
       h('div.cab-zone.live-zone', h('div.zone-h', h('img', { src: '/ui/img/folderopen.png', width: 64, height: 64, alt: '' }), h('span', '进行中')), h('div.cab-cards', active.length ? active.map(card) : h('div.drawer-empty'))),
-      h('div.cab-zone.arch-zone', h('div.zone-h.cold', h('img', { src: '/ui/img/installer.png', width: 64, height: 64, alt: '' }), h('span', '已归档')), h('div.cab-cards', arch.length ? arch.map(archCard) : h('div.drawer-empty'))),
-      danger));
+      h('div.cab-zone.arch-zone', h('div.zone-h.cold', h('img', { src: '/ui/img/installer.png', width: 64, height: 64, alt: '' }), h('span', '已归档')), h('div.cab-cards', arch.length ? arch.map(archCard) : h('div.drawer-empty')))));
     // mini topology thumbnails
     for (const s of active) {
       const el = thumbs.get(s.id);
       const tp = s.id === store.sid ? store.topology : await api.topology(s.id).catch(() => null);
       if (tp && el) fill(el, miniTopo(tp));
     }
+  }
+  function openCard(e, s) {
+    if (e.target.closest('button, input, a')) return; // its own keys (归档, 取出, 删除, the name pencil) keep their job
+    location.search = `?session=${encodeURIComponent(s.id)}`;
   }
   async function archive(s) {
     try { await api.archive(s.id); toast('▣ ' + (s.title || s.id), 'ok', 2000); }

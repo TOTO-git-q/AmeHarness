@@ -136,9 +136,8 @@ async function sessions(c) {
 }
 async function deleteConfirm(c) {
   await c.clickSel('.tb-session');
-  await c.waitFor(`document.querySelectorAll('.dz-row').length`);
-  const idx = await c.js(`[...document.querySelectorAll('.dz-row')].findIndex((b) => b.querySelector('.dz-arch'))`);
-  await c.clickSel(`.dz-row:nth-child(${Math.max(0, idx) + 1})`);
+  await c.waitFor(`document.querySelector('.cab-card.drawer .del-btn')`);
+  await c.clickSel('.cab-card.drawer .del-btn');
   c.check('destroy dialog', await c.waitFor(`document.querySelector('.hb-win[data-win="destroy"] .dd-in')`));
   const name = await c.js(`document.querySelector('.hb-win[data-win="destroy"] .dd-name').textContent`);
   await c.clickSel('.hb-win[data-win="destroy"] .dd-in');
