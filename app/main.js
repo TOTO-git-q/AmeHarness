@@ -9,7 +9,7 @@
 // and only while we still hold the live child handle (a child that has exited is forgotten at once: its PID may
 // already belong to someone else).
 'use strict';
-const { app, BrowserWindow, Menu, shell, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, Menu, shell, ipcMain, dialog, Tray, nativeImage } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -24,6 +24,8 @@ if (app.isPackaged && !process.env.HARNESS_HUB_LOCATION) {
   process.env.HARNESS_HUB_LOCATION = path.join(app.getPath('appData'), 'harness-board', 'hub_location.json');
 }
 const TITLE_H = 32;
+const ICON = path.join(__dirname, 'icon', 'harness.ico');
+const ICON_PNG = path.join(__dirname, 'icon', 'harness-256.png');
 
 /* ---------------------------------------------------------------- argv */
 function parseArgs(argv) {
@@ -41,6 +43,7 @@ function parseArgs(argv) {
     else if (x === '--probe') a.probe = true;
     else if (x === '--base') a.base = next(); // dev: shoot an already-running facade (scene = session id)
     else if (x === '--selftest') a.selftest = true;
+    else if (x === '--hidden') a.hidden = true; // started at login: stay in the tray until called
     else if (x === '--seed') a.seed = next(); // interactive demo: seed this scene into the (scratch) hub if it holds no demo yet
     else if (x === '--batch') a.batch = next(); // "<file>:<drive>[:<query>],…" — seed once, reload + drive + capture each into <out dir>
     else if (x.startsWith('--user-data-dir=')) a.userData = x.slice('--user-data-dir='.length);
@@ -192,6 +195,7 @@ function makeWindow({ width, height, show }) {
     width, height, useContentSize: true, show,
     backgroundColor: '#fff8ff',
     title: 'Harness',
+    icon: ICON,
     // Our title bar is the only window chrome; Windows draws the caption buttons over it. Offscreen runs have no
     // caption at all (nothing native is captured), and a hidden window with a custom hit-test would swallow input.
     ...(HEADLESS ? { frame: false } : { titleBarStyle: 'hidden', titleBarOverlay: { color: '#f0d1f1', symbolColor: '#4d23cf', height: TITLE_H } }),
@@ -223,6 +227,48 @@ ipcMain.handle('hb:pickDir', async (e, opts) => {
   return r.canceled || !r.filePaths || !r.filePaths.length ? null : r.filePaths[0];
 });
 
+/* ---------------------------------------------------------------- tray + background */
+// Closing the workbench only hides it: the kernel and every running turn keep going, the tray icon brings the window
+// back, and only the tray's quit ends the app. The tray's words are data (app/shell.json).
+const tray = { icon: null, main: null, quitting: false };
+const WORDS = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'shell.json'), 'utf8')).words || {}; } catch { return {}; } })();
+const W = (k) => WORDS[k] || '';
+const prefsFile = () => path.join(app.getPath('userData'), 'shell.json');
+function prefs() { try { return JSON.parse(fs.readFileSync(prefsFile(), 'utf8')) || {}; } catch { return {}; } }
+function savePrefs(patch) { try { fs.writeFileSync(prefsFile(), JSON.stringify({ ...prefs(), ...patch })); } catch {} }
+function showMain() {
+  const w = tray.main;
+  if (!w || w.isDestroyed()) return;
+  if (w.isMinimized()) w.restore();
+  if (!w.isVisible()) w.show();
+  w.focus();
+}
+function paintTrayMenu() {
+  const items = [{ label: W('open'), click: showMain }, { type: 'separator' }];
+  if (app.isPackaged) { // the login item starts this very exe, hidden; a source checkout has nothing stable to start
+    items.push({ label: W('autostart'), type: 'checkbox', checked: app.getLoginItemSettings({ args: ['--hidden'] }).openAtLogin,
+      click: (mi) => app.setLoginItemSettings({ openAtLogin: mi.checked, args: ['--hidden'] }) }, { type: 'separator' });
+  }
+  items.push({ label: W('quit'), click: () => { tray.quitting = true; app.quit(); } });
+  tray.icon.setContextMenu(Menu.buildFromTemplate(items));
+}
+function startTray(win) {
+  tray.main = win;
+  tray.icon = new Tray(nativeImage.createFromPath(ICON));
+  tray.icon.setToolTip(W('tray'));
+  tray.icon.on('click', showMain);
+  paintTrayMenu();
+  win.on('close', (e) => {
+    if (tray.quitting) return;
+    e.preventDefault();
+    win.hide();
+    if (!prefs().hiddenHint) { // once: say where the window went
+      savePrefs({ hiddenHint: true });
+      try { tray.icon.displayBalloon({ iconType: 'custom', icon: nativeImage.createFromPath(ICON_PNG), title: W('tray'), content: W('hidden') || ' ' }); } catch {}
+    }
+  });
+}
+
 /* ---------------------------------------------------------------- interactive */
 async function interactive() {
   Menu.setApplicationMenu(null);
@@ -231,7 +277,7 @@ async function interactive() {
   // its window hidden for good (seen 2026-11-29, packaged and from source alike), so the first finished or failed
   // load shows it too, and a timer is the last resort.
   const reveal = () => { if (!win.isDestroyed() && !win.isVisible()) { win.show(); win.focus(); } };
-  if (!args.probe) {
+  if (!args.probe && !args.hidden) {
     win.once('ready-to-show', reveal);
     win.webContents.once('did-finish-load', reveal);
     win.webContents.once('did-fail-load', reveal);
@@ -272,6 +318,7 @@ async function interactive() {
     } else if (!q.has('session')) q.set('session', demo.id);
   }
   const url = `${base}/${q.toString() ? '?' + q : ''}`;
+  if (!args.probe) startTray(win);
   await win.loadURL(url).catch(() => {});
   if (args.probe) {
     const title = await win.webContents.executeJavaScript('new Promise(r => setTimeout(() => r(document.title), 1500))').catch(() => null);
@@ -467,13 +514,14 @@ async function headless() {
 
 /* ---------------------------------------------------------------- lifecycle */
 app.on('second-instance', () => {
-  const [win] = BrowserWindow.getAllWindows();
+  const win = tray.main && !tray.main.isDestroyed() ? tray.main : BrowserWindow.getAllWindows()[0];
   if (!win) return;
   if (win.isMinimized()) win.restore();
   if (!win.isVisible()) win.show();   // a second double-click must always bring a window up
   win.focus();
 });
-app.on('window-all-closed', () => { if (!HEADLESS) app.quit(); });
+app.on('window-all-closed', () => { if (!HEADLESS && !tray.icon) app.quit(); }); // with the tray, the window only hides
+app.on('before-quit', () => { tray.quitting = true; });
 app.on('will-quit', killOwned);
 process.on('exit', killOwned);
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { killOwned(); process.exit(130); });

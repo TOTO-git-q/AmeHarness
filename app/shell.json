@@ -1,0 +1,10 @@
+{
+  "_doc": "Words of the desktop shell's tray (app/main.js): tooltip, menu items, and the one-time note shown the first time closing the window only hides it.",
+  "words": {
+    "tray": "Harness",
+    "open": "打开 Harness",
+    "autostart": "开机时在后台启动",
+    "quit": "退出",
+    "hidden": "Harness 在后台接着跑，点托盘图标就回来"
+  }
+}

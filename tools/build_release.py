@@ -74,6 +74,17 @@ def smoke_check(app: Path, runtime: Path) -> None:
             cache.rmdir()
 
 
+def set_exe_icon(exe: Path, rcedit: str, icon: Path, version: str) -> None:
+    """Harness.exe is electron.exe renamed: give it the Harness icon and name (Explorer, taskbar, Alt+Tab)."""
+    tool = rcedit or os.environ.get('HB_RCEDIT') or shutil.which('rcedit-x64') or shutil.which('rcedit')
+    if not tool or not Path(tool).is_file():
+        print('rcedit not found (--rcedit / HB_RCEDIT): Harness.exe keeps the Electron icon', flush=True)
+        return
+    subprocess.run([tool, str(exe), '--set-icon', str(icon), '--set-version-string', 'FileDescription', 'Harness',
+                    '--set-version-string', 'ProductName', 'Harness', '--set-file-version', version,
+                    '--set-product-version', version], check=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--electron', type=Path, default=Path(r'C:\dev\electron33'))
@@ -83,6 +94,7 @@ def main() -> None:
     parser.add_argument('--out', default='',
                         help='sub-folder of release/ to build into (default: release/ itself). Use it while a '
                              'Harness.exe from release/Harness is running: its folder is locked and would be torn down')
+    parser.add_argument('--rcedit', default='', help='rcedit(-x64).exe that stamps the icon into Harness.exe')
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parent.parent
@@ -113,6 +125,7 @@ def main() -> None:
         shutil.rmtree(target)
     shutil.copytree(electron, target)
     (target / 'electron.exe').rename(target / 'Harness.exe')
+    set_exe_icon(target / 'Harness.exe', args.rcedit, root / 'app' / 'icon' / 'harness.ico', version)
     resources = target / 'resources'
     (resources / 'default_app.asar').unlink()
     keep = {f'{name.strip()}.pak' for name in args.locales.split(',') if name.strip()}
