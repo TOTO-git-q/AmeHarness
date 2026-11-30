@@ -27,6 +27,16 @@
   "signin_hosts": ["accounts.google.com"],
   "blocked": ["unusual traffic", "not a robot", "captcha", "verify it's you", "异常流量", "不是机器人", "验证您的身份"],
   "limit": ["reached your limit", "limit reached", "come back later", "已达到上限", "稍后再试"],
+  "bundle": {
+    "_doc": "--bundle: the seat's workspace goes up as one zip, for the web app's cloud machine (Linux, 2 cores, 8 GB, Python 3.11, git, node; no network unless the person turns it on in Gemini's settings; files last for the conversation). The files git knows about, minus attach.deny_ext (data tables and keys never leave), skip_globs and files over skip_file_mb; vendor = local packages copied under _hb_vendor/ (pytest is not installed there and cannot be fetched). note = what goes in front of the message; label = the live-feed line.",
+    "name": "workspace.zip",
+    "max_mb": 25,
+    "skip_file_mb": 3,
+    "skip_globs": ["shots/*", "_attic/*", "*.zip", "*.exe", "*.dll"],
+    "vendor": ["pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments", "py"],
+    "label": "打包工作区 {files} 个文件 {mb} MB",
+    "note": "【云端工作区】附件 {name} 是这个工作区的代码（{files} 个文件，git 管的文件加上没提交的改动；数据表和密钥类文件不在里面）。在你的云端运行环境里解压它，在解压出的目录里做事；要跑测试用 PYTHONPATH=_hb_vendor python3 -m pytest（pytest 在 _hb_vendor 里，环境没网也能用）。命令的输出原样贴回来；在云端改过的代码，最后给出一份 unified diff（git diff 的格式），本机会照着打上去。\n\n"
+  },
   "paste_max_chars": 60000,
   "long_message": "这条消息太长，完整内容放在附件 {name} 里（共 {chars} 字）。请先把附件完整读完，再按里面的要求回答。开头一段是：\n\n{head}\n……（其余见附件）",
   "long_message_head": 1500,

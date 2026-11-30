@@ -376,6 +376,26 @@ def test_a_round_too_long_for_the_input_box_goes_as_an_attachment(tmp_path):
     assert len(page.messages[1]) < 5000 and 'hb-message-1.md' in page.messages[1]
 
 
+def test_the_workspace_goes_to_the_cloud_machine_as_a_zip_without_data_tables(tmp_path):
+    import zipfile
+    (tmp_path / 'app.py').write_text('print(1)\n', encoding='utf-8')
+    (tmp_path / 'rows.csv').write_text('id,age\n1,80\n', encoding='utf-8')  # data tables never leave
+    (tmp_path / 'shots').mkdir()
+    (tmp_path / 'shots' / 'a.png').write_bytes(b'\x89PNG' + b'0' * 100)
+    zp, n, mb, skipped = G.make_bundle(tmp_path)
+    names = zipfile.ZipFile(zp).namelist()
+    assert 'app.py' in names and 'rows.csv' not in names and 'shots/a.png' not in names
+    assert any(x.startswith('_hb_vendor/pytest/') for x in names)  # pytest goes along: the cloud machine has no network
+    page = FakePage(answer='10 passed')
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '跑一下测试', '--bundle', '--no-tools', cwd=str(tmp_path))
+    finally:
+        srv.shutdown()
+    assert rc == 0 and page.uploads == [['workspace.zip']]
+    assert page.messages[0].startswith('【云端工作区】') and page.messages[0].endswith('跑一下测试')
+
+
 def test_tools_can_be_switched_off_per_seat():
     page = FakePage()
     srv, url = serve(page)

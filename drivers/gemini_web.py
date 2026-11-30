@@ -326,7 +326,10 @@ const input = pick();
 if (!input) return 'no file input';
 const dt = new DataTransfer();
 for (const f of F) {
-  const bin = atob(f.b64), u = new Uint8Array(bin.length);
+  // a big file came ahead in pieces (window.__hbUp[ref]): one call carrying 15 MB broke the link to BrowserOS
+  const b64 = f.ref ? (window.__hbUp || {})[f.ref] || '' : f.b64;
+  if (f.ref) delete window.__hbUp[f.ref];
+  const bin = atob(b64), u = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
   dt.items.add(new File([u], f.name, {type: f.type}));
 }
@@ -344,6 +347,55 @@ return {shown: names.filter(n => text.includes(n) || text.includes(n.replace(/\\
 '''
 
 
+def make_bundle(root, cfg=CFG):
+    """The seat's workspace as one zip for the web app's cloud machine (it runs code there, without network, 2026-11-30):
+    the files git knows about (tracked and untracked-not-ignored; every file when it is not a repository), minus data
+    tables and keys (attach.deny_ext), the skip globs and oversized files, plus the local copy of the packages listed
+    in bundle.vendor under _hb_vendor/ (pytest is not installed there and cannot be). -> (path, files, MB, skipped)."""
+    import fnmatch
+    import importlib.util
+    import subprocess
+    import zipfile
+    bc = cfg.get('bundle') or {}
+    deny = {str(x).lower() for x in (cfg.get('attach') or {}).get('deny_ext') or []}
+    skip_globs = bc.get('skip_globs') or []
+    max_file = float(bc.get('skip_file_mb', 3)) * 2 ** 20
+    root = Path(root)
+    try:
+        listed = subprocess.run(['git', '-C', str(root), 'ls-files', '-co', '--exclude-standard', '-z'],
+                                capture_output=True, timeout=60, check=True).stdout.decode('utf-8', 'replace').split('\0')
+    except (OSError, subprocess.SubprocessError):
+        listed = [str(p.relative_to(root)).replace(os.sep, '/') for p in root.rglob('*')
+                  if p.is_file() and not ({'.git', 'node_modules', '__pycache__', '.venv'} & set(p.parts))]
+    out_dir = Path(tempfile.mkdtemp(prefix='hb-bundle-'))
+    zp = out_dir / str(bc.get('name') or 'workspace.zip')
+    n, skipped = 0, 0
+    with zipfile.ZipFile(zp, 'w', zipfile.ZIP_DEFLATED) as z:
+        for rel in filter(None, listed):
+            p = root / rel
+            if (not p.is_file() or os.path.splitext(rel)[1].lower() in deny
+                    or any(fnmatch.fnmatch(rel, g) for g in skip_globs) or p.stat().st_size > max_file):
+                skipped += 1
+                continue
+            z.write(p, rel)
+            n += 1
+        for name in bc.get('vendor') or []:
+            spec = importlib.util.find_spec(name)
+            if not spec or not spec.origin:
+                continue
+            src = Path(spec.origin)
+            if src.name == '__init__.py':
+                for f in src.parent.rglob('*'):
+                    if f.is_file() and '__pycache__' not in f.parts:
+                        z.write(f, '_hb_vendor/' + name + '/' + str(f.relative_to(src.parent)).replace(os.sep, '/'))
+            else:
+                z.write(src, '_hb_vendor/' + src.name)
+    mb = zp.stat().st_size / 2 ** 20
+    if mb > float(bc.get('max_mb', 25)):
+        raise RuntimeError(f'工作区打包后 {mb:.1f} MB，超过 {bc.get("max_mb", 25)} MB，没有上传')
+    return zp, n, mb, skipped
+
+
 def attach(b, page, files):
     """Upload the files into the message being written (pictures and video through the media input, the rest
     through the document input), then wait until the page shows each of them and has finished uploading."""
@@ -351,10 +403,20 @@ def attach(b, page, files):
     import mimetypes
     att = CFG.get('attach') or {}
     groups = {True: [], False: []}
-    for p in files:
+    piece = int(att.get('chunk_chars', 1_500_000))
+    for i, p in enumerate(files):
         kind = mimetypes.guess_type(p)[0] or 'application/octet-stream'
-        groups[kind.startswith(('image/', 'video/'))].append({'name': os.path.basename(p), 'type': kind,
-                                                               'b64': base64.b64encode(Path(p).read_bytes()).decode()})
+        data = base64.b64encode(Path(p).read_bytes()).decode()
+        item = {'name': os.path.basename(p), 'type': kind}
+        if len(data) > piece:  # sent ahead in pieces, put together in the page
+            ref = f'f{i}'
+            b.js(page, f'window.__hbUp = window.__hbUp || {{}}; window.__hbUp[{J(ref)}] = ""; return true;')
+            for k in range(0, len(data), piece):
+                b.js(page, f'window.__hbUp[{J(ref)}] += {J(data[k:k + piece])}; return window.__hbUp[{J(ref)}].length;', 60000)
+            item['ref'] = ref
+        else:
+            item['b64'] = data
+        groups[kind.startswith(('image/', 'video/'))].append(item)
     for media, payload in groups.items():
         if not payload:
             continue
@@ -533,6 +595,8 @@ def main():
     ap.add_argument('--root', action='append', default=[], help='a folder files may come from, besides the cwd')
     ap.add_argument('--tools', dest='tools', action='store_true', default=None, help='read-only local tools (default: data)')
     ap.add_argument('--no-tools', dest='tools', action='store_false')
+    ap.add_argument('--bundle', action='store_true',
+                    help="send the workspace as a zip for the web app's cloud machine (tests, scripts; data tables never)")
     a = ap.parse_args()
     prompt = sys.stdin.buffer.read().decode('utf-8', 'replace').strip()
     if not prompt:
@@ -567,6 +631,14 @@ def main():
             if files:
                 attach(b, page, files)
             emit({'event': 'step_update', 'step_update': {'step_index': 1, 'step_type': label, 'state': 'DONE'}})
+        if a.bundle:  # the workspace goes up as a zip; the note in front of the message says how to use it
+            bc = CFG.get('bundle') or {}
+            emit({'event': 'step_update', 'step_update': {'step_index': 2, 'step_type': '打包工作区', 'state': 'ACTIVE'}})
+            zp, n, mb, left_out = make_bundle(os.getcwd())
+            attach(b, page, [str(zp)])
+            label = str(bc.get('label') or '{files}').format(files=n, mb=f'{mb:.1f}', skipped=left_out)
+            emit({'event': 'step_update', 'step_update': {'step_index': 2, 'step_type': label, 'state': 'DONE'}})
+            prompt = str(bc.get('note') or '').format(name=zp.name, files=n) + prompt
         long_dir = []
 
         def ask(message):
