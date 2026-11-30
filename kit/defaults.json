@@ -216,7 +216,17 @@
     "seats": ["$lead"],
     "commands": ["seat", "fork", "run", "post", "mark", "stop", "wake"],
     "deny_flags": ["--delete", "--from"],
-    "sender": "黑板"
+    "sender": "黑板",
+    "words": {
+      "withheld": "回合{status}了，没有执行：{source}",
+      "not_lead": "没执行（只有主控可以直接派活）：{source}",
+      "failed": "没执行：{source} —— {error}",
+      "empty": "空的 [hb] 行，没执行：{source}",
+      "unclosed": "```hb 块没有收尾（缺最后一行 ```），里面的命令都没执行：{source}",
+      "double": "一行里有两个 [hb]，没执行，请分成两行：{source}",
+      "unlabeled": "这个代码块没标 hb，没执行；要派活请把开头写成 ```hb：{source}"
+    },
+    "status_words": {"failed": "失败", "stopped": "停止", "timeout": "超时"}
   },
   "wake": {
     "_doc": "Alarms a seat sets to carry on later by itself (hb wake --in 30m --text …; ARCHITECTURE 8.22). min_sec = the earliest an alarm may fire after it is set; max_pending = alarms one seat may have waiting; sweep_sec = how often the server looks for due alarms. words.fire = what the board says to the seat when its alarm goes off ({text} the alarm's text, {at} the time it was set for); words.failed = the note to the person when the turn could not start.",
@@ -227,5 +237,6 @@
       "fire": "⏰ 你定的 {at} 的闹钟到了：{text}\n接着做；做完或者需要人拍板时再告诉阿P。要继续等，再定一个闹钟。",
       "failed": "闹钟没能叫醒席位：{error}"
     }
-  }
+  },
+  "server": {"lens_scan_sec": 10}
 }

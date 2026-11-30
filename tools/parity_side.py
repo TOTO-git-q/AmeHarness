@@ -12,14 +12,14 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIOS = ROOT / 'tests' / 'parity' / 'scenarios.json'
 DATA_FILES = (
-    'log.jsonl', 'seats.json', 'session.json',
+    'log.jsonl', 'seats.json', 'session.json', 'settling.json',
     'turns/*/turn.json', 'turns/*/settle.json', 'turns/*/live.jsonl',
 )
 DROP_KEYS = {
     'ts', 'at', 'due', 'created', 'updated', 'started', 'ended',
-    'finished', 'pid', 'elapsed', 'duration', 'mtime', 'ctime',
+    'finished', 'pid', 'elapsed', 'duration', 'mtime', 'ctime', 'duration_sec',
+    'runner_pid', 'pid_ctime', 'runner_ctime', 'idle_sec',
 }
-DROP_SUFFIXES = ('_at', '_ts', '_ms', '_sec', '_pid', '_ctime', '_time')
 TIMESTAMP = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)?')
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 
@@ -83,7 +83,7 @@ def collect(directory):
     all_files = sorted((path for path in directory.rglob('*') if path.is_file()),
                        key=lambda path: path.relative_to(directory).as_posix())
     files = [path.relative_to(directory).as_posix() for path in all_files
-             if not path.name.startswith('.') and path.name != 'settle.json']
+             if not path.name.startswith('.')]
     selected = sorted((path for pattern in DATA_FILES for path in directory.glob(pattern)),
                       key=lambda path: path.relative_to(directory).as_posix())
     data = {}
@@ -92,7 +92,8 @@ def collect(directory):
         if path.suffix == '.jsonl':
             value = [json.loads(line) for line in content.splitlines()]
             if path.name == 'live.jsonl':
-                value = [{'ev': row['ev'], 'text': row['text']} for row in value]
+                value = [{'ev': row['ev'], 'text': row['text'],
+                          **({'data': row['data']} if row['ev'] == 'end' else {})} for row in value]
         else:
             value = json.loads(content)
         data[path.relative_to(directory).as_posix()] = value
@@ -111,14 +112,17 @@ def normalize(result, hub, proj, root, sid):
 
     def visit(value):
         if isinstance(value, str):
+            if value == str(ROOT / 'tests' / 'fake_harness.py'):
+                return '<FAKE>'
             for path, token in replacements:
                 forward = path.as_posix()
-                value = value.replace(forward.replace('/', '\\'), token).replace(forward, token)
+                for prefix in {forward, str(path)}:
+                    value = re.sub(re.escape(prefix) + r'(?=$|[/\\])', lambda _: token, value)
             value = TIMESTAMP.sub('<TIME>', value.replace(sid, '<SID>'))
             return UUID.sub(replace_uuid, value)
         if isinstance(value, dict):
             return {key: visit(item) for key, item in value.items()
-                    if key not in DROP_KEYS and not key.endswith(DROP_SUFFIXES)}
+                    if key not in DROP_KEYS}
         if isinstance(value, list):
             return [visit(item) for item in value]
         return value
@@ -153,6 +157,8 @@ def main():
         run_steps(B, sid, scenario['steps'], hub, proj)
     except TimeoutError as exc:
         error = str(exc)
+    if error:
+        raise TimeoutError(f'{args.scenario}: {error}')
     files, data = collect(B.sdir(sid))
     result = normalize({'scenario': args.scenario, 'error': error, 'files': files, 'data': data},
                        hub, proj, root, sid)

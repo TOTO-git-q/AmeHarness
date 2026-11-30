@@ -135,6 +135,18 @@
 - defaults: act.deny_flags
 - defaults: act.seats
 - defaults: act.sender
+- defaults: act.status_words
+- defaults: act.status_words.failed
+- defaults: act.status_words.stopped
+- defaults: act.status_words.timeout
+- defaults: act.words
+- defaults: act.words.double
+- defaults: act.words.empty
+- defaults: act.words.failed
+- defaults: act.words.not_lead
+- defaults: act.words.unclosed
+- defaults: act.words.unlabeled
+- defaults: act.words.withheld
 - defaults: auto
 - defaults: auto.max_hops
 - defaults: auto.relay
@@ -248,6 +260,8 @@
 - defaults: seat_presets.worker.capabilities
 - defaults: seat_presets.worker.mcp_tools
 - defaults: seat_presets.worker.receipt
+- defaults: server
+- defaults: server.lens_scan_sec
 - defaults: targets
 - defaults: targets.page
 - defaults: trust
@@ -298,10 +312,13 @@
 - .fills.lock
 - .guard.lock
 - .inbox.lock
+- .launch.lock
 - .log.lock
 - .probe.lock
 - .seats.lock
 - .session.lock
+- .settle.lock
+- .settling.lock
 - .trash.lock
 - .turn.lock
 - adapters.json
@@ -322,6 +339,8 @@
 - runner.log
 - seats.json
 - session.json
+- settle.json
+- settling.json
 - state.json
 - stderr.log
 - steps.jsonl

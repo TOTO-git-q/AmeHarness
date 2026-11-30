@@ -64,7 +64,7 @@ class MarkerScanner:
             if m:
                 name, body = m.group(1).lower(), m.group(2).strip()
                 if name in self.acts:
-                    if collect_acts and body:
+                    if collect_acts and body and f'[{name}]' not in body.lower():
                         out.append((name, (line, body, '')))
                 elif body:
                     out.append((name, body))
@@ -72,6 +72,36 @@ class MarkerScanner:
 
     def block(self, text, collect_acts=False):
         return self._lines((text or '').splitlines(), None, collect_acts)[0]
+
+    def problems(self, text, commands):
+        issues = []
+        fence, info, lines = None, '', []
+        for line in (text or '').splitlines():
+            match = _FENCE_RX.match(line)
+            if match:
+                token = match.group(1)
+                label = line[match.end():].strip()
+                if fence is None:
+                    fence, info, lines = token, label, [line]
+                    continue
+                if not label and token[0] == fence[0] and len(token) >= len(fence):
+                    first = next((s.strip() for s in lines[1:] if s.strip()), '')
+                    if not info and first and first.split()[0] in commands and ' --' in first:
+                        issues.append(('unlabeled', first))
+                    fence = None
+                    continue
+            if fence:
+                lines.append(line)
+                continue
+            m = self.rx.match(line) if self.rx and not line.startswith(('    ', '\t')) else None
+            if m and m[1].lower() in self.acts:
+                if not m[2].strip():
+                    issues.append(('empty', line))
+                elif f'[{m[1].lower()}]' in m[2].lower():
+                    issues.append(('double', line))
+        if fence and info in self.acts:
+            issues.append(('unclosed', '\n'.join(lines[:4])))
+        return issues
 
     def stream(self, text):
         self.buf += text or ''

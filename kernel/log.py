@@ -55,6 +55,11 @@ def append_entry(sid, e: dict) -> dict:
         for k, v in e.items():  # unknown fields are stored and forwarded as-is
             if k not in entry:
                 entry[k] = v
+        effect = _SETTLE_EFFECT.get()
+        if effect and effect.sid == sid:
+            entry, exists = effect.log_entry(rows, entry)
+            if exists:
+                return entry
         append_jsonl(d / 'log.jsonl', entry)
         load_entries(d)
         save_state(sid)

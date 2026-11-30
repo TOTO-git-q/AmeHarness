@@ -71,6 +71,27 @@ def mime_for(name: str) -> str:
     return MIME.get(ext) or mimetypes.guess_type(name)[0] or 'application/octet-stream'
 
 
+_ADAPTER_CACHE = (None, None)
+_ADAPTER_LOCK = threading.Lock()
+
+
+def _adapters_cached():
+    global _ADAPTER_CACHE
+    with _ADAPTER_LOCK:
+        signature = []
+        for root in (B.ROOT / 'kit', B.hub()):
+            for name in ('adapters.json', 'defaults.json'):
+                path = root / name
+                try:
+                    stamp = path.stat().st_mtime_ns
+                except OSError:
+                    stamp = None
+                signature.append((path, stamp))
+        if _ADAPTER_CACHE[0] != signature:
+            _ADAPTER_CACHE = signature, B.load_adapters()
+        return _ADAPTER_CACHE[1]
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'harness-board'
     protocol_version = 'HTTP/1.1'
@@ -456,18 +477,32 @@ class Handler(BaseHTTPRequestHandler):
             msg += 'data: ' + json.dumps(data, ensure_ascii=False).replace('\n', '\\n') + '\n\n'
             self.wfile.write(msg.encode('utf-8'))
 
-        def turn_offsets():
-            out = {}
-            tdir = d / 'turns'
-            for n in os.listdir(tdir) if tdir.is_dir() else []:
-                lp = tdir / n / 'live.jsonl'
-                out[n] = lp
-            return out
+        tdir = d / 'turns'
 
-        offs = {n: (p.stat().st_size if p.exists() else 0) for n, p in turn_offsets().items()}
+        def directories():
+            return set(os.listdir(tdir)) if tdir.is_dir() else set()
+
+        def pending():
+            # Read busy first. A turn enters settling before it leaves busy.
+            return {tid for name in ('busy.json', 'settling.json')
+                    for tid in (B.read_json(d / name, {}) or {}).get('turns', [])}
+
+        known = directories()
+        offs = {}
+        finished = set()
+        for tid in pending():
+            if tid not in known:
+                offs[tid] = 0
+                continue
+            rows, offset = B.read_jsonl_from(tdir / tid / 'live.jsonl', 0)
+            if any(row['ev'] == 'end' for row in rows):
+                finished.add(tid)
+            else:
+                offs[tid] = offset
+        lens_every = float(B.dflt('server', 'lens_scan_sec', 10) or 10)
         step_off = (d / 'steps.jsonl').stat().st_size if (d / 'steps.jsonl').exists() else 0
         seats_sig, lens_rev = None, B.lenses_scan(sid)[0]
-        last_ping = last_slow = 0.0
+        last_ping = last_slow = last_lens = 0.0
         # Baselines are taken before the headers go out: anything the client does after connecting is a change.
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
@@ -484,17 +519,28 @@ class Handler(BaseHTTPRequestHandler):
                     for e in B.get_log(sid, seq):
                         emit('entry', e, e['seq'])
                         seq = e['seq']
-                for n, lp in turn_offsets().items():
-                    evs, offs[n] = B.read_jsonl_from(lp, offs.get(n, 0))
+                now = time.time()
+                candidates = pending()
+                if now - last_slow >= 1.0:
+                    names = directories()
+                    candidates.update(names - known)
+                    known = names
+                for n in candidates - finished:
+                    offs.setdefault(n, 0)
+                for n in list(offs):
+                    evs, offs[n] = B.read_jsonl_from(tdir / n / 'live.jsonl', offs[n])
                     for ev in evs:
                         emit('turn', ev, seq)
+                        if ev['ev'] == 'end':
+                            finished.add(n)
+                            del offs[n]
+                            break
                 evs, step_off = B.read_jsonl_from(d / 'steps.jsonl', step_off)
                 for s in evs:
                     emit('step', s, seq)
-                now = time.time()
                 if now - last_slow >= 1.0:
                     last_slow = now
-                    ad = B.load_adapters()
+                    ad = _adapters_cached()
                     seats = [B.seat_view(d, s, ad) for s in B.load_seats(d)]
                     for s in seats:
                         s.pop('idle_sec', None)  # changes every second; not a reason to push
@@ -503,6 +549,8 @@ class Handler(BaseHTTPRequestHandler):
                         if seats_sig is not None:
                             emit('seats', {'seats': [B.seat_view(d, s, ad) for s in B.load_seats(d)]}, seq)
                         seats_sig = sig
+                if now - last_lens >= lens_every:
+                    last_lens = now
                     rev, lenses = B.lenses_scan(sid)
                     if rev != lens_rev:
                         lens_rev = rev

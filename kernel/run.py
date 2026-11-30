@@ -193,7 +193,12 @@ def _stream(argv, cwd, env, stdin_bytes, td: Path, timeout, on_line, on_start, l
 def execute_turn(sid, tid) -> dict:
     d = sdir(sid)
     td = d / 'turns' / tid
-    t = update_turn(td, runner_pid=os.getpid(), runner_ctime=process_create_time(os.getpid()))
+    with file_lock(td / '.launch.lock'):
+        turn = read_json(td / 'turn.json', {})
+        if turn.get('status') not in BUSY or (td / '.executing').exists():
+            return turn
+        (td / '.executing').touch()
+        t = update_turn(td, runner_pid=os.getpid(), runner_ctime=process_create_time(os.getpid()))
     seat_id = t['seat']
     signals = list(t.get('signals') or [])
     live_i = [_live_count(td)]
@@ -383,15 +388,25 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
     rmode = receipt_mode(load_session(sid), seat, t.get('allow_prose'))  # 8.20: decided when the turn really runs
     update_turn(td, receipt=rmode)
     trig_seqs = [x for x in (t.get('trigger'), *(t.get('drained') or ())) if x is not None]
-    prompt, cursor, notes, images = build_prompt(sid, seat, mode, receipt=rmode, trigger_seqs=trig_seqs)
+    rows = None
+    if t.get('retry_of'):
+        with file_lock(sdir(sid) / '.seats.lock'):
+            all_rows = load_entries(sid)
+            withheld = {i.get('seq') for i in get_seat(sid, seat_id).get('queue') or []}
+        rows = [e for e in all_rows if e['seq'] not in withheld]
+    prompt, cursor, notes, images = build_prompt(sid, seat, mode, rows=rows, receipt=rmode, trigger_seqs=trig_seqs,
+                                               drained=t.get('retry_deferred') or ())
     if (td / 'prompt.md').exists():
         os.replace(td / 'prompt.md', td / f'prompt.{int(time.time() * 1000)}.md')
     (td / 'prompt.md').write_bytes(prompt.encode('utf-8'))
     access = access_spec(ad, seat)
     out = norm_path(td / 'out')
     add_dirs = [norm_path(x) for x in seat.get('add_dirs') or [] if x]
+    scratch_tmp = None
     if needs_ws_lock(ad, seat):
-        add_dirs.append(out)
+        scratch_tmp = td / 'scratch' / 'tmp'
+        scratch_tmp.mkdir(parents=True, exist_ok=True)
+        add_dirs.extend([out, norm_path(scratch_tmp)])
     add_dirs = list(dict.fromkeys(add_dirs))
     image_dirs = list(dict.fromkeys(norm_path(os.path.dirname(p)) for p in images))
     vars_ = {'model': t.get('model'), 'effort': t.get('effort'), 'cwd': norm_path(cwd), 'handle': handle,
@@ -411,6 +426,16 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
                HARNESS_BOARD_OUT=str(td / 'out'), HARNESS_BOARD_HUB=str(hub()), HARNESS_HUB_DIR=str(hub()),
                HARNESS_BOARD_PY=sys.executable, HARNESS_BOARD_SCRIPT=str(ROOT / 'board.py'),
                HARNESS_BOARD_CLI=f'"{sys.executable}" "{ROOT / "board.py"}"')
+    if scratch_tmp is not None:
+        overrides = seat.get('env') or {}
+        if IS_WIN:
+            overrides = {key.upper() for key in overrides}
+            for key in tuple(env):
+                if key.upper() in overrides and key not in seat['env']:
+                    del env[key]
+        for key in ('TMP', 'TEMP', 'TMPDIR'):
+            if key not in overrides:
+                env[key] = str(scratch_tmp)
     path_key_ = next((k for k in env if k.upper() == 'PATH'), 'PATH')
     extra_path = [str(ROOT)]
     if IS_WIN:

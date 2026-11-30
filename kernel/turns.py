@@ -142,19 +142,9 @@ def _finish_orphan(sid, td, t, status, signal_, drain=False):
     if t.get('pid'):
         kill_tree(t['pid'], t.get('pid_ctime'))
     ws_release_turn(sid, t['id'])
-    update_turn(td, status=status, ended=now_iso(), waiting_on=None,
-                signals=list(t.get('signals') or []) + [signal_])
-    next_tid = None
-    with contextlib.suppress(BoardError):
-        active = (load_session(sid).get('status') or 'active') != 'archived'
-        with seat_txn(sid, t['seat']) as (_, seat):
-            next_tid = _settle_seat(sid, td.parent.parent, seat, t['id'], drain and active)
-    append_jsonl(td / 'live.jsonl', {'i': _live_count(td) + 1, 'ts': now_iso(), 'turn': t['id'], 'seat': t['seat'],
-                                     'ev': 'end', 'text': status,
-                                     'data': {'status': status, **({'next_turn': next_tid} if next_tid else {})}})
-    if next_tid:
-        with contextlib.suppress(BoardError, OSError):
-            spawn_runner(sid, next_tid)
+    return settle(sid, td, t['seat'], {'status': status, 'rc': None, 'reply': '', 'usage': None,
+                  'signals': list(t.get('signals') or []) + [signal_], 'error': None, 'marks': [],
+                  'orphan': True, 'drain': bool(drain)})
 
 
 def _live_count(td: Path) -> int:
@@ -199,8 +189,25 @@ def recover(sid, throttle=0) -> list:
     _RECOVER_AT[sid] = now
     d = sdir(sid)
     out = []
+    pending = (read_json(d / 'settling.json', {}) or {}).get('turns', [])
+    for tid in pending:
+        td = d / 'turns' / tid
+        if str(td) in _SETTLING.get():
+            continue
+        # Another recovery pass (or the runner) may still own this settlement.
+        try:
+            with file_lock(td / '.settle.lock', timeout=0):
+                rec = read_json(td / 'settle.json', strict=True)
+                if rec and rec['done'] == list(SETTLE_STEPS):
+                    _settling_index(d, tid, False)
+                elif rec:
+                    _settle_run(sid, td, rec)
+                    out.append(tid)
+        except BoardError as exc:
+            if 'timed out waiting for lock' not in str(exc):
+                raise
     for t in _busy_turns(d):  # only turns that may still be alive, never every turn.json
-        if not _runner_alive(t):
+        if t['id'] not in pending and not _runner_alive(t):
             _finish_orphan(sid, d / 'turns' / t['id'], t, 'failed', 'orphaned', drain=True)
             out.append(t['id'])
     b = load_session(sid).get('baseline') or {}
@@ -236,8 +243,6 @@ def _new_turn(d: Path, seat: dict, trigger, trigger_from, model=None, effort=Non
         nums = [int(n[2:]) for n in os.listdir(d / 'turns') if n.startswith('t-') and n[2:].isdigit()]
         tid = f't-{max(nums, default=0) + 1}'
         td = d / 'turns' / tid
-        (td / 'out').mkdir(parents=True)
-        _busy_mark(d, tid, True)
         if effort is None:
             effort = seat.get('effort')
         if retry_of:
@@ -260,6 +265,23 @@ def _new_turn(d: Path, seat: dict, trigger, trigger_from, model=None, effort=Non
              'pid': None, 'pid_ctime': None, 'runner_pid': None, 'runner_ctime': None, 'started': now_iso(),
              'ended': None, 'status': 'running', 'waiting_on': None, 'exit_code': None, 'usage': None,
              'reply_seq': None, 'images': [], 'steps': [], 'signals': []}
+        effect = _SETTLE_EFFECT.get()
+        if effect:
+            if effect.ctx['turn'].get('retry_of') and drained:
+                t['retry_deferred'] = list(drained)
+            planned = effect.values.get('child_record')
+            if planned:
+                prev = d / 'turns' / planned['id']
+                observed = read_json(prev / 'turn.json')
+                if not observed or all(observed.get(k) == planned[k] for k in ('started', 'trigger', 'seat')):
+                    tid, td, t = planned['id'], prev, planned
+                    if observed:
+                        seat['running_turn'] = tid
+                        return tid
+            effect.values['child'] = tid
+            effect.remember('child_record', t)
+        (td / 'out').mkdir(parents=True, exist_ok=True)
+        _busy_mark(d, tid, True)
         write_json_atomic(td / 'turn.json', t)
     seat['running_turn'] = tid
     return tid
@@ -326,9 +348,30 @@ def start_turn(sid, seat_id, text=None, model=None, effort=None, fresh=False, tr
                 **({'fresh': True} if fresh else {}), **({'relay': True} if relay else {}),
                 **({'reply_to': reply_to} if reply_to else {}), **({'retry_of': retry_of} if retry_of else {}),
                 **({'allow_prose': True} if allow_prose else {})}
-        if cur.get('status') in BUSY:
+        effect = _SETTLE_EFFECT.get()
+        if effect and effect.values.get('delivery') and trigger:
+            # A crash after queuing or draining this request must not dispatch it a second time.
+            if any(i.get('seq') == trigger for i in seat.get('queue') or []):
+                return {'queued': True, 'seat': seat_id, 'trigger': trigger}
+            delivered_to = effect.values['delivery']
+            if any(i.get('seq') == trigger for i in read_jsonl(d / 'turns' / delivered_to / 'inbox.jsonl')):
+                return {'queued': True, 'seat': seat_id, 'turn': delivered_to, 'trigger': trigger}
+            if any(trigger in old.get('drained', []) or old.get('trigger') == trigger
+                   for old in list_turns(d, limit=10**9) if old.get('seat') == seat_id):
+                return {'queued': True, 'seat': seat_id, 'trigger': trigger}
+        planned = effect.values.get('child_record') if effect else None
+        child = read_json(d / 'turns' / planned['id'] / 'turn.json') if planned else None
+        if child and all(child.get(k) == planned[k] for k in ('started', 'trigger', 'seat')):
+            tid = child['id']
+            if not rt and child.get('status') in BUSY:
+                seat['running_turn'] = tid
+            drained = set(child.get('drained') or [])
+            seat['queue'] = [i for i in seat.get('queue') or [] if i.get('seq') not in drained]
+        elif rt and (cur.get('status') in BUSY or rt in (read_json(d / 'settling.json', {}) or {}).get('turns', [])):
+            if effect:
+                effect.remember('delivery', rt)
             same_way = not reply_to or list(reply_to) == list(cur.get('reply_to') or [cur.get('trigger_from') or HUMAN])
-            if same_way and try_inject(d, rt, item, trig):  # the running CLI reads it now (§8.16)
+            if cur.get('status') in BUSY and not cur.get('retry_of') and same_way and try_inject(d, rt, item, trig):  # the running CLI reads it now (§8.16)
                 queued = {'queued': True, 'injected': True, 'seat': seat_id, 'trigger': trigger, 'turn': rt}
             else:
                 seat.setdefault('queue', []).append(item)
@@ -401,8 +444,12 @@ def spawn_detached(args, log_path):
 
 def spawn_runner(sid, tid) -> None:
     td = sdir(sid) / 'turns' / tid
-    p = spawn_detached(['_exec', sid, tid], td / 'runner.log')
-    update_turn(td, runner_pid=p.pid, runner_ctime=process_create_time(p.pid))
+    with file_lock(td / '.launch.lock'):
+        turn = read_json(td / 'turn.json', {})
+        if turn.get('status') not in BUSY or turn.get('runner_pid'):
+            return
+        p = spawn_detached(['_exec', sid, tid], td / 'runner.log')
+        update_turn(td, runner_pid=p.pid, runner_ctime=process_create_time(p.pid))
 
 
 # ---- workspace write locks (§8.8): one per checkout or non-git cwd, across sessions, FIFO

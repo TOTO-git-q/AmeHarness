@@ -2,7 +2,8 @@
 
 import argparse
 import difflib
-from fnmatch import fnmatch
+import copy
+import re
 from itertools import islice
 import json
 from pathlib import Path
@@ -49,17 +50,71 @@ def comparison_parts(old, new):
         yield path, old_data.get(path), new_data.get(path)
 
 
+def checked_result(side, scenario, rules, *, candidate):
+    side = copy.deepcopy(side)
+    if side['error'] is not None:
+        raise ValueError(f"{scenario}: {side['error']}")
+    turns = {path: t for path, t in side['data'].items() if re.fullmatch(r'turns/t-\d+/turn\.json', path)}
+    count = 2 if scenario in ('resume-same-seat', 'queue-behind-hold') else 1
+    if len(turns) != count:
+        raise ValueError(f'{scenario}: expected {count} turns, got {len(turns)}')
+    for path, turn in turns.items():
+        status = 'failed' if scenario == 'failed-turn' else 'done'
+        if turn.get('status') != status:
+            raise ValueError(f'{scenario} {path}: expected {status}')
+        expected = 'queue' if scenario == 'queue-behind-hold' and path == 'turns/t-2/turn.json' else 'human'
+        if candidate or 'trigger_reason' in turn:
+            if turn.pop('trigger_reason', None) != expected:
+                raise ValueError(f'{scenario} {path}: expected trigger_reason {expected}')
+        ledger_path = path.replace('turn.json', 'settle.json')
+        if 'settlement' in rules and (candidate or ledger_path in side['data']):
+            ledger = side['data'].pop(ledger_path, {})
+            if (ledger.get('done') != ['reply','markers','acts','requeue','turn_end','relay','next']
+                    or ledger.get('entry_seq') != turn.get('reply_seq') or ledger_path not in side['files']):
+                raise ValueError(f'{scenario}: incomplete {ledger_path}')
+            side['files'].remove(ledger_path)
+        if scenario == 'write-seat-file' and 'scratch' in rules:
+            argv = turn['argv']
+            scratch = '<HUB>/sessions/<SID>/turns/t-1/scratch/tmp'
+            indices = [i for i, arg in enumerate(argv) if arg.replace(chr(92), '/') == scratch]
+            if (candidate and len(indices) != 1) or len(indices) > 1:
+                raise ValueError(f'{scenario}: expected one scratch directory argument')
+            if indices:
+                idx, = indices
+                if idx < 1 or argv[idx-1] != '--add-dir':
+                    raise ValueError('unexpected scratch argument')
+                del argv[idx-1:idx+1]
+    if 'settlement' in rules and (candidate or 'settling.json' in side['data']):
+        if side['data'].pop('settling.json', None) != {'turns': []}:
+            raise ValueError(f'{scenario}: pending settlement')
+        side['files'].remove('settling.json')
+    if scenario == 'unclosed-hb-block' and 'unclosed' in rules:
+        rows = side['data']['log.jsonl']
+        if candidate or len(rows) == 3:
+            turn = turns['turns/t-1/turn.json']
+            note = rows[-1]
+            expected = rules['unclosed']
+            if len(rows) != 3 or any(note.get(k) != v for k,v in expected.items()) or note['re'] != turn['reply_seq']:
+                raise ValueError('unexpected unclosed-block diagnostic')
+            rows.pop()
+            if turn['signals'].count('act_failed:1') != 1:
+                raise ValueError('missing unclosed-block signal')
+            turn['signals'].remove('act_failed:1')
+            end, = [e for e in side['data']['turns/t-1/live.jsonl'] if e['ev'] == 'end']
+            if end['data']['signals'].count('act_failed:1') != 1:
+                raise ValueError('missing unclosed-block end signal')
+            end['data']['signals'].remove('act_failed:1')
+    return side
+
+
 def compare(scenario, old, new, allowed):
+    old = checked_result(old, scenario, allowed, candidate=False)
+    new = checked_result(new, scenario, allowed, candidate=True)
     same = True
     for path, before, after in comparison_parts(old, new):
         left = json.dumps(before, sort_keys=True, indent=1, ensure_ascii=False).splitlines()
         right = json.dumps(after, sort_keys=True, indent=1, ensure_ascii=False).splitlines()
         if left == right:
-            continue
-        rule = next((rule for rule in allowed
-                     if rule['scenario'] in (scenario, '*') and fnmatch(path, rule['file'])), None)
-        if rule is not None:
-            print(f"ALLOWED {scenario} {path} — {rule['reason']}")
             continue
         same = False
         diff = difflib.unified_diff(left, right, f'old/{path}', f'new/{path}', lineterm='')
@@ -80,8 +135,12 @@ def main():
     allowed = read_json(PARITY / 'allowed.json')
     same = 0
     for scenario in scenarios:
-        old, new = run_scenario(args.old, args.new, scenario)
-        matches = compare(scenario, old, new, allowed)
+        try:
+            old, new = run_scenario(args.old, args.new, scenario)
+            matches = compare(scenario, old, new, allowed)
+        except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
+            print(f'PARITY ERROR {scenario}: {exc}', file=sys.stderr)
+            return 2
         print(f'{"SAME" if matches else "DIFF"} {scenario}')
         same += matches
     print(f'PARITY {same}/{len(scenarios)} same')

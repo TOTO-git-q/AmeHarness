@@ -158,7 +158,7 @@ def open_items(rows, st, me, sess, cwd, F) -> str:
     return '\n'.join(render_entry(e, cwd, F) for e in keep[-OPEN_ITEMS_MAX:])
 
 
-def build_prompt(sid, seat, mode, rows=None, seats=None, receipt=None, trigger_seqs=None) -> tuple:
+def build_prompt(sid, seat, mode, rows=None, seats=None, receipt=None, trigger_seqs=None, drained=()) -> tuple:
     """Returns (markdown, cursor, notes, images).  cursor = last seq visible at assembly time.
     mode fresh: whole relevant board; resume: increments after lease.cursor; fork: increments after forked_from.seq."""
     d = sdir(sid)
@@ -222,7 +222,8 @@ def build_prompt(sid, seat, mode, rows=None, seats=None, receipt=None, trigger_s
         delta = [_f(F, 'pin_added', entry=render_entry(by[s], cwd, F)) for s in sorted(now - was)]
         delta += [_f(F, 'pin_removed', entry=render_entry(by[s], cwd, F)) for s in sorted(was - now)]
         seen = set((seat.get('lease') or {}).get('seen') or []) if mode == 'resume' else set()
-        new = [e for e in rel if e['seq'] > since and e.get('from') != me and e.get('kind') != 'pin'
+        required = set(drained)
+        new = [e for e in rel if (e['seq'] > since or e['seq'] in required) and e.get('from') != me and e.get('kind') != 'pin'
                and e['seq'] not in seen]
         v = {'me': me, 'pin_changes': '\n'.join(delta), 'new': '\n\n'.join(render_entry(e, cwd, F) for e in new),
              'open_items': open_items(rows, st, me, sess, cwd, F), 'receipt': rtext}

@@ -91,10 +91,18 @@ def run_parity():
         r = subprocess.run([sys.executable, 'tools/parity.py', '--old', OLD_KERNEL], cwd=ROOT, env=env,
                            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=PYTEST_TIMEOUT)
     except subprocess.TimeoutExpired:
-        return False, 'parity ran past the time limit and was stopped'
+        return False, False, 'parity ran past the time limit and was stopped'
     out = (r.stdout or '') + (r.stderr or '')
-    last = next((l for l in reversed(out.splitlines()) if l.startswith('PARITY')), '')
-    return r.returncode == 0, last if r.returncode == 0 else tail(out, 120)
+    lines = out.strip().splitlines()
+    last = lines[-1] if lines else ''
+    summary = re.fullmatch(r'PARITY (\d+)/(\d+) same', last)
+    count = len(json.loads((ROOT / 'tests' / 'parity' / 'scenarios.json').read_text(encoding='utf-8')))
+    if not summary or not count or int(summary[2]) != count:
+        return False, False, tail(out, 120) or 'missing parity summary'
+    same = int(summary[1])
+    passed = r.returncode == 0 and same == count
+    diff = r.returncode == 1 and 0 <= same < count
+    return passed, diff, last if passed else tail(out, 120)
 
 
 def run_selftest():
@@ -137,16 +145,13 @@ def gate(card_id, commit):
                     ('outside the card: ' + ', '.join(outside)) if outside else f'{len(files)} changed, all allowed'))
     rc, out = git('diff', '--check')
     results.append(('diff', rc == 0, 'clean' if rc == 0 else tail(out, 20)))
-    if 'CONTRACT.md' in allow:
-        results.append(('contract', True, 'the card allows CONTRACT.md to change'))
-    else:
-        dump = subprocess.run([sys.executable, 'tools/contract_dump.py'], cwd=ROOT, capture_output=True)
-        same = dump.returncode == 0 and dump.stdout == (ROOT / 'CONTRACT.md').read_bytes()
-        results.append(('contract', same, 'unchanged' if same else 'CONTRACT.md no longer matches the code'))
+    dump = subprocess.run([sys.executable, 'tools/contract_dump.py'], cwd=ROOT, capture_output=True)
+    same = dump.returncode == 0 and dump.stdout == (ROOT / 'CONTRACT.md').read_bytes()
+    results.append(('contract', same, 'matches generated contract' if same else 'CONTRACT.md no longer matches the code'))
     results.append(('pytest', *run_pytest()))
     if (ROOT / 'tools' / 'parity.py').is_file():
-        good, detail = run_parity()
-        if not good and re.search(r'^gate-parity:\s*report\s*$', text, re.M):
+        good, differences, detail = run_parity()
+        if differences and re.search(r'^gate-parity:\s*report\s*$', text, re.M):
             detail = 'differences reported, not blocking for this card:\n' + detail
             good = True
         results.append(('parity', good, detail))

@@ -97,6 +97,15 @@ def add_seat(sid, body: dict, forked_from=None) -> dict:
                 parent_seat=body['parent_seat'] if 'parent_seat' in body else caller, forked_from=forked_from,
                 queue=[], lease=None, metrics={}, past_leases=[])
     with seat_txn(sid) as (seats, _):
+        effect = _SETTLE_EFFECT.get()
+        if effect:
+            prior = effect.values.get('created_seat')
+            old = next((s for s in seats if s.get('id') == sid_), None)
+            if old and prior and all(old.get(k) == prior.get(k) for k in
+                                     ('id', 'created', 'created_by', 'spawned_by_seq', 'parent_seat')):
+                return old
+            if not old:
+                effect.remember('created_seat', seat)
         if any(s.get('id') == sid_ for s in seats):
             raise BoardError(f'seat {sid_} exists', 409)
         seats.append(seat)
@@ -199,7 +208,13 @@ def delete_seat(sid, seat_id, force: bool = True) -> dict:
 def clear_queue(sid, seat_id) -> dict:
     check_active(sid)
     with seat_txn(sid, seat_id) as (_, seat):
-        dropped, seat['queue'] = list(seat.get('queue') or []), []
+        effect = _SETTLE_EFFECT.get()
+        dropped = list(seat.get('queue') or [])
+        if effect:
+            if 'dropped' not in effect.values:
+                effect.remember('dropped', dropped)
+            dropped = effect.values['dropped']
+        seat['queue'] = [item for item in seat.get('queue') or [] if item not in dropped]
     save_state(sid)
     return {'seat': seat_id, 'cleared': [q.get('seq') for q in dropped]}
 

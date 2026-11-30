@@ -36,11 +36,17 @@ def schedule_wake(sid, body: dict, now=None) -> dict:
     else:
         at = now + _parse_in(body.get('in'))
     at = max(at, now + float(pol.get('min_sec', 60)))
+    effect = _SETTLE_EFFECT.get()
+    prior = (effect.values.get('entry_0') if effect else None) or {}
+    if prior and any(w['id'] == prior['seq'] for w in sess.get('wakes') or []):
+        return {'wake': next(w for w in sess['wakes'] if w['id'] == prior['seq']), 'entry': prior}
+    if prior and any(e.get('re') == prior['seq'] for e in load_entries(sid)):
+        return {'wake': None, 'entry': prior}
     if len([w for w in sess.get('wakes') or [] if w.get('seat') == seat]) >= int(pol.get('max_pending', 3)):
         raise BoardError(f'{seat} already has {int(pol.get("max_pending", 3))} alarms set; cancel one first', 409)
     at_iso = _dt.datetime.fromtimestamp(at).astimezone().isoformat(timespec='seconds')
     e = append_entry(sid, {'kind': 'wake', 'from': caller, 'to': [], 'text': text, 'data': {'seat': seat, 'at': at_iso}})
-    w = {'id': e['seq'], 'seat': seat, 'at': at_iso, 'text': text, 'by': caller}
+    w = {'id': e['seq'], 'seat': seat, 'at': e['data']['at'], 'text': text, 'by': caller}
     update_session(sid, lambda s: s.__setitem__('wakes', [*(s.get('wakes') or []), w]))
     return {'wake': w, 'entry': e}
 
@@ -48,8 +54,16 @@ def schedule_wake(sid, body: dict, now=None) -> dict:
 def cancel_wake(sid, wid) -> dict:
     check_active(sid)
     gone = []
-    update_session(sid, lambda s: (gone.extend(w for w in s.get('wakes') or [] if w.get('id') == int(wid)),
-                                   s.__setitem__('wakes', [w for w in s.get('wakes') or [] if w.get('id') != int(wid)])))
+    effect = _SETTLE_EFFECT.get()
+    def remove(sess):
+        gone.extend(w for w in sess.get('wakes') or [] if w.get('id') == int(wid))
+        if effect:
+            if gone:
+                effect.remember('cancelled_wake', gone[0])
+            elif effect.values.get('cancelled_wake'):
+                gone.append(effect.values['cancelled_wake'])
+        sess['wakes'] = [w for w in sess.get('wakes') or [] if w.get('id') != int(wid)]
+    update_session(sid, remove)
     if not gone:
         raise BoardError(f'no alarm #{wid}', 404)
     append_entry(sid, {'kind': 'mark', 'from': _caller(sid), 'to': [], 're': int(wid), 'text': '', 'data': {'op': 'dismiss'}})

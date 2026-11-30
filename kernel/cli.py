@@ -175,7 +175,9 @@ def _execute_cli(a, emit=out, sid=None, cwd=None):
         else:
             patch = _cli_seat_patch(a, cwd)
             exists = any(s.get('id') == a.id for s in load_seats(sdir(sid)))
-            seat = patch_seat(sid, a.id, patch) if exists else add_seat(sid, {'id': a.id, **patch})
+            effect = _SETTLE_EFFECT.get()
+            creating = effect and 'created_seat' in effect.values
+            seat = patch_seat(sid, a.id, patch) if exists and not creating else add_seat(sid, {'id': a.id, **patch})
             emit({'ok': True, 'seat': seat})
     elif a.cmd == 'run':
         detach = bool(a.detach or (os.environ.get('HARNESS_BOARD_TURN') and not a.wait))
@@ -239,6 +241,10 @@ def acting_seats(sess) -> set:
     return {(sess or {}).get('lead') if s == '$lead' else s for s in act_policy(sess).get('seats') or []}
 
 
+def act_words(sess):
+    return {**dflt('act', 'words', {}), **(act_policy(sess).get('words') or {})}
+
+
 def _run_reply_acts(sid, sess, turn, reply_seq, acts):
     policy = act_policy(sess)
     seat = turn['seat']
@@ -283,9 +289,9 @@ def _run_reply_acts(sid, sess, turn, reply_seq, acts):
                     execute(command, text)
                     continue
                 except Exception as ex:
-                    note = f'没执行：{source} —— {ex}'
+                    note = act_words(sess)['failed'].format(source=source, error=ex)
             else:
-                note = f'没执行（只有主控可以直接派活）：{source}'
+                note = act_words(sess)['not_lead'].format(source=source)
             failures += 1
             append_entry(sid, {'kind': 'msg', 'from': policy.get('sender'), 'to': [seat, HUMAN],
                                're': reply_seq, 'text': note})
