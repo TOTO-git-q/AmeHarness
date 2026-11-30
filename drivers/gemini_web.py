@@ -463,13 +463,20 @@ def attach(b, page, files):
 def send(b, page, prompt, before):
     # Pasted, not typed: in this editor a typed line break is Enter, and Enter sends — the first paragraph alone
     # would go out (seen 2026-11-30). A paste keeps every line; the editor turns markdown lists into its own lists.
-    filled = b.js(page, f'const ed = document.querySelector({J(CFG["editor"])}); ed.focus();'
-                        'document.execCommand("selectAll", false, null); document.execCommand("delete", false, null);'
-                        f'const dt = new DataTransfer(); dt.setData("text/plain", {J(prompt)});'
-                        'ed.dispatchEvent(new ClipboardEvent("paste", {clipboardData: dt, bubbles: true, cancelable: true}));'
-                        'await new Promise(r => setTimeout(r, 600)); return ed.innerText;', 60000)
     want = len(CONTENT_RX.sub('', prompt))
-    got = len(CONTENT_RX.sub('', filled)) if isinstance(filled, str) else 0
+    got = 0
+    for attempt in range(3):  # the input box can be gone for a moment (a Task reply still settling, 2026-12-01 t-50)
+        wait_ready(b, page)
+        filled = b.js(page, f'const ed = document.querySelector({J(CFG["editor"])}); if (!ed) return null; ed.focus();'
+                            'document.execCommand("selectAll", false, null); document.execCommand("delete", false, null);'
+                            f'const dt = new DataTransfer(); dt.setData("text/plain", {J(prompt)});'
+                            'ed.dispatchEvent(new ClipboardEvent("paste", {clipboardData: dt, bubbles: true, cancelable: true}));'
+                            'await new Promise(r => setTimeout(r, 600)); return ed.innerText;', 60000)
+        got = len(CONTENT_RX.sub('', filled)) if isinstance(filled, str) else 0
+        if got >= 0.95 * want:
+            break
+        time.sleep(2 + 2 * attempt)
+        b.pump(page)
     if got < 0.95 * want:
         raise RuntimeError(f'输入框没收全（{got} / {want} 字）')
     time.sleep(0.5)
