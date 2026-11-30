@@ -19,6 +19,7 @@
     "labels": {"chat": "Chat", "task": "Task"}
   },
   "task_end": "[data-test-id=\"status-footer\"], spark-waiting-for-user-banner > *",
+  "exchange": ".conversation-container",
   "response": "model-response",
   "response_text": "message-content .markdown",
   "animating": ".animating",

@@ -136,13 +136,33 @@ class Browser:
 
 
 J = json.dumps
-STATE_JS = '''
+# Which reply is this turn's. A long-lived conversation page can hold the same exchanges two or three times over, in
+# no particular order (2026-11-30: 30 replies on the page, 10 distinct, the newest in the middle), so neither "the
+# last reply on the page" nor a count of replies can be trusted. Every exchange sits in its own container with a
+# stable id: the exchange ids seen before sending are SEEN; this turn's reply is in a container with a new id, and of
+# its copies the one with the longest text is the live one. SEEN null = the plain last reply (nothing sent yet).
+PICK_JS = '''
 const C = %(cfg)s;
+const SEEN = %(seen)s;
+const resp = [...document.querySelectorAll(C.response)];
+const exIds = [...new Set([...document.querySelectorAll(C.exchange)].map(c => c.id).filter(Boolean))];
+let last = null;
+if (SEEN === null) {
+  last = resp[resp.length - 1] || null;
+} else {
+  let best = -1;
+  for (const c of document.querySelectorAll(C.exchange)) {
+    if (!c.id || SEEN.includes(c.id)) continue;
+    const r = c.querySelector(C.response);
+    const n = r ? ((r.querySelector(C.response_text) || {}).innerText || '').length : -1;
+    if (r && n > best) { best = n; last = r; }
+  }
+}
+'''
+STATE_JS = PICK_JS + '''
 const low = (s) => String(s || '').toLowerCase();
 const labelled = (rx) => [...document.querySelectorAll('button')].find(b => new RegExp(rx, 'i').test(b.getAttribute('aria-label') || ''));
 const editor = document.querySelector(C.editor);
-const resp = [...document.querySelectorAll(C.response)];
-const last = resp[resp.length - 1];
 const textEl = last && last.querySelector(C.response_text);
 const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], snack-bar-container, .mat-mdc-snack-bar-container')].map(d => d.innerText).join('\\n');
 const pageText = editor ? dialogs : document.body.innerText;
@@ -151,7 +171,7 @@ const m = location.pathname.match(new RegExp(C.conversation_rx));
 return {host: location.host, convo: m ? m[1] : null, editor: !!editor,
         blocked: C.signin_hosts.includes(location.host) ? 'sign-in' : hit(C.blocked, pageText),
         limit: hit(C.limit, dialogs + '\\n' + (last ? last.innerText.slice(0, 400) : '')),
-        responses: resp.length, queries: document.querySelectorAll(C.user_query).length,
+        responses: resp.length, queries: document.querySelectorAll(C.user_query).length, ids: exIds, fresh: !!last,
         stop: !!labelled(C.stop_label_rx), animating: !!(last && last.querySelector(C.animating)),
         task_end: !!(last && C.task_end && last.querySelector(C.task_end)),
         footer: last ? last.querySelectorAll('button').length : 0,
@@ -160,8 +180,8 @@ return {host: location.host, convo: m ? m[1] : null, editor: !!editor,
 '''
 
 
-def state(b, page):
-    s = b.js(page, STATE_JS % {'cfg': J(CFG)})
+def state(b, page, seen=None):
+    s = b.js(page, STATE_JS % {'cfg': J(CFG), 'seen': J(seen)})
     if not isinstance(s, dict):
         raise RuntimeError(f'page state unreadable: {str(s)[:200]}')
     if s.get('blocked'):
@@ -375,7 +395,8 @@ def send(b, page, prompt, before):
     for _ in range(15):
         time.sleep(1)
         b.pump(page)
-        if state(b, page)['queries'] > before['queries']:
+        s = state(b, page)
+        if s['queries'] > before['queries'] or set(s.get('ids') or []) - set(before.get('ids') or []):
             return
     raise RuntimeError('点了发送，但网页没有收到这条消息')
 
@@ -405,10 +426,10 @@ def tidy(md, cfg=CFG, commands=None):
     return '\n'.join(out).strip()
 
 
-def final_markdown(b, page):
-    b.js(page, 'document.querySelectorAll("[data-hb-read]").forEach(e => e.removeAttribute("data-hb-read"));'
-               f'const all = [...document.querySelectorAll({J(CFG["response"])})];'
-               f'const el = all.length && all[all.length - 1].querySelector({J(CFG["response_text"])});'
+def final_markdown(b, page, seen=None):
+    b.js(page, PICK_JS % {'cfg': J(CFG), 'seen': J(seen)} +
+               'document.querySelectorAll("[data-hb-read]").forEach(e => e.removeAttribute("data-hb-read"));'
+               'const el = last && last.querySelector(C.response_text);'
                'if (!el) return false;'
                # a line break inside a paragraph is only a soft break: the markdown read joins the lines, and three
                # [hb] lines become one broken command (2026-11-30). Make them hard breaks; code keeps its own.
@@ -431,7 +452,7 @@ def answer(b, page, before, handle):
     while time.time() < end:
         time.sleep(poll)
         b.pump(page)
-        s = state(b, page)
+        s = state(b, page, before.get('ids'))
         if os.environ.get('HB_GEMINI_DEBUG'):
             sys.stderr.write('[gemini-web] state ' + J({k: s.get(k) for k in ('responses', 'queries', 'stop', 'animating',
                                                                            'footer', 'convo')}) + f' len={len(s.get("text") or "")}\n')
@@ -440,7 +461,7 @@ def answer(b, page, before, handle):
         if s['convo'] and not handle['sent']:
             emit({'event': 'init', 'conversation_id': s['convo']})
             handle.update(sent=True, id=s['convo'])
-        if s['responses'] <= before['responses']:
+        if not s.get('fresh') if before.get('ids') is not None else s['responses'] <= before['responses']:
             continue
         text = s['text'] or ''
         if text.startswith(shown) and len(text) > len(shown):
@@ -532,7 +553,7 @@ def main():
             pre = state(b, page)
             send(b, page, message, pre)
             answer(b, page, pre, handle)
-            return final_markdown(b, page)
+            return final_markdown(b, page, pre.get('ids'))
 
         cfg_tools = CFG.get('tools') or {}
         use_tools = cfg_tools.get('enabled', True) if a.tools is None else a.tools

@@ -46,12 +46,13 @@ class FakePage:
         self.mode = 'chat'  # a new chat starts on Chat; the driver flips the switch
         self.has_switch = True
         self.switched = []
+        self.dup = self.dup_after = 1  # copies of the conversation on the page, before and after sending
 
     @property
     def answer(self):
         return self.answers[min(self.n, len(self.answers)) - 1] if self.n else ''
 
-    def state(self):
+    def state(self, seen=None):
         if self.n:
             self.polls_after += 1
         growing = bool(self.n) and self.polls_after < 3
@@ -59,7 +60,11 @@ class FakePage:
         task = self.mode == 'task'  # a Task reply keeps its animating class, has no buttons, and ends on a status line
         return {'host': 'gemini.google.com', 'convo': self.loaded or (self.convo if self.n and self.polls_after > 1 else None),
                 'editor': True, 'blocked': self.blocked, 'limit': self.limit,
-                'responses': self.base + self.n, 'queries': self.base + self.n,
+                # each exchange has a container id; the page may hold old ones twice and out of order (2026-11-30)
+                'ids': [f'x{i}' for i in reversed(range(self.base + self.n))],
+                'fresh': seen is None or any(f'x{i}' not in seen for i in range(self.base + self.n)),
+                'responses': (self.dup_after if self.n else self.dup) * (self.base + self.n),
+                'queries': (self.dup_after if self.n else self.dup) * (self.base + self.n),
                 'stop': growing, 'animating': growing or (task and bool(self.n)),
                 'footer': 0 if growing or task else 5, 'task_end': task and bool(self.n) and not growing, 'text': text,
                 'links': ['/app/' + self.convo] if self.n else []}
@@ -93,12 +98,13 @@ class FakePage:
             return WRAP.format(self.read_prefix + self.answer)
         if name == 'evaluate':
             code = args['code']
-            if 'const C =' in code:
-                return WRAP.format(json.dumps(self.state(), ensure_ascii=False))
+            if 'const C =' in code and 'return {host' in code:
+                seen = json.loads(code.split('const SEEN = ', 1)[1].split(';', 1)[0])
+                return WRAP.format(json.dumps(self.state(seen), ensure_ascii=False))
             if 'ClipboardEvent' in code:  # the driver pastes (a typed line break would send early)
                 self.typed = json.loads(code.split('setData("text/plain", ', 1)[1].split(');ed.dispatchEvent', 1)[0])
                 return WRAP.format(json.dumps(self.typed, ensure_ascii=False))
-            if 'gem-segmented-button' in code:  # the Chat | Task switch of a new chat
+            if 'gem-segmented-button' in code and 'toLowerCase() === ' in code:  # the Chat | Task switch of a new chat
                 if not self.has_switch or self.loaded:
                     return WRAP.format('"none"')
                 self.mode = json.loads(code.split('toLowerCase() === ', 1)[1].split(');', 1)[0])
@@ -185,6 +191,19 @@ def test_chat_mode_can_be_asked_for_and_a_page_without_the_switch_still_answers(
     finally:
         srv.shutdown()
     assert rc2 == 0 and out2[-1]['result']['status'] == 'SUCCESS' and bare.mode == 'chat'
+
+
+def test_a_page_that_shows_the_conversation_twice_still_finds_the_new_reply():
+    # the page held old exchanges two or three times over: counts dropped below the starting count and the turn never
+    # ended (ChroMAI, 2026-11-30); the new reply is found by its exchange id instead
+    page = FakePage(convo='feedbeef0002', history=4)
+    page.dup, page.dup_after = 3, 1  # 12 replies counted at load, 5 after the page re-renders
+    srv, url = serve(page)
+    try:
+        rc, out = run_driver(url, '接着说', '--conversation', 'feedbeef0002', '--no-tools')
+    finally:
+        srv.shutdown()
+    assert rc == 0 and out[-1]['result']['status'] == 'SUCCESS'
 
 
 def test_resuming_opens_the_same_conversation():
