@@ -31,6 +31,7 @@
   "ready_timeout_sec": 45,
   "answer_timeout_sec": 1800,
   "pump": {"width": 160, "height": 120, "quality": 10},
+  "restore_hb_blocks": true,
   "code_labels": ["Python", "JavaScript", "TypeScript", "JSON", "Bash", "Shell", "PowerShell", "SQL", "HTML", "CSS", "R", "YAML", "Markdown", "Java", "C", "C++", "C#", "Go", "Rust", "Text", "Code snippet", "hb-tools"],
   "tools": {
     "_doc": "Read-only local tools for the web seat (drivers/tool_proxy.py): the model asks with an hb-tools block, the driver answers in the same conversation until a reply without one. Same folders and deny_ext as attach. enabled = on unless the seat passes --no-tools; prompt = the instruction put before each turn's first message; limits cap rounds, requests, result sizes, and keep min_gap_sec between messages so the page is not hammered.",

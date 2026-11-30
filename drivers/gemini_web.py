@@ -33,6 +33,18 @@ CFG = json.loads(Path(__file__).with_name('gemini_web.json').read_text(encoding=
 MARKERS = re.compile(r'^\[(?:END_)?UNTRUSTED_PAGE_CONTENT[^\]]*\].*$', re.M)
 
 
+def _act_commands():
+    """The board commands a lead may write in a reply (kit/defaults.json act.commands), for restore_hb_blocks."""
+    try:
+        d = json.loads((Path(__file__).resolve().parent.parent / 'kit' / 'defaults.json').read_text(encoding='utf-8'))
+        return [str(x) for x in (d.get('act') or {}).get('commands') or []]
+    except (OSError, ValueError):
+        return []
+
+
+ACT_COMMANDS = _act_commands()
+
+
 class Unavailable(Exception):
     pass
 
@@ -368,9 +380,12 @@ def send(b, page, prompt, before):
     raise RuntimeError('点了发送，但网页没有收到这条消息')
 
 
-def tidy(md, cfg=CFG):
-    """The web app labels code blocks with a line of their own ("Python") just above the fence: fold it in."""
+def tidy(md, cfg=CFG, commands=None):
+    """The web app labels code blocks with a line of their own ("Python") just above the fence: fold it in.
+    A language it does not know ("hb") becomes "Code snippet" and is lost; with restore_hb_blocks, such a block whose
+    first line is a board command (`run --seat …`, the lead's dispatch) gets its hb back, or the board never runs it."""
     labels = {str(x).lower(): str(x) for x in cfg.get('code_labels') or []}
+    commands = ACT_COMMANDS if commands is None else commands
     lines, out, i = md.split('\n'), [], 0
     while i < len(lines):
         cur = lines[i].strip()
@@ -379,6 +394,9 @@ def tidy(md, cfg=CFG):
             j += 1
         if cur.lower() in labels and j < len(lines) and lines[j].strip() == '```':
             lang = cur.lower().replace(' ', '-') if cur.lower() != 'code snippet' else ''
+            first = lines[j + 1].split() if j + 1 < len(lines) else []
+            if not lang and cfg.get('restore_hb_blocks') and first and first[0] in commands:
+                lang = 'hb'
             out.append('```' + lang)
             i = j + 1
             continue
@@ -391,7 +409,17 @@ def final_markdown(b, page):
     b.js(page, 'document.querySelectorAll("[data-hb-read]").forEach(e => e.removeAttribute("data-hb-read"));'
                f'const all = [...document.querySelectorAll({J(CFG["response"])})];'
                f'const el = all.length && all[all.length - 1].querySelector({J(CFG["response_text"])});'
-               'if (el) el.setAttribute("data-hb-read", "1"); return !!el;')
+               'if (!el) return false;'
+               # a line break inside a paragraph is only a soft break: the markdown read joins the lines, and three
+               # [hb] lines become one broken command (2026-11-30). Make them hard breaks; code keeps its own.
+               'const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {acceptNode: (n) =>'
+               ' n.parentElement.closest("pre, code-block, code") ? NodeFilter.FILTER_REJECT'
+               ' : (n.nodeValue.includes("\\n") && n.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP)});'
+               'const hits = []; while (w.nextNode()) hits.push(w.currentNode);'
+               'for (const n of hits) { const f = document.createDocumentFragment();'
+               ' n.nodeValue.split("\\n").forEach((p, i) => { if (i) f.append(document.createElement("br")); f.append(p); });'
+               ' n.replaceWith(f); }'
+               'el.setAttribute("data-hb-read", "1"); return true;')
     md = MARKERS.sub('', b.call('read', {'page': page, 'format': 'markdown', 'selector': '[data-hb-read="1"]'})).strip()
     return tidy(md)
 

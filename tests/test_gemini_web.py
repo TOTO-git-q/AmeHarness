@@ -221,6 +221,16 @@ def test_code_labels_fold_into_the_fence():
     assert G.tidy(md) == '```python\nx = 1\n```\n```\ny\n```\nPython 很好\n```\nz\n```'
 
 
+def test_a_dispatch_block_gets_its_hb_back():
+    # the page shows an unknown language as "Code snippet"; the lead's ```hb dispatch was then never run (2026-11-30)
+    md = '好的。\n\nCode snippet\n\n```\nrun --seat sol\n只读这个文件。\n```\nCode snippet\n```\nls src\n```'
+    assert G.tidy(md, commands=['seat', 'run', 'mark']) == \
+        '好的。\n\n```hb\nrun --seat sol\n只读这个文件。\n```\n```\nls src\n```'
+    off = {**G.CFG, 'restore_hb_blocks': False}
+    assert G.tidy(md, off, commands=['run']).count('```hb') == 0
+    assert 'run' in G.ACT_COMMANDS  # read from the kernel's own data, not a second list
+
+
 def test_the_adapter_resolves_through_the_kernels_own_python_and_folder(hub):
     ad = B.load_adapters()['gemini-web']
     same = lambda xs: [os.path.normcase(os.path.normpath(x)) for x in xs]  # noqa: E731
