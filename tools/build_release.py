@@ -11,7 +11,7 @@ import zipfile
 
 APP_FILES = ('package.json', 'board.py', 'hub_server.py', 'hb', 'hb.cmd', 'PRODUCT_RULES.md',
              'ARCHITECTURE.md', 'README.md')
-APP_DIRS = ('app', 'ui', 'lenses', 'kit', 'demo', 'samples', 'drivers')
+APP_DIRS = ('app', 'ui', 'lenses', 'kit', 'demo', 'samples', 'drivers', 'kernel')
 APP_EXCLUDED = ('node_modules', 'tests', '_attic', 'shots', 'tools', '.git', '__pycache__', '*.pyc',
                 'release', 'hub_location.json', '.tmp')
 STDLIB_EXCLUDED = {'site-packages', 'test', 'tests', 'idlelib', 'tkinter', 'turtledemo',

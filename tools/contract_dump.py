@@ -40,7 +40,7 @@ def kit_lines():
 
 
 def render():
-    kernel = (ROOT / 'board.py').read_text(encoding='utf-8')
+    kernel = '\n'.join(p.read_text(encoding='utf-8') for p in [ROOT / 'board.py', *(ROOT / 'kernel' / f'{n}.py' for n in board.KERNEL_PARTS)])
     server = (ROOT / 'hub_server.py').read_text(encoding='utf-8')
     drivers = [path.read_text(encoding='utf-8') for path in (ROOT / 'drivers').glob('*.py')]
     http = re.findall(r'''['"](/api/[^'"\s]*)['"]''', server)

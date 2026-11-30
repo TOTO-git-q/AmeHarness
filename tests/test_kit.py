@@ -86,7 +86,7 @@ def test_defaults_copied_at_creation_then_session_wins(hub, proj):
     assert B.create_session('d2', str(proj))['auto'] == {'relay': True, 'max_hops': 2}
 
 
-KERNEL_FILES = ('board.py', 'hub_server.py')
+KERNEL_FILES = ('board.py', 'hub_server.py', *sorted(str(p.relative_to(ROOT)).replace('\\', '/') for p in (ROOT / 'kernel').glob('*.py')))
 NAMES = ['claude', 'codex', 'agy', 'gemini', 'gpt', 'opus', 'sonnet', 'haiku', 'fable']
 WORDING = ('## Pins', '待你回应', '相关讨论', '（回 #', '「', '↳', '席位')
 PROMPT_FUNCS = ('build_prompt', 'render_entry', 'render_ref', 'roster', 'render_template', 'formats_of')
@@ -128,7 +128,7 @@ def test_no_hardcoded_names_in_kernel():
         src = (ROOT / f).read_text(encoding='utf-8')
         sizes[f] = len(src)
         assert audit(f, src) == []
-    assert sizes['hub_server.py'] > 5000 and sizes['board.py'] > 50000  # really read both, not an empty stub
+    assert sizes['hub_server.py'] > 5000 and sum(v for k, v in sizes.items() if k.startswith('kernel/')) > 50000  # really read both, not an empty stub
     import inspect
     for fn in PROMPT_FUNCS:  # prompt assembly never shortens/marks text itself (clip's '…' is display-only)
         assert 'clip(' not in inspect.getsource(getattr(B, fn)), fn
