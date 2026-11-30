@@ -158,6 +158,68 @@ async function run(c) {
     const gone = await c.waitFor(`(async () => { const r = await fetch('/api/sessions'); const j = await r.json(); return j.sessions.some((x) => x.title === ${JSON.stringify(name)}) ? null : true; })()`, 10000);
     c.check('6 destroyed', gone);
   } else c.check('6 destroy dialog', false, 'no second session');
+  /* 7 ------------------------------------------------------------------ markdown fences & inline code */
+  const mdCases = {
+    rawA: '```python\ndef hi():\n    return "ok"\n\n\ndef bye():\n    return "done"\n```',
+    srcA: '````markdown\n```python\ndef hi():\n    return "ok"\n\n\ndef bye():\n    return "done"\n```\n````',
+    rawB: 'a = 1\n\n- x\n# y\n[pin] z',
+    srcB: '- 示例：\n  ```python\n  a = 1\n\n  - x\n  # y\n  [pin] z\n  ```\n- 下一条',
+    rawC: 'const x = 1;\n\n# y',
+    srcC: '> 引用说明\n> ```js\n> const x = 1;\n>\n> # y\n> ```',
+    srcD: '示范：\n````markdown\n```\n[pin] 这是示例\n```\n````',
+    srcE: '用 ``a`b`` 和 `` `c` `` 表示反引号',
+  };
+  const mdRes = await c.js(`(async () => {
+    const D = ${JSON.stringify(mdCases)};
+    const { renderMarkdown } = await import('/ui/md.js');
+    const { splitMarkers } = await import('/ui/util.js');
+    const s = window.__HB.store;
+
+    const shownA = s.shown(D.srcA, s.root || 'lead');
+    const elA = renderMarkdown(shownA);
+    const codesA = elA.querySelectorAll('.md-code');
+    const langA = elA.querySelector('.md-lang')?.textContent;
+    const textA = elA.querySelector('.md-pre code')?.textContent;
+    let copiedA = null;
+    const clip = navigator.clipboard;
+    const origWrite = clip && clip.writeText;
+    if (clip) clip.writeText = async (t) => { copiedA = t; };
+    try {
+      elA.querySelector('.md-copy')?.click();
+      await new Promise((r) => setTimeout(r, 20));
+    } finally {
+      if (clip && origWrite) clip.writeText = origWrite;
+    }
+    const a = codesA.length === 1 && langA === 'markdown' && textA === D.rawA && copiedA === D.rawA;
+
+    const elB = renderMarkdown(D.srcB);
+    const b = elB.querySelectorAll('ul.md-list').length === 1
+      && elB.querySelectorAll('ul.md-list > li').length === 2
+      && elB.querySelectorAll('ul.md-list > li .md-code').length === 1
+      && elB.querySelector('ul.md-list > li .md-pre code')?.textContent === D.rawB;
+
+    const elC = renderMarkdown(D.srcC);
+    const cOk = elC.querySelectorAll('blockquote.md-quote').length === 1
+      && elC.querySelectorAll('blockquote.md-quote .md-code').length === 1
+      && elC.querySelector('blockquote.md-quote .md-lang')?.textContent === 'js'
+      && elC.querySelector('blockquote.md-quote .md-pre code')?.textContent === D.rawC;
+
+    const spD = splitMarkers(D.srcD, ['pin', 'worklog', 'ask', 'propose']);
+    const shownD = s.shown(D.srcD, s.root || 'lead');
+    const d = spD.markers.length === 0 && spD.body.includes('[pin] 这是示例') && shownD.includes('[pin] 这是示例');
+
+    const elE = renderMarkdown(D.srcE);
+    const icsE = [...elE.querySelectorAll('code.md-ic')].map((x) => x.textContent);
+    const e = icsE.length === 2 && icsE[0] === 'a\x60b' && icsE[1] === '\x60c\x60';
+
+    return { a, b, c: cOk, d, e, detail: { langA, textA, copiedA, icsE, markersD: spD.markers.length } };
+  })()`);
+  c.check('7a markdown 4-backtick fence wrapping 3-backtick python & copy', mdRes && mdRes.a, mdRes?.detail);
+  c.check('7b markdown code block inside list item preserves blank/- x/# y/[pin] z', mdRes && mdRes.b);
+  c.check('7c markdown code block inside blockquote', mdRes && mdRes.c);
+  c.check('7d markdown 4-backtick fence wrapping [pin] stays body text', mdRes && mdRes.d, mdRes?.detail);
+  c.check('7e markdown double-backtick inline code', mdRes && mdRes.e, mdRes?.detail);
+
   c.check('elapsed', true, Math.round((Date.now() - t0) / 1000) + 's');
   return c.done();
 }

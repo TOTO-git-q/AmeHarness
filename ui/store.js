@@ -1,7 +1,7 @@
 // Client-side mirror of one session. Holds no business state of its own: everything is re-read from the kernel
 // (state, log, steps, targets, lenses, topology) and SSE only tells us *when* to re-read or appends to what we have.
 import { Api } from './api.js';
-import { Bus, debounce, HUMAN, assignSeatColors, splitMarkers } from './util.js';
+import { Bus, debounce, HUMAN, assignSeatColors, splitMarkers, openFence, isCloseFence } from './util.js';
 
 const BUSY = new Set(['running', 'queued']);
 
@@ -46,14 +46,16 @@ export class Store extends Bus {
     const body = [];
     let fence = null, actStart = -1;
     for (const line of source.split(/\r?\n/)) {
-      const match = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-      if (match) {
-        const [, token, tail] = match;
-        const info = tail.trim();
-        if (!fence) {
-          fence = token;
-          if (acts.includes(info)) actStart = body.length;
-        } else if (token[0] === fence[0] && token.length >= fence.length && !info) {
+      if (!fence) {
+        const f = openFence(line);
+        if (f) {
+          fence = f;
+          if (acts.includes(f.info)) actStart = body.length;
+          body.push(line);
+          continue;
+        }
+      } else {
+        if (isCloseFence(line, fence)) {
           fence = null;
           if (actStart >= 0) {
             body.length = actStart;
@@ -61,11 +63,15 @@ export class Store extends Bus {
             continue;
           }
         }
+        body.push(line);
+        continue;
       }
-      if (!fence && /^[ \t]{0,3}(?:[-*+>]\s+)?\[/.test(line) && splitMarkers(line, names).markers.length) continue;
+      if (/^[ \t]{0,3}(?:[-*+>]\s+)?\[/.test(line) && splitMarkers(line, names).markers.length) continue;
+      if (line === '' && body.length && body[body.length - 1] === '') continue;
       body.push(line);
     }
-    return body.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    const joined = body.join('\n');
+    return fence ? joined.replace(/^\s+/, '') : joined.trim();
   }
 
   /** A parked relay stops being parked once its receiver has run again after it ("continue" was pressed, or someone
