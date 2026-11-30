@@ -258,6 +258,11 @@ def test_no_browser_is_a_plain_failure():
     assert rc == 2 and 'BrowserOS' in out[-1]['result']['error']
 
 
+def test_a_dispatch_block_with_a_blank_first_line_still_gets_its_hb_back():
+    md = 'Code snippet\n```\n\nrun --seat sol\n做事\n```'
+    assert G.tidy(md, commands=['run']).startswith('```hb\n')
+
+
 def test_code_labels_fold_into_the_fence():
     md = 'Python\n```\nx = 1\n```\nCode snippet\n```\ny\n```\nPython 很好\n```\nz\n```'
     assert G.tidy(md) == '```python\nx = 1\n```\n```\ny\n```\nPython 很好\n```\nz\n```'

@@ -171,7 +171,10 @@ const hit = (words, text) => (words || []).find(w => low(text).includes(low(w)))
 const m = location.pathname.match(new RegExp(C.conversation_rx));
 return {host: location.host, convo: m ? m[1] : null, editor: !!editor,
         blocked: C.signin_hosts.includes(location.host) ? 'sign-in' : hit(C.blocked, pageText),
-        limit: hit(C.limit, dialogs + '\\n' + (last ? last.innerText.slice(0, 400) : '')),
+        // a quota notice is a dialog, or a short reply that already stopped; a reply that only talks about limits
+        // ("已达到上限" while reviewing this driver) is not one (cloud review, 2026-12-01)
+        limit: hit(C.limit, dialogs) || (last && !labelled(C.stop_label_rx) && (textEl ? textEl.innerText : '').length < (C.limit_reply_chars || 200)
+               ? hit(C.limit, last.innerText.slice(0, 400)) : null),
         responses: resp.length, queries: document.querySelectorAll(C.user_query).length, ids: exIds, fresh: !!last,
         stop: !!labelled(C.stop_label_rx), animating: !!(last && last.querySelector(C.animating)),
         task_end: !!(last && C.task_end && last.querySelector(C.task_end)),
@@ -480,7 +483,10 @@ def tidy(md, cfg=CFG, commands=None):
             j += 1
         if cur.lower() in labels and j < len(lines) and lines[j].strip() == '```':
             lang = cur.lower().replace(' ', '-') if cur.lower() != 'code snippet' else ''
-            first = lines[j + 1].split() if j + 1 < len(lines) else []
+            k = j + 1
+            while k < len(lines) and not lines[k].strip():
+                k += 1
+            first = lines[k].split() if k < len(lines) and lines[k].strip() != '```' else []
             if not lang and cfg.get('restore_hb_blocks') and first and first[0] in commands:
                 lang = 'hb'
             out.append('```' + lang)

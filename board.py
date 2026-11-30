@@ -663,7 +663,7 @@ def git_snapshot(root, *, paths=None):
         tmp_index = os.path.join(tmpdir, 'index')
         if real_index and os.path.isfile(real_index):
             with contextlib.suppress(OSError):
-                shutil.copyfile(real_index, tmp_index)  # only as a stat cache
+                shutil.copy2(real_index, tmp_index)  # only as a stat cache; keep mtime for racy-git
         env = dict(os.environ, GIT_INDEX_FILE=tmp_index)
         if run_git(add, top, env).returncode != 0:
             with contextlib.suppress(OSError):
@@ -2360,7 +2360,7 @@ def open_items(rows, st, me, sess, cwd, F) -> str:
     return '\n'.join(render_entry(e, cwd, F) for e in keep[-OPEN_ITEMS_MAX:])
 
 
-def build_prompt(sid, seat, mode, rows=None, seats=None, receipt=None) -> tuple:
+def build_prompt(sid, seat, mode, rows=None, seats=None, receipt=None, trigger_seqs=None) -> tuple:
     """Returns (markdown, cursor, notes, images).  cursor = last seq visible at assembly time.
     mode fresh: whole relevant board; resume: increments after lease.cursor; fork: increments after forked_from.seq."""
     d = sdir(sid)
@@ -2393,7 +2393,9 @@ def build_prompt(sid, seat, mode, rows=None, seats=None, receipt=None) -> tuple:
                 mounts.append(txt.strip())
         pins = [e for e in rows if e.get('kind') == 'pin' and st.get(e['seq']) == 'active']
         last_own = max([e['seq'] for e in rows if e.get('from') == me] or [0])
+        must = {int(x) for x in (trigger_seqs or ()) if x is not None}
         pending = [e for e in rel if e.get('from') != me and (
+            e['seq'] in must or
             (me in (e.get('to') or []) and e['seq'] > last_own) or
             (e.get('kind') == 'ask' and me in (e.get('to') or []) and st.get(e['seq']) == 'open'))]
         pend_seqs = {e['seq'] for e in pending}
@@ -4468,11 +4470,10 @@ class _LiveInput:
                 with file_lock(self.td / '.inbox.lock'):
                     if closing:
                         update_turn(self.td, input_open=False)
+                        return
                     rows = self._take()
                 for item in rows:
                     self._write(p, item)
-                if closing:
-                    return
                 self.answered.wait(0.25)
         except (OSError, ValueError):
             pass  # the CLI is gone: what was not written is re-queued at close
@@ -4606,7 +4607,7 @@ def execute_turn(sid, tid) -> dict:
             if s0:
                 live('file', '', {'step': s0['n'], 'external': True})
             dirs = list(dict.fromkeys([cwd] + [norm_path(x) for x in seat_snap.get('add_dirs') or [] if x]))
-            own = dirs + [norm_path(td / 'out')]
+            own = (dirs if writable else []) + [norm_path(td / 'out')]
             update_turn(td, cwd=cwd, probe_scope=own)
             git_dirs = {}
             for root in dirs:
@@ -4751,7 +4752,8 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
             new_handle = str(uuid.uuid4())
     rmode = receipt_mode(load_session(sid), seat, t.get('allow_prose'))  # 8.20: decided when the turn really runs
     update_turn(td, receipt=rmode)
-    prompt, cursor, notes, images = build_prompt(sid, seat, mode, receipt=rmode)
+    trig_seqs = [x for x in (t.get('trigger'), *(t.get('drained') or ())) if x is not None]
+    prompt, cursor, notes, images = build_prompt(sid, seat, mode, receipt=rmode, trigger_seqs=trig_seqs)
     if (td / 'prompt.md').exists():
         os.replace(td / 'prompt.md', td / f'prompt.{int(time.time() * 1000)}.md')
     (td / 'prompt.md').write_bytes(prompt.encode('utf-8'))
@@ -4987,7 +4989,9 @@ def _close_turn(sid, td, seat_id, status, rc, reply, usage, signals, error, live
                     signals=signals, waiting_on=None)
     # live input (§8.16): what went into this turn but got no answer waits in the queue again, ahead of later arrivals
     answered = set(t.get('injected') or []) if status == 'done' else set()
-    back = [i for i in read_jsonl(td / 'inbox.jsonl') if i.get('seq') not in answered]
+    cur_after = int(((t.get('lease_after') or {}).get('cursor') or 0)) if status == 'done' else 0
+    back = [i for i in read_jsonl(td / 'inbox.jsonl')
+            if i.get('seq') not in answered and not (cur_after and (i.get('seq') or 0) <= cur_after)]
     next_tid = None
     with contextlib.suppress(BoardError):
         with seat_txn(sid, seat_id) as (_, seat):
