@@ -121,7 +121,14 @@ async function boot() {
   titlebar.paint(store);
   store.on('state', () => { ui.layout.sync(); titlebar.paint(store); ui.wires(); });
   store.on('steps', () => { ui.layout.sync(); });
-  store.on('live', () => { ui.wires(); titlebar.paintStop(store); });
+  // the wires read no live data; a live event only matters to them when a turn starts or ends (nodes and the rail can
+  // move then). Redrawing them on every streamed chunk re-measured the whole page each frame (2026-11-30: 84% CPU)
+  let liveTurns = '';
+  store.on('live', () => {
+    const sig = [...store.live.values()].map((L) => L.id + ':' + L.status).join(',');
+    if (sig !== liveTurns) { liveTurns = sig; ui.wires(); }
+    titlebar.paintStop(store);
+  });
   store.on('targets', () => { ui.layout.sync(); titlebar.paint(store); });
   store.on('sessions', () => titlebar.paint(store));
   store.on('conn', (c) => document.body.classList.toggle('offline', !c));

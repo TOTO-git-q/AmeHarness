@@ -823,7 +823,13 @@ export function initStage(root, store, ui) {
   store.on('steps', onNewStep);
   store.on('targets', paintRail);
   store.on('state', paintRail);
-  store.on('live', rafThrottle(paintRail));
+  // the rail shows which turns are at work, not what they are saying: repaint when a turn starts or ends, not on
+  // every streamed chunk (rebuilding every card and wire each frame kept a busy session's window at 84% CPU)
+  let liveTurns = '';
+  store.on('live', rafThrottle(() => {
+    const sig = [...store.live.values()].map((L) => L.id + ':' + L.status).join(',');
+    if (sig !== liveTurns) { liveTurns = sig; paintRail(); }
+  }));
   store.on('entry', (e) => { if ((e.refs || []).length) pushAnnotations(); });
   store.on('lenses', () => {
     paintRail();
