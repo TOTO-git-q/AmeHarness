@@ -2,7 +2,7 @@
 # ruff: noqa
 SID_RX = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$')
 SEAT_RX = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,40}$')
-SESSION_FACTS = ('id', 'created', 'status', 'archived_at', 'baseline')  # not writable through PATCH /session
+SESSION_FACTS = ('id', 'created', 'status', 'archived_at', 'baseline', 'lead_handoff')  # kernel-owned
 SESSION_COPIED = ('trust', 'probe', 'prompt', 'auto')  # copied from defaults at creation
 
 
@@ -128,6 +128,12 @@ def patch_session(sid, patch: dict) -> dict:
             clean['roots'] = [norm_path(r) for r in clean['roots']]
         if clean.get('cwd'):
             clean['cwd'] = norm_path(clean['cwd'])
+        if clean.get('lead') and sess.get('lead') and clean['lead'] != sess['lead']:
+            src = next((s for s in load_seats(sdir(sid)) if s['id'] == sess['lead']), {})
+            source_cwd = src.get('worktree_dir') or src.get('cwd') or sess.get('cwd')
+            sess['lead_handoff'] = {**new_handoff(sid, sess['lead'], source_cwd), 'to': clean['lead']}
+        elif 'lead' in clean and clean['lead'] != sess.get('lead'):
+            sess.pop('lead_handoff', None)
         sess.update(_merge_over(sess, clean))
         sess.update({k: None for k, v in clean.items() if v is None})  # top level: null means "set to null"
     sess = update_session(sid, fn)

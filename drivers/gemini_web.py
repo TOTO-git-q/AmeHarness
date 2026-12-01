@@ -17,14 +17,17 @@ The browser is BrowserOS, driven through its MCP endpoint over plain HTTP; nothi
 - Every selector and every word it looks for is data: drivers/gemini_web.json.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -350,33 +353,52 @@ return {shown: names.filter(n => text.includes(n) || text.includes(n.replace(/\\
 '''
 
 
-def make_bundle(root, cfg=CFG):
+MANIFEST = '_hb_workspace.json'
+
+
+def bundle_git(root, *args):
+    try:
+        return subprocess.run(['git', '--no-optional-locks', '-C', str(root), *args],
+                              capture_output=True, timeout=60, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def make_bundle(root, cfg=CFG, out_dir=None):
     """The seat's workspace as one zip for the web app's cloud machine (it runs code there, without network, 2026-11-30):
     the files git knows about (tracked and untracked-not-ignored; every file when it is not a repository), minus data
     tables and keys (attach.deny_ext), the skip globs and oversized files, plus the local copy of the packages listed
     in bundle.vendor under _hb_vendor/ (pytest is not installed there and cannot be). -> (path, files, MB, skipped)."""
     import fnmatch
     import importlib.util
-    import subprocess
-    import zipfile
     bc = cfg.get('bundle') or {}
     deny = {str(x).lower() for x in (cfg.get('attach') or {}).get('deny_ext') or []}
     skip_globs = bc.get('skip_globs') or []
     max_file = float(bc.get('skip_file_mb', 3)) * 2 ** 20
-    root = Path(root)
-    try:
-        listed = subprocess.run(['git', '-C', str(root), 'ls-files', '-co', '--exclude-standard', '-z'],
-                                capture_output=True, timeout=60, check=True).stdout.decode('utf-8', 'replace').split('\0')
-    except (OSError, subprocess.SubprocessError):
+    root = Path(root).resolve()
+    raw = bundle_git(root, 'ls-files', '-co', '--exclude-standard', '-z', '--', '.')
+    if raw is None:
+        if any((parent / '.git').exists() for parent in (root, *root.parents)):
+            raise RuntimeError('无法读取 Git 文件清单，已停止打包')
         listed = [str(p.relative_to(root)).replace(os.sep, '/') for p in root.rglob('*')
                   if p.is_file() and not ({'.git', 'node_modules', '__pycache__', '.venv'} & set(p.parts))]
-    out_dir = Path(tempfile.mkdtemp(prefix='hb-bundle-'))
-    zp = out_dir / str(bc.get('name') or 'workspace.zip')
+    else:
+        listed = raw.decode('utf-8', 'strict').split('\0')
+    head = bundle_git(root, 'rev-parse', '--verify', 'HEAD') if raw is not None else None
+    dirty = bundle_git(root, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', '--', '.') if raw is not None else None
+    changes = {}
+    for entry in (dirty or b'').split(b'\0'):
+        if entry:
+            code = entry[:2].decode('ascii').strip()
+            changes[code] = changes.get(code, 0) + 1
+    zp = Path(out_dir or tempfile.mkdtemp(prefix='hb-bundle-')) / str(bc.get('name') or 'workspace.zip')
     n, skipped = 0, 0
     with zipfile.ZipFile(zp, 'w', zipfile.ZIP_DEFLATED) as z:
-        for rel in filter(None, listed):
+        for rel in sorted(set(filter(None, listed))):
             p = root / rel
-            if (not p.is_file() or os.path.splitext(rel)[1].lower() in deny
+            if rel.casefold() == MANIFEST.casefold():
+                raise RuntimeError(f'工作区文件与打包清单重名：{rel}')
+            if (not p.is_file() or p.is_symlink() or not p.resolve().is_relative_to(root) or os.path.splitext(rel)[1].lower() in deny
                     or any(fnmatch.fnmatch(rel, g) for g in skip_globs) or p.stat().st_size > max_file):
                 skipped += 1
                 continue
@@ -399,10 +421,35 @@ def make_bundle(root, cfg=CFG):
                         z.write(f, '_hb_vendor/' + name + '/' + str(f.relative_to(src.parent)).replace(os.sep, '/'))
             else:
                 z.write(src, '_hb_vendor/' + src.name)
+        manifest = {'workspace': root.name, 'head': head.decode('ascii').strip() if head else None,
+                    'changes': changes if dirty is not None else None, 'included': n, 'skipped': skipped}
+        z.writestr(MANIFEST, json.dumps(manifest, ensure_ascii=False))
     mb = zp.stat().st_size / 2 ** 20
     if mb > float(bc.get('max_mb', 25)):
         raise RuntimeError(f'工作区打包后 {mb:.1f} MB，超过 {bc.get("max_mb", 25)} MB，没有上传')
     return zp, n, mb, skipped
+
+
+def verified_bundle_reply(text, digest):
+    marker = 'HB-BUNDLE-SHA256 ' + digest
+    body = text.strip()
+    before, _, tail = body.rpartition('\n')
+    footer_matches = tail.strip() == marker and bool(before.strip())
+    if footer_matches:
+        body = before.rstrip()
+    fenced = re.fullmatch(r'```(?:json)?\s*\n(.*)\n```', body.strip(), re.S)
+    try:
+        receipt = json.loads(fenced.group(1) if fenced else body)
+    except ValueError:
+        receipt = None
+    if isinstance(receipt, dict) and isinstance(receipt.get('completed'), list):
+        if marker in receipt['completed'] or footer_matches:
+            if marker not in receipt['completed']:
+                receipt['completed'].append(marker)
+            return json.dumps(receipt, ensure_ascii=False)
+    elif footer_matches:
+        return body + '\n' + marker
+    raise RuntimeError('云端回执缺少本轮附件的正确 SHA-256，验收未通过')
 
 
 def attach(b, page, files):
@@ -534,7 +581,7 @@ def final_markdown(b, page, seen=None):
 TRUNCATED_RX = re.compile(r'Content truncated at \d+ chars\. Full content \((\d+) chars\) saved to: *(\S[^\r\n]*)')
 
 
-def answer(b, page, before, handle):
+def answer(b, page, before, handle, *, stream_text=True):
     poll, need = float(CFG.get('poll_sec', 2)), int(CFG.get('stable_polls', 2))
     end = time.time() + float(CFG.get('answer_timeout_sec', 1800))
     shown, last_len, stable = '', -1, 0
@@ -568,7 +615,7 @@ def answer(b, page, before, handle):
                                                                   'state': st}})
         # the page's text has a code block's language on a line of its own ("Code snippet"): not part of the answer
         text = '\n'.join(x for x in (s['text'] or '').split('\n') if x.strip().lower() not in labels)
-        if text.startswith(shown) and len(text) > len(shown):
+        if stream_text and text.startswith(shown) and len(text) > len(shown):
             emit({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'ACTIVE',
                                                           'text_delta': text[len(shown):]}})
             shown = text
@@ -621,7 +668,10 @@ def main():
     ap.add_argument('--no-tools', dest='tools', action='store_false')
     ap.add_argument('--bundle', action='store_true',
                     help="send the workspace as a zip for the web app's cloud machine (tests, scripts; data tables never)")
+    ap.add_argument('--expect-workspace', help='require this checkout directory name before uploading a bundle')
     a = ap.parse_args()
+    if a.expect_workspace and (not a.bundle or Path.cwd().name != a.expect_workspace):
+        fail(f'工作区不匹配：期望 {a.expect_workspace}，当前 {Path.cwd().name}')
     prompt = sys.stdin.buffer.read().decode('utf-8', 'replace').strip()
     if not prompt:
         fail('没有收到要发的内容')
@@ -658,11 +708,19 @@ def main():
         if a.bundle:  # the workspace goes up as a zip; the note in front of the message says how to use it
             bc = CFG.get('bundle') or {}
             emit({'event': 'step_update', 'step_update': {'step_index': 2, 'step_type': '打包工作区', 'state': 'ACTIVE'}})
-            zp, n, mb, left_out = make_bundle(os.getcwd())
-            attach(b, page, [str(zp)])
+            with tempfile.TemporaryDirectory(prefix='hb-cloud-') as out_dir:
+                zp, n, mb, left_out = make_bundle(os.getcwd(), out_dir=out_dir)
+                digest = hashlib.sha256(zp.read_bytes()).hexdigest()
+                with zipfile.ZipFile(zp) as archive:
+                    identity = json.loads(archive.read(MANIFEST))
+                attach(b, page, [str(zp)])
             label = str(bc.get('label') or '{files}').format(files=n, mb=f'{mb:.1f}', skipped=left_out)
+            label += ' ' + json.dumps(identity, ensure_ascii=False, separators=(',', ':')) + ' SHA-256 ' + digest
             emit({'event': 'step_update', 'step_update': {'step_index': 2, 'step_type': label, 'state': 'DONE'}})
-            prompt = str(bc.get('note') or '').format(name=zp.name, files=n) + prompt
+            prompt = (str(bc.get('note') or '').format(name=zp.name, files=n)
+                      + f'读取包内 {MANIFEST} 核对工作区与 HEAD。对本轮附件 {zp.name} 原文件计算 SHA-256。'
+                      + '给出命令和退出码。将 HB-BUNDLE-SHA256 加空格和完整小写摘要作为一条凭据：'
+                      + 'JSON 回执写入 completed 数组，普通答复写在最后单独一行。\n\n' + prompt)
         long_dir = []
 
         def ask(message):
@@ -680,7 +738,9 @@ def main():
                     name=p.name, chars=len(message), head=message[:int(CFG.get('long_message_head', 1500))])
             pre = state(b, page)
             send(b, page, message, pre)
-            answer(b, page, pre, handle)
+            # The kernel can recover a reply from streamed text if the driver exits early.
+            # Only a bundle reply whose digest matched may reach that channel.
+            answer(b, page, pre, handle, stream_text=not a.bundle)
             return final_markdown(b, page, pre.get('ids'))
 
         cfg_tools = CFG.get('tools') or {}
@@ -693,6 +753,9 @@ def main():
             text = ask(prompt)
         if not text:
             fail('Gemini 网页的回答读出来是空的')
+        if a.bundle:
+            text = verified_bundle_reply(text, digest)
+            emit({'event': 'step_update', 'step_update': {'step_index': 3, 'step_type': 'SHA-256 ' + digest, 'state': 'DONE'}})
         emit({'event': 'result', 'result': {'status': 'SUCCESS', 'response': text}})
     except NeedsPerson as ex:
         keep = True

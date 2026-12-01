@@ -58,6 +58,8 @@
 
 ---
 
+建网页席可用 `--preset web-review` 做材料复核，或 `--preset web-linux` 做 Linux 验证。后者按配置打包当前席位的工作区。多个仓库并存时显式设置席位 cwd，并在 extra_args 里填 `["--expect-workspace","预期目录名"]`。云端回执需从收到的 zip 计算 SHA-256；回传值匹配才会通过驱动校验，测试是否通过另看命令和退出码。
+
 ## 常用搭配（经验，不是规定）
 
 - **可见层的活**：Opus 定样子并动手 → Sol 接逻辑（可见值照 Opus 记下的 worklog/Pin 来）→ Terra 或人对着舞台截图核对。

@@ -59,6 +59,7 @@
 - adapters: agy.ctx_window
 - adapters: agy.default_access
 - adapters: agy.denied_retry
+- adapters: agy.dispatch
 - adapters: agy.efforts
 - adapters: agy.exe
 - adapters: agy.handle
@@ -79,6 +80,7 @@
 - adapters: claude.clear_env
 - adapters: claude.ctx_window
 - adapters: claude.default_access
+- adapters: claude.dispatch
 - adapters: claude.exe
 - adapters: claude.file_tools
 - adapters: claude.fork
@@ -101,6 +103,7 @@
 - adapters: codex.clear_env
 - adapters: codex.ctx_window
 - adapters: codex.default_access
+- adapters: codex.dispatch
 - adapters: codex.exe
 - adapters: codex.handle
 - adapters: codex.label
@@ -117,6 +120,7 @@
 - adapters: gemini-web.access
 - adapters: gemini-web.clear_env
 - adapters: gemini-web.default_access
+- adapters: gemini-web.dispatch
 - adapters: gemini-web.efforts
 - adapters: gemini-web.exe
 - adapters: gemini-web.handle
@@ -128,6 +132,7 @@
 - adapters: gemini-web.resume
 - adapters: gemini-web.resume_fail
 - adapters: gemini-web.resume_handle_check
+- adapters: gemini-web.seat_presets
 - adapters: gemini-web.timeout_sec
 - adapters: gemini-web.vendor
 - defaults: act

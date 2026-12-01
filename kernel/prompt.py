@@ -121,14 +121,64 @@ def relevant(rows, seat_id, scope) -> list:
                                              or '*' in (e.get('to') or []) or roots[e['seq']] in mine)]
 
 
-def roster(seats, F=None) -> str:
+def roster(seats, F=None, dispatch=False, history=None) -> str:
     """Plain lines, no header: id, harness, model, effort, access (empty fields left out)."""
     F = F or formats_of(None)
     sep = str(F.get('seat_sep', FORMAT_SHELL['seat_sep']))
-    return '\n'.join(_f(F, 'seat', fields=sep.join(str(x) for x in (s.get('id'), s.get('harness'), s.get('model'),
-                                                                     s.get('effort'), s.get('access')) if x),
-                         **{k: s.get(k) or '' for k in ('id', 'harness', 'model', 'effort', 'access', 'label')})
-                     for s in seats)
+    ads = load_adapters() if dispatch else {}
+    lines = []
+    for seat in seats:
+        fields = [seat.get(k) for k in ('id', 'harness', 'model', 'effort', 'access')]
+        if dispatch:
+            info = dispatch_info(ads.get(seat.get('harness')) or {}, seat, history)
+            fields[-1] = info['access']
+            fields.extend(info['capabilities'])
+            fields.extend(k for k in ('resume', 'native_fork', 'fork_ready', 'live_input') if info.get(k))
+            if info.get('last'):
+                last = info['last']
+                outcome = last['receipt'] if last['status'] == 'done' and last['receipt'] else last['status']
+                fields.append(f"last={last['turn']}({outcome})")
+            fields.extend(f'observed:{k}={tid}' for k, tid in info.get('observed', {}).items())
+            if info.get('error'):
+                fields.append(info['error'])
+            if info['presets']:
+                fields.append('presets=' + ','.join(info['presets']))
+        lines.append(_f(F, 'seat', fields=sep.join(str(x) for x in fields if x),
+                        **{k: seat.get(k) or '' for k in ('id', 'harness', 'model', 'effort', 'access', 'label')}))
+    return '\n'.join(lines)
+
+
+def handoff_brief(d, handoff, rel, rows, states, cwd, F):
+    source = handoff.get('cwd') or cwd
+    brief = {'from': handoff['source'], 'source_cwd': source, 'target_cwd': cwd}
+    if source and Path(source).is_dir():
+        head = run_git(['rev-parse', '--verify', 'HEAD'], source, timeout=5)
+        if head.returncode == 0:
+            brief['head'] = head.stdout.decode('ascii').strip()
+        status = run_git(['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--no-renames', '--', '.'],
+                         source, timeout=5)
+        if status.returncode == 0:
+            dirty = status.stdout.decode('utf-8', 'replace').split('\0')[:-1]
+            brief.update(changed_files=len(dirty), changes=dirty[:20])
+    goals = [e for e in rel if e.get('from') == HUMAN and e['kind'] == 'msg'
+             and (handoff['source'] in (e.get('to') or []) or '*' in (e.get('to') or []))]
+    pins = [e for e in rows if e.get('kind') == 'pin' and states.get(e['seq']) == 'active']
+    receipts = [e for e in rel if isinstance((e.get('data') or {}).get('receipt'), dict)]
+    # Join to kernel-owned turn records; an entry can carry caller-supplied data.
+    for entry in reversed(rel):
+        tid = (entry.get('data') or {}).get('turn')
+        if isinstance(tid, str) and re.fullmatch(r't-\d+', tid):
+            turn = read_json(d / 'turns' / tid / 'turn.json', {}) or {}
+            if turn.get('reply_seq') == entry['seq'] and turn.get('exit_code') is not None:
+                brief['last_finished_run'] = {k: turn.get(k) for k in ('id', 'seat', 'harness', 'cwd', 'status', 'exit_code')}
+                brief['last_finished_run']['reply_seq'] = entry['seq']
+                break
+    blocks = [json.dumps(brief, ensure_ascii=False, indent=1)]
+    for name, entries, count in [('latest_user_request', goals, 1), ('decisions', pins, 5),
+                                 ('last_reported_receipt', receipts, 1)]:
+        if entries:
+            blocks.append(name + '\n' + '\n'.join(render_entry(e, cwd, F)[:1400] for e in entries[-count:]))
+    return '\n\n'.join(blocks)
 
 
 def _mount_text(path, sess):
@@ -158,7 +208,7 @@ def open_items(rows, st, me, sess, cwd, F) -> str:
     return '\n'.join(render_entry(e, cwd, F) for e in keep[-OPEN_ITEMS_MAX:])
 
 
-def build_prompt(sid, seat, mode, rows=None, seats=None, receipt=None, trigger_seqs=None, drained=()) -> tuple:
+def build_prompt(sid, seat, mode, rows=None, seats=None, receipt=None, trigger_seqs=None, drained=(), delivered=None) -> tuple:
     """Returns (markdown, cursor, notes, images).  cursor = last seq visible at assembly time.
     mode fresh: whole relevant board; resume: increments after lease.cursor; fork: increments after forked_from.seq."""
     d = sdir(sid)
@@ -181,6 +231,8 @@ def build_prompt(sid, seat, mode, rows=None, seats=None, receipt=None, trigger_s
         mine = {e['seq'] for e in rel}
         rel = [e for e in rows if e['seq'] in mine or e['seq'] in inherited]
     notes = []
+    lead = me == sess.get('lead')
+    history = dispatch_history(list_turns(d), rows, seats) if lead else {}
     if mode == 'fresh':
         mounts = []
         for mnt in seat.get('mounts') or []:
@@ -202,7 +254,7 @@ def build_prompt(sid, seat, mode, rows=None, seats=None, receipt=None, trigger_s
         disc = disc[-recent:] if recent else disc
         ad = load_adapters().get(seat.get('harness')) or {}
         access_meta = (ad.get('access_meta') or {}).get(seat.get('access')) or {}
-        v = {'me': me, 'convention': kit_text('convention.md').strip(), 'seats': roster(seats, F),
+        v = {'me': me, 'convention': kit_text('convention.md').strip(), 'seats': roster(seats, F, lead, history),
              'access_note': access_meta.get('prompt'),
              'mounts': '\n\n'.join(mounts), 'pins': '\n'.join(render_entry(e, cwd, F) for e in pins),
              'discussion': '\n\n'.join(render_entry(e, cwd, F) for e in disc),
@@ -226,9 +278,32 @@ def build_prompt(sid, seat, mode, rows=None, seats=None, receipt=None, trigger_s
         new = [e for e in rel if (e['seq'] > since or e['seq'] in required) and e.get('from') != me and e.get('kind') != 'pin'
                and e['seq'] not in seen]
         v = {'me': me, 'pin_changes': '\n'.join(delta), 'new': '\n\n'.join(render_entry(e, cwd, F) for e in new),
+             'dispatch': roster(seats, F, True, history) if lead else '',
              'open_items': open_items(rows, st, me, sess, cwd, F), 'receipt': rtext}
-        text = render_template(kit_text('prompt.resume.md'), v, RESUME_VARS)
+        text = render_template(kit_text('prompt.resume.md'), v, (*RESUME_VARS, 'dispatch'))
         feed = new
+    transfers = [seat.get('handoff')]
+    lead_transfer = sess.get('lead_handoff') or {}
+    if me == lead_transfer.get('to') == sess.get('lead'):
+        transfers.append(lead_transfer)
+    if mode == 'fresh' and ff.get('seat') and not seat.get('past_leases') and not (seat.get('lease') or {}).get('turns'):
+        transfers.append({'id': 'fork', 'source': ff['seat'], 'cwd': src.get('worktree_dir') or src.get('cwd'),
+                          'through': ff.get('seq')})
+    blocks = []
+    for transfer in transfers:
+        if transfer and transfer['id'] not in (seat.get('handoff_seen') or []):
+            # A lead change can move the task to a seat with a different addressed history.
+            known = {e['seq'] for e in rel}
+            visible = [e for e in rows if e['seq'] in known or (e.get('from') == HUMAN and transfer['source'] in (e.get('to') or []))
+                       or (lead_transfer is transfer and transfer['source'] in (e.get('to') or []) and
+                           (e.get('data') or {}).get('turn') and not (e.get('data') or {}).get('untrusted'))]
+            if transfer.get('through') is not None:
+                visible = [e for e in visible if e['seq'] <= transfer['through']]
+            blocks.append(handoff_brief(d, transfer, visible, rows, st, seat.get('worktree_dir') or cwd, F))
+            if delivered is not None:
+                delivered.append(transfer['id'])
+    if blocks:
+        text = kit_text('prompt.handoff.md').strip() + '\n' + '\n'.join(blocks) + '\n\n' + text
     images = list(dict.fromkeys(p for e in feed for p in ref_images(e)))
     return text.strip() + '\n', cursor, notes, images
 

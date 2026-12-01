@@ -6,13 +6,13 @@ SEAT_SHELL = {'label': None, 'harness': None, 'model': None, 'effort': None, 'cw
 # facts the kernel maintains; never taken from a create/patch body (parent_seat only at creation)
 SEAT_FACTS = ('id', 'lease', 'metrics', 'past_leases', 'running_turn', 'queue', 'created', 'created_by',
               'spawned_by_seq', 'forked_from', 'worktree_dir', 'worktree_base', 'worktree_repo', 'last_merged_tree',
-              'parent_seat')
+              'parent_seat', 'handoff', 'handoff_seen')
 READONLY_SEAT_FIELDS = SEAT_FACTS
 SEAT_PRESET_FIELDS = ('access', 'receipt', 'capabilities', 'mcp_tools', 'auto_policy', 'prefer_harnesses')
 
 
-def _apply_seat_preset(defaults, name, fields):
-    presets = defaults.get('seat_presets') or {}
+def _apply_seat_preset(defaults, name, fields, ad):
+    presets = {**(defaults.get('seat_presets') or {}), **(ad.get('seat_presets') or {})}
     if not isinstance(name, str) or name not in presets:
         words = (defaults.get('words') or {}).get('seat') or {}
         raise BoardError(str(words.get('unknown_preset') or '{preset}').format(preset=repr(name)), 400)
@@ -76,6 +76,11 @@ def turn_context(sid):
     return seat, (t if isinstance(t, dict) else None)
 
 
+def new_handoff(sid, source, cwd):
+    rows = load_entries(sid)
+    return {'id': uuid.uuid4().hex, 'source': source, 'cwd': cwd, 'through': rows[-1]['seq'] if rows else 0}
+
+
 def add_seat(sid, body: dict, forked_from=None) -> dict:
     check_active(sid)
     sid_ = str(body.get('id') or '')
@@ -86,9 +91,11 @@ def add_seat(sid, body: dict, forked_from=None) -> dict:
     sess = load_session(sid)
     defaults = load_defaults()
     config = {k: v for k, v in body.items() if k not in SEAT_FACTS}
+    ad = get_adapter(body['harness'])
     if forked_from is None and body.get('preset') is not None:
-        config = _apply_seat_preset(defaults, body['preset'], config)
+        config = _apply_seat_preset(defaults, body['preset'], config, ad)
     seat = {**deep_copy(SEAT_SHELL), **(defaults.get('seat') or {}), **config}
+    seat['access'] = seat_access(ad, config.get('access')) if ad.get('access') else seat.get('access')
     seat['id'] = sid_
     seat['label'] = seat.get('label') or sid_
     seat['cwd'] = norm_path(seat.get('cwd') or sess.get('cwd') or os.getcwd())
@@ -120,11 +127,19 @@ def fork_seat(sid, src_id, body: dict) -> dict:
     lease = src.get('lease') or {}
     cfg = {k: deep_copy(v) for k, v in src.items() if k not in SEAT_FACTS and k not in ('label',)}
     changes = {k: v for k, v in (body or {}).items() if k not in SEAT_FACTS or k == 'parent_seat'}
+    ad = get_adapter(changes.get('harness') or src['harness'])
+    switched = changes.get('harness', src['harness']) != src['harness']
+    if switched and cfg.get('access') not in (ad.get('access') or {}):
+        cfg.pop('access', None)
+    if not switched and 'access' not in changes:
+        cfg['access'] = seat_access(ad, cfg.get('access'), legacy=True)
+    if switched and cfg.get('preset') in (get_adapter(src['harness']).get('seat_presets') or {}):
+        cfg.pop('preset', None)
     if changes.get('preset') is not None:
-        changes = _apply_seat_preset(load_defaults(), changes['preset'], changes)
+        changes = _apply_seat_preset(load_defaults(), changes['preset'], changes, ad)
     cfg.update(changes)
     cfg['id'] = (body or {}).get('id')
-    ff = {'seat': src_id, 'handle': lease.get('handle') if lease.get('turns') else None,
+    ff = {'seat': src_id, 'handle': lease.get('handle') if lease.get('turns') and not switched else None,
           'seq': lease.get('cursor') if lease.get('turns') else None}
     return add_seat(sid, cfg, forked_from=ff)
 
@@ -133,8 +148,11 @@ def patch_seat(sid, seat_id, patch: dict) -> dict:
     check_active(sid)
     with seat_txn(sid, seat_id) as (_, seat):
         changes = {k: v for k, v in (patch or {}).items() if k not in SEAT_FACTS}
+        ad = get_adapter(changes.get('harness') or seat['harness'])
         if changes.get('preset') is not None:
-            changes = _apply_seat_preset(load_defaults(), changes['preset'], changes)
+            changes = _apply_seat_preset(load_defaults(), changes['preset'], changes, ad)
+        if 'access' in changes:
+            changes['access'] = seat_access(ad, changes['access'])
         if changes.get('cwd'):
             changes['cwd'] = norm_path(changes['cwd'])
         for k in ('model', 'effort'):
@@ -153,7 +171,9 @@ def patch_seat(sid, seat_id, patch: dict) -> dict:
                     (seat.get('worktree_dir') and not repo and not under(new_cwd, old_cwd))):
                 raise BoardError('worktree_unavailable', 409)
         if 'harness' in changed:
-            ad = get_adapter(changes['harness'])
+            if 'preset' not in changes and seat.get('preset') in (get_adapter(seat['harness']).get('seat_presets') or {}):
+                changes['preset'] = None
+            seat['handoff'] = new_handoff(sid, seat_id, seat.get('worktree_dir') or seat.get('cwd'))
             access = ad.get('access') or {}
             if access and 'access' not in changes and seat.get('access') not in access:
                 prefer = dflt('lead_seat', 'access_prefer', []) if load_session(sid).get('lead') == seat_id else []
@@ -236,8 +256,13 @@ def release(sid, seat_id, reason='manual') -> dict:
     return seat
 
 
-def seat_view(d: Path, seat: dict, adapters: dict) -> dict:
+def seat_view(d: Path, seat: dict, adapters: dict, history=None) -> dict:
     v = dict(seat)
+    ad = adapters.get(seat.get('harness')) or {}
+    v['dispatch'] = dispatch_info(ad, seat, history)
+    v['access'] = v['dispatch']['access']
+    if fork_pending(seat):
+        v['fork_mode'], _ = plan_mode(seat, ad=ad)
     m = seat.get('metrics') or {}
     last = parse_iso(m.get('last_active'))
     v['idle_sec'] = int(time.time() - last) if last else None

@@ -1,3 +1,8 @@
+{{#dispatch}}
+在场席位与本轮配置能力：
+{{dispatch}}
+{{/dispatch}}
+
 {{#pin_changes}}
 ## Pins 变动
 

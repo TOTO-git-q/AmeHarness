@@ -50,11 +50,13 @@ def get_state(sid, reclaim=True) -> dict:
     def pick(pred):
         return [with_state(e, st, pst) for e in rows if pred(e)]
     specs = marker_specs(sess, include_acts=True)
+    seats, turns = load_seats(d), list_turns(d)
+    history = dispatch_history(turns, rows, seats)
     return {'session': sess, 'seq': rows[-1]['seq'] if rows else 0, 'last_ts': rows[-1]['ts'] if rows else None,
-            'seats': [seat_view(d, s, adapters) for s in load_seats(d)],
+            'seats': [seat_view(d, s, adapters, history) for s in seats],
             'pins': pick(lambda e: e.get('kind') == 'pin'), 'asks': pick(lambda e: e.get('kind') == 'ask'),
             'worklog': pick(lambda e: e.get('kind') == 'worklog'), 'proposals': pick(has_propose),
-            'notes': pick(lambda e: e.get('kind') == 'note'), 'turns': list_turns(d),
+            'notes': pick(lambda e: e.get('kind') == 'note'), 'turns': turns,
             'steps_head': steps_head(d), 'lenses_rev': lenses_scan(sid)[0],
             'markers': sorted(n for n, spec in specs.items() if spec.get('act') is not True),
             'act_markers': sorted(n for n, spec in specs.items() if spec.get('act') is True),
@@ -93,9 +95,10 @@ def topology(sid) -> dict:
     seats = load_seats(d)
     adapters = load_adapters()
     turns = list_turns(d, limit=5000)
+    history = dispatch_history(turns, rows, seats)
     nodes = []
     for s in seats:
-        v = seat_view(d, s, adapters)
+        v = seat_view(d, s, adapters, history)
         leases = [{**p, 'current': False} for p in s.get('past_leases') or []]
         lease = s.get('lease') or {}
         if lease.get('handle'):

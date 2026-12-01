@@ -222,6 +222,7 @@ def execute_turn(sid, tid) -> dict:
     try:
         seat = get_seat(sid, seat_id)
         ad = get_adapter(seat.get('harness'))
+        seat_access(ad, seat.get('access'), legacy=True)
         exe = resolve_exe(seat.get('harness'), ad)
     except BoardError as ex:
         live('start', '', {'error': str(ex)})
@@ -342,6 +343,8 @@ def execute_turn(sid, tid) -> dict:
                     seat['lease'] = lease if lease.get('handle') else None
                     if kept:
                         signals.append('kept_partial')
+                if status == 'done' and res.get('handoffs'):
+                    seat['handoff_seen'] = list(dict.fromkeys([*(seat.get('handoff_seen') or []), *res['handoffs']]))[-8:]
                 if status == 'done':
                     for k in ('input', 'cache_read', 'cache_write', 'output'):
                         m[k] = int(usage.get(k) or 0)
@@ -394,8 +397,9 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
             all_rows = load_entries(sid)
             withheld = {i.get('seq') for i in get_seat(sid, seat_id).get('queue') or []}
         rows = [e for e in all_rows if e['seq'] not in withheld]
+    handoffs = []
     prompt, cursor, notes, images = build_prompt(sid, seat, mode, rows=rows, receipt=rmode, trigger_seqs=trig_seqs,
-                                               drained=t.get('retry_deferred') or ())
+                                               drained=t.get('retry_deferred') or (), delivered=handoffs)
     if (td / 'prompt.md').exists():
         os.replace(td / 'prompt.md', td / f'prompt.{int(time.time() * 1000)}.md')
     (td / 'prompt.md').write_bytes(prompt.encode('utf-8'))
@@ -413,8 +417,8 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
              'new_handle': new_handle, 'add_dir': add_dirs, 'add_dirs_json': json.dumps(add_dirs) if add_dirs else '',
              'image': images, 'image_dir': image_dirs,
              'out': out, 'turn': tid, 'session': sid, 'seat': seat_id, 'hub': norm_path(hub()),
-             'access': seat.get('access') or '', **(access.get('vars') or {}),
-             'access_args': access.get('args') or [], 'extra_args': seat.get('extra_args') or [],
+             'access': seat_access(ad, seat.get('access'), legacy=True) or '', **(access.get('vars') or {}),
+             'access_args': access.get('args') or [], 'extra_args': seat_args(ad, seat),
              'receipt_schema': norm_path(receipt_schema_file()) if rmode == 'json' and receipt_schema_file() else ''}
     argv = exe + expand_args(ad.get(mode) or ad.get('new') or [], vars_)
     env = {k: v for k, v in os.environ.items()
@@ -579,6 +583,7 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
     if log_info.get('ctx') is not None:  # the CLI's own record knows the real context size better than a total
         ctx = log_info['ctx']
     return {'rc': rc, 'timed_out': timed_out, 'stopped': stopped, 'reply': reply or '', 'usage': usage, 'ctx': ctx,
+            'handoffs': handoffs,
             'ctx_window': log_info.get('window'),
             'cursor': cursor, 'new_handle': new_handle if mode == 'resume' else None, 'handle_lost': st['lost'],
             'compacted': st['compacted'], 'notes': notes, 'errors': list(st['errors']),

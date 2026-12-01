@@ -282,7 +282,10 @@ def test_turn_end_probe_failure_closes_turn_and_releases_lock(sess, monkeypatch)
     assert B.ws_key(sess['cwd']) and not B._ws_file(B.ws_key(sess['cwd'])).exists()
 
 
-def test_patch_seat_rotates_lease_and_blocks_busy_config_changes(sess):
+def test_patch_seat_rotates_lease_and_blocks_busy_config_changes(sess, hub):
+    adapters = B.read_json(hub / 'adapters.json')
+    adapters['fake-claude']['access']['coord'] = {'lock': 'shared'}
+    B.write_json_atomic(hub / 'adapters.json', adapters)
     sid = sess['id']
     B.add_seat(sid, {'id': 'writer', 'harness': 'fake-claude', 'access': 'coord', 'model': 'm', 'effort': 'high'})
     first = B.start_turn(sid, 'writer', text=directive(reply='ok'))

@@ -204,7 +204,7 @@ def discover_models(name: str, ad: dict, refresh: bool = False) -> list:
 def adapters_public(refresh: bool = False) -> dict:
     """What a UI may know about each harness: enough to label seats and offer (never enforce) input hints."""
     fields = ('vendor', 'label', 'parser', 'handle', 'cache_ttl_sec', 'models', 'model_catalog', 'efforts',
-              'ctx_window', 'default_access', 'access_meta')
+              'ctx_window', 'default_access', 'access_meta', 'dispatch', 'seat_presets')
     out = {}
     for k, v in load_adapters().items():
         entry = {**{f: v.get(f) for f in fields if v.get(f) is not None}, 'access': sorted((v.get('access') or {}))}
@@ -229,12 +229,77 @@ def adapters_public(refresh: bool = False) -> dict:
     return out
 
 
+def seat_access(ad, requested=None, *, legacy=False):
+    levels = ad.get('access') or {}
+    if requested in levels or not levels:
+        return requested
+    if requested is not None:
+        # Old seats inherited the global writer default even on read-only adapters.
+        if not (legacy and requested == 'write' and all(x.get('lock') == 'shared' for x in levels.values())):
+            raise BoardError(f'unsupported access {requested!r}; available: {", ".join(levels)}')
+    return next(k for k in (ad.get('default_access'), dflt('seat', 'access'), *levels) if k in levels)
+
+
 def access_spec(ad, seat) -> dict:
-    return (ad.get('access') or {}).get(seat.get('access') or '') or {}
+    return (ad.get('access') or {}).get(seat_access(ad, seat.get('access'), legacy=True)) or {}
+
+
+def seat_args(ad, seat):
+    profile = (ad.get('seat_presets') or {}).get(seat.get('preset')) or {}
+    return [*(profile.get('args') or []), *(seat.get('extra_args') or [])]
+
+
+def dispatch_history(turns, rows, seats):
+    """Evidence from finished turns and their own board receipts, scoped to the current seat incarnation."""
+    created = {s['id']: s.get('created') or '' for s in seats}
+    entries = {e['seq']: e for e in rows}
+    history = {}
+    for turn in turns:
+        if turn.get('exit_code') is None or (turn.get('started') or '') < created.get(turn.get('seat'), ''):
+            continue
+        key = turn.get('seat'), turn.get('harness')
+        item = history.setdefault(key, {'observed': {}})
+        reply = entries.get(turn.get('reply_seq')) or {}
+        data = reply.get('data') or {}
+        receipt = data.get('receipt') if data.get('turn') == turn['id'] and reply.get('from') == key[0] else None
+        item['last'] = {'turn': turn['id'], 'status': turn.get('status'),
+                        'receipt': receipt.get('status') if isinstance(receipt, dict) else None}
+        if turn.get('status') == 'done':
+            if turn.get('mode') in ('resume', 'fork'):
+                item['observed'][turn['mode']] = turn['id']
+            if turn.get('injected'):
+                item['observed']['live_input'] = turn['id']
+    return history
+
+
+def dispatch_info(ad, seat, history=None):
+    spec = ad.get('dispatch') or {}
+    try:
+        access = seat_access(ad, seat.get('access'), legacy=True)
+    except BoardError as ex:
+        return {'access': seat.get('access'), 'capabilities': [], 'presets': [], 'error': str(ex)}
+    flags = seat_args(ad, seat)
+    capabilities = list((spec.get('access') or {}).get(access, []))
+    for flag, capability in (spec.get('flags') or {}).items():
+        if flag in flags:
+            capabilities.append(capability)
+    for flag, capability in (spec.get('disable_flags') or {}).items():
+        if flag in flags and capability in capabilities:
+            capabilities.remove(capability)
+    lease = seat.get('lease') or {}
+    evidence = (history or {}).get((seat.get('id'), seat.get('harness')), {})
+    return {'access': access, 'capabilities': capabilities, 'native_fork': bool(ad.get('fork')),
+            'fork_ready': bool(ad.get('fork') and lease.get('turns') and lease.get('handle')),
+            **evidence,
+            'resume': bool(ad.get('resume')), 'live_input': bool(ad.get('live_input') and ad.get('stdin_json')),
+            'presets': list(ad.get('seat_presets') or {})}
 
 
 def needs_ws_lock(ad, seat) -> bool:
-    return access_spec(ad, seat).get('lock') != 'shared'
+    try:
+        return access_spec(ad, seat).get('lock') != 'shared'
+    except BoardError:
+        return True  # old invalid seats stay inspectable; starting one reports the configuration error
 
 
 def get_adapter(name) -> dict:
