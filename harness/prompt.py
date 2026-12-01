@@ -166,8 +166,26 @@ def _mount(path, cwd):
     return None
 
 
+def project_handoff(db, session_id, project_id):
+    project = store._select_one(db, "SELECT checkpoint_version, checkpoint_json, goal, "
+                                "acceptance_json, stage FROM projects WHERE session_id=? AND id=?",
+                                session_id, project_id)
+    if not project:
+        return None
+    failed = store._select_one(db, """
+        SELECT criterion_id, command, cwd, exit_code, output_tail FROM gate_evidence
+        WHERE session_id=? AND project_id=? AND (exit_code != 0 OR NOT passed)
+        ORDER BY created_at DESC, id DESC LIMIT 1
+        """, session_id, project_id)
+    if failed:
+        failed["output_tail"] = (failed["output_tail"] or "")[-4000:]
+    checkpoint = project.pop("checkpoint") or {}
+    return {**checkpoint, **project, "project_id": project_id, "failed_gate": failed or checkpoint.get("failed_gate"),
+            "next_action": checkpoint.get("next_action")}
+
+
 def build_prompt(hub_dir, session_id, seat, mode, rows=None, seats=None, receipt=None, trigger_seqs=None,
-                 drained=(), *, meta_brief=None, session=None, adapter=None):
+                 drained=(), *, meta_brief=None, session=None, adapter=None, handoff=None):
     """Return (prompt, last visible sequence, notes, images)."""
     if session is None or seats is None:
         state = store.get_state(hub_dir, session_id)
@@ -241,4 +259,9 @@ def build_prompt(hub_dir, session_id, seat, mode, rows=None, seats=None, receipt
         template, order = "prompt.resume.md", _RESUME
     images = list(dict.fromkeys(path for row in feed for path in ref_images(row)))
     text = render_template(kit_text(hub_dir, template), values, order)
+    if handoff:
+        context = escape(json.dumps(handoff, ensure_ascii=False, indent=2), quote=False)
+        text = ("Project checkpoint handoff\n"
+                "Active [pin] constraints stay binding. Keep your voice independent of recent replies.\n"
+                f"<project_checkpoint>\n{context}\n</project_checkpoint>\n\n{text}")
     return text + "\n", rows[-1]["seq"] if rows else 0, notes, images

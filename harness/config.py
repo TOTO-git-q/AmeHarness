@@ -23,6 +23,19 @@ def hub(hub_dir=None) -> Path:
     selected = hub_dir if hub_dir is not None else os.environ.get("HARNESS_HUB_DIR")
     if selected:
         return Path(selected).expanduser().resolve()
+    pointer = os.environ.get("HARNESS_HUB_POINTER")
+    if not pointer and os.name == "nt" and os.environ.get("APPDATA"):
+        pointer = Path(os.environ["APPDATA"]) / "HarnessBoard" / "hub.json"
+    if pointer:
+        try:
+            value = read_json(pointer)
+        except (OSError, ValueError):
+            value = None
+        selected = (value.get("hub_dir") or value.get("hubDir")) if isinstance(value, dict) else value
+        if isinstance(selected, str) and selected.strip():
+            path = Path(selected).expanduser()
+            if path.is_absolute() and Path(path.anchor).exists():
+                return path.resolve()
     location = Path(os.environ.get("HARNESS_HUB_LOCATION") or ROOT / "hub_location.json")
     selected = (read_json(location, {}) or {}).get("hub_dir")
     if selected and Path(Path(selected).absolute().anchor).exists():

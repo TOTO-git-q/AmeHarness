@@ -1,6 +1,8 @@
 import base64
 import hashlib
+import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -19,8 +21,11 @@ from harness import browser, config, store
 from harness.browser import (
     BrowserManager,
     BrowserPaused,
+    abandon_takeover,
+    bind_target,
     import_parent_summary,
     ingest_subtask_event,
+    list_subtask_conflicts,
     list_subtasks,
     register_subtask,
     replay_subtask_events,
@@ -175,7 +180,7 @@ def test_bounded_screencast_acks_and_stops_each_capture(tabs):
     assert calls[4][2] == {"sessionId": captures[1]["sessionId"]}
 
 
-def test_takeover_gates_all_seats_and_persists_until_original_tab_returns(tabs):
+def test_takeover_gates_all_seats_and_can_end_after_a_login_redirect(tabs):
     manager, _, pages, calls = tabs
     manager.capture_frame("b")
     manager.send_input("a", "mouse", type="mouseMoved", x=9, y=7)
@@ -197,16 +202,68 @@ def test_takeover_gates_all_seats_and_persists_until_original_tab_returns(tabs):
     restarted.send_input("a", "keyboard", human=True, type="keyDown", key="Enter")
     restarted.send_input("a", "text", human=True, text="human input")
     assert calls[-1] == ("tab-a", "Input.insertText", {"text": "human input"})
-    with pytest.raises(BoardError, match="different URL"):
-        restarted.end_takeover("a")
-    original = pages.pop("tab-a")
-    with pytest.raises(BoardError, match="could not be verified"):
-        restarted.end_takeover("a")
     with pytest.raises(BrowserPaused):
         manager.record_submission("b", "job", 1)
-    pages["tab-a"] = {**original, "url": HOME}
-    assert restarted.end_takeover("a")["takeover_active"] == 0
+    pages["tab-a"]["url"] = f"{HOME}/abcdef01"
+    handback = restarted.end_takeover("a")
+    assert handback["takeover_active"] == 0 and handback["page_url"] == pages["tab-a"]["url"]
     assert manager.capture_frame("b") is not None
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_abandon_takeover_after_navigation_or_closure(tabs, monkeypatch, closed):
+    manager, instance, pages, _ = tabs
+    manager.record_submission("a", "job", 1)
+    manager.begin_takeover("a")
+    if closed:
+        del pages["tab-a"]
+    else:
+        pages["tab-a"]["url"] = "https://accounts.google.com/signin"
+    with store.write_transaction(manager.hub_dir) as db:
+        db.execute("UPDATE browser_instances SET owned=1,pid=1234,pid_ctime=123 WHERE id=?", (instance,))
+    monkeypatch.setattr(browser, "process_create_time", lambda pid: None)
+    with pytest.raises(BrowserPaused):
+        manager.stop(instance)
+
+    recovered = abandon_takeover(manager.hub_dir, instance, reason="operator_recovered")
+    assert recovered["reason"] == "operator_recovered" and recovered["abandoned"] == 1
+    row, = recovered["bindings"]
+    assert (row["id"], row["submission_state"], row["takeover_active"]) == ("a", "needs_reconciliation", 0)
+    assert (row["job_id"], row["message_ordinal"]) == ("job", 1)
+    assert abandon_takeover(manager.hub_dir, instance)["abandoned"] == 0
+    assert manager.record_submission("b", "next-job", 1)["should_send"]
+    assert manager.stop(instance)
+
+
+def test_end_takeover_releases_a_closed_tab(tabs):
+    manager, _, pages, _ = tabs
+    manager.begin_takeover("a")
+    del pages["tab-a"]
+    row = manager.end_takeover("a")
+    assert (row["submission_state"], row["takeover_active"]) == ("needs_reconciliation", 0)
+    assert manager.capture_frame("b") is not None
+
+
+def test_bind_target_verifies_url_conversation_and_target_ownership(tabs):
+    manager, instance, pages, _ = tabs
+    manager.record_submission("a", "job", 1)
+    url = f"{HOME}/abcdef01"
+    pages["tab-a"]["url"] = url
+    options = dict(instance_id=instance, session_id="session", seat_id="a", target_id="tab-a", url=url)
+    with pytest.raises(BoardError, match="different URL"):
+        bind_target(manager.hub_dir, **{**options, "url": HOME})
+    with pytest.raises(BoardError, match="absent"):
+        bind_target(manager.hub_dir, **options, conversation_id="abcdef02")
+    with pytest.raises(BoardError, match="already in use"):
+        bind_target(manager.hub_dir, **{**options, "seat_id": "b"})
+    row = bind_target(manager.hub_dir, **options, conversation_id="abcdef01")
+    assert (row["id"], row["page_url"], row["conversation_id"]) == ("a", url, "abcdef01")
+    assert (row["job_id"], row["message_ordinal"], row["submission_state"]) == ("job", 1, "pending")
+    assert bind_target(manager.hub_dir, **options) == row
+    pages["tab-c"] = {**pages["tab-a"], "id": "tab-c"}
+    with store.write_transaction(manager.hub_dir) as db:
+        created = bind_target(manager.hub_dir, **{**options, "target_id": "tab-c"}, conn=db)
+    assert created["id"] != row["id"] and created["submission_state"] == "idle"
 
 
 def test_takeover_drains_inflight_automation_and_driver_skips_pump(tabs, monkeypatch):
@@ -345,6 +402,39 @@ def test_dot_conflicts_keep_both_payloads_without_overwriting(hub):
     assert json.loads(row[1])["payload"] == {"body": "new"}
 
 
+def test_dot_done_transition_and_conflict_are_atomic(hub):
+    options = dict(parent_turn_id="parent", attempt_id=2, task_id="dot")
+    ingest_subtask_event(hub, "session", **options, event_id="start", status="running")
+    completed = dict(event_id="finish", status="done", summary="Reported", payload={"body": "original"})
+    with pytest.raises(RuntimeError, match="rollback completion"):
+        with store.write_transaction(hub) as db:
+            event = ingest_subtask_event(hub, "session", **options, **completed, conn=db)
+            assert event["kind"] == "completed"
+            assert db.execute("SELECT status FROM subtasks WHERE attempt=2").fetchone()[0] == "completed"
+            assert db.execute("SELECT kind FROM subtask_events WHERE event_id='finish'").fetchone()[0] == "completed"
+            raise RuntimeError("rollback completion")
+    assert list_subtasks(hub, "session")[0]["status"] == "running"
+    assert [row["event_id"] for row in replay_subtask_events(hub, "session")] == ["start"]
+
+    event = ingest_subtask_event(hub, "session", **options, **completed)
+    assert list_subtasks(hub, "session")[0]["status"] == "completed"
+    canonical = ingest_subtask_event(hub, "session", **options, **{**completed, "status": "completed"})
+    assert canonical["dedup"] and canonical["hub_seq"] == event["hub_seq"]
+    changed = {**completed, "payload": {"body": "changed"}}
+    with store.write_transaction(hub) as db:
+        first = ingest_subtask_event(hub, "session", **options, **changed, conn=db)
+        again = ingest_subtask_event(hub, "session", **options, **changed, conn=db)
+        assert first["conflict"] and not first["dedup"]
+        assert again["conflict"] and again["dedup"]
+        conflict, = list_subtask_conflicts(hub, "session", parent_turn_id="parent", conn=db)
+    assert conflict["attempt"] == 2 and conflict["event_id"] == "finish"
+    assert conflict["existing_payload"]["payload"] == completed["payload"]
+    assert conflict["incoming_payload"]["payload"] == changed["payload"]
+    assert list_subtask_conflicts(hub, "session", parent_turn_id="other") == []
+    with pytest.raises(BoardError, match="does not belong"):
+        ingest_subtask_event(hub, "session", **{**options, "parent_turn_id": "other"}, **completed)
+
+
 @pytest.mark.parametrize("claim", [
     {"provenance": "gate_verified"}, {"source": "gate_verified"}, {"kind": "gate_verified"},
     {"payload": {"receipts": [{"provenance": "gate_verified"}]}},
@@ -385,10 +475,171 @@ def test_dot_writes_pause_during_takeover_and_resume_after_handback(tabs):
     with pytest.raises(BrowserPaused):
         ingest_subtask_event(hub, "session", "b", 1, event_id="start", kind="start")
     with pytest.raises(BrowserPaused):
+        ingest_subtask_event(hub, "session", parent_turn_id="parent", task_id="b", event_id="start", status="running")
+    with pytest.raises(BrowserPaused):
         import_parent_summary(hub, "session", "parent", [{"task_id": "b"}])
     assert replay_subtask_events(hub, "session") == []
     manager.end_takeover("a")
     assert not ingest_subtask_event(hub, "session", "b", 1, event_id="start", kind="start")["dedup"]
+
+
+class DriverClock:
+    def __init__(self):
+        self.now = 0
+
+    def time(self):
+        return self.now
+
+    monotonic = time
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+@pytest.mark.parametrize("crash", [True, False])
+def test_gemini_send_intent_is_durable_before_click_and_deduplicated(tabs, monkeypatch, crash):
+    manager, _, pages, _ = tabs
+    monkeypatch.setenv("HARNESS_HUB_DIR", str(manager.hub_dir))
+    monkeypatch.setenv("HARNESS_SESSION", "session")
+    monkeypatch.setenv("HARNESS_SEAT", "a")
+    monkeypatch.setenv("HARNESS_TURN", "turn-a")
+    monkeypatch.delenv("HARNESS_JOB_ID", raising=False)
+    monkeypatch.delenv("HARNESS_TURN_ID", raising=False)
+    monkeypatch.delenv("HB_BROWSEROS_CDP_PORT", raising=False)
+    monkeypatch.setattr(gemini_web, "time", DriverClock())
+    url = f"{HOME}/abcdef01"
+    pages["tab-a"]["url"] = pages["tab-b"]["url"] = url
+    pages["tab-a"] = pages.pop("tab-a")  # Check the other target at the identical URL first.
+    marker = None
+    clicked, opened, closed, events = [], [], [], []
+
+    class VerifyCDP:
+        def __init__(self, endpoint, port):
+            self.target = endpoint.rsplit("/", 1)[-1]
+
+        def call(self, method, *, expression, returnByValue):
+            assert method == "Runtime.evaluate" and returnByValue and marker in expression
+            return {"result": {"value": self.target == "tab-a"}}
+
+        def close(self):
+            pass
+
+    def journal():
+        with closing(store.connect(manager.hub_dir)) as db:
+            return tuple(db.execute(
+                "SELECT job_id,message_ordinal,submission_state,page_url,conversation_id FROM browser_bindings "
+                "WHERE id='a'",
+            ).fetchone())
+
+    def mcp_call(self, name, args, timeout):
+        nonlocal marker
+        if name == "tabs":
+            if args["action"] == "new":
+                opened.append(args["url"])
+                return "opened page 7"
+            if args["action"] == "close":
+                closed.append(args["page"])
+            return ""
+        assert args["page"] == 7
+        if name == "act":
+            assert journal() == ("turn-a", 1, "sending", url, "abcdef01")
+            clicked.append(args["kind"])
+            if crash:
+                raise SystemExit(77)
+            return "ok"
+        if name == "screenshot":
+            return ""
+        if name == "read":
+            return "complete reply"
+        code = args["code"]
+        if "setAttribute(\"data-hb-target-" in code:
+            marker = re.search(r"data-hb-target-[0-9a-f]+", code)[0]
+            return json.dumps(url)
+        if "return {host:" in code:
+            return json.dumps({"host": "gemini.google.com", "url": url, "convo": "abcdef01", "editor": True,
+                               "queries": len(clicked), "responses": len(clicked), "ids": ["new"] if clicked else [],
+                               "fresh": bool(clicked), "text": "complete reply", "footer": 1,
+                               "animating": False, "stop": False})
+        if "ClipboardEvent" in code:
+            return json.dumps("prompt")
+        if "getBoundingClientRect" in code:
+            return '{"x":1,"y":2}'
+        return "true"
+
+    def run_driver():
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"prompt")))
+        gemini_web.main()
+
+    monkeypatch.setattr(browser, "_CDP", VerifyCDP)
+    monkeypatch.setattr(gemini_web.Browser, "_call", mcp_call)
+    monkeypatch.setattr(gemini_web, "emit", events.append)
+    monkeypatch.setattr(sys, "argv", ["gemini_web.py", "--no-tools", "--conversation", "abcdef01"])
+    if crash:
+        with pytest.raises(SystemExit) as exc:
+            run_driver()
+        assert exc.value.code == 77
+    else:
+        run_driver()
+        assert events[-1]["result"]["response"] == "complete reply"
+    assert journal()[2] == ("sending" if crash else "confirmed")
+    with pytest.raises(SystemExit) as retry:
+        run_driver()
+    assert retry.value.code == 4
+    assert opened == [url] and clicked == ["click_at"]
+    assert closed == ([] if crash else [7])
+
+
+def test_gemini_retries_input_readiness_on_the_same_live_conversation(monkeypatch):
+    clock = DriverClock()
+    pumps = []
+
+    class Driver:
+        def pump(self, page):
+            pumps.append(page)
+
+    monkeypatch.setattr(gemini_web, "time", clock)
+    monkeypatch.setitem(gemini_web.CFG, "ready_timeout_sec", 45)
+
+    def tab_state(b, page):
+        if clock.now == 45:
+            raise RuntimeError("temporary BrowserOS evaluation timeout")
+        return {"host": "gemini.google.com", "convo": "abcdef01", "editor": clock.now >= 48}
+
+    monkeypatch.setattr(gemini_web, "state", tab_state)
+    observed = gemini_web.wait_ready(Driver(), 7, "abcdef01")
+    assert observed["convo"] == "abcdef01" and observed["editor"] and clock.now == 48
+    assert len(pumps) == 49 and set(pumps) == {7}
+
+    monkeypatch.setattr(gemini_web, "state", lambda b, page: {
+        "host": "gemini.google.com", "convo": "abcdef01", "editor": False,
+    })
+    with pytest.raises(gemini_web.InputNotReady):
+        gemini_web.wait_ready(Driver(), 7, "abcdef01")
+
+
+def test_gemini_reads_a_long_reply_and_closing_hb_fence_from_dom_chunks():
+    full = "a" * 511 + "🌟" + "b" * 6200 + "\n\nCode snippet\n```\nrun --seat worker inspect\n```"
+    utf16 = full.encode("utf-16-le")
+    offsets = []
+
+    class Driver:
+        def js(self, page, code):
+            assert page == 7
+            if "data-hb-full" not in code:
+                assert "const SEEN = [\"old\"]" in code
+                return {"length": len(full)}
+            assert "el.innerText" in code
+            offset = int(re.search(r"const offset = (\d+);", code)[1])
+            offsets.append(offset)
+            chunk = utf16[2 * offset:2 * (offset + 512)]
+            return {"chunk": chunk.decode("utf-16-le", "surrogatepass"), "done": 2 * (offset + 512) >= len(utf16)}
+
+        def call(self, *args):
+            pytest.fail("the capped Markdown transport was used")
+
+    reply = gemini_web.final_markdown(Driver(), 7, ["old"])
+    assert offsets == list(range(0, len(utf16) // 2, 512))
+    assert reply == full.replace("Code snippet\n```", "```hb")
 
 
 @pytest.mark.parametrize("tab_b_updates", [True, False])

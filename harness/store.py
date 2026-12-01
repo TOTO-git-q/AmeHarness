@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -12,9 +13,10 @@ import time
 from uuid import uuid4
 
 from . import config
-from .contracts import BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, PROPOSE_OPS, TRANSITIONS, now_iso
+from .contracts import BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, PROPOSE_OPS, TRANSITIONS, coalescible_prefix, now_iso
 
 DB_NAME = "harness.db"
+_BUSY_DEADLINE_SEC = 2.0
 log = logging.getLogger(__name__)
 
 _SCHEMA_V1 = """
@@ -496,7 +498,17 @@ CREATE UNIQUE INDEX idx_subtask_event_dedup ON subtask_events(session_id, task_i
 
 CREATE UNIQUE INDEX idx_live_seq ON turn_live_events(session_id, turn_id, i);
 """
-_MIGRATIONS = ((1, _SCHEMA_V1),)
+_MIGRATIONS = ((1, _SCHEMA_V1), (2, """
+ALTER TABLE projects ADD COLUMN max_quota_ratio REAL;
+ALTER TABLE projects ADD COLUMN blocked_reason TEXT;
+ALTER TABLE projects ADD COLUMN closure_json TEXT;
+ALTER TABLE turn_queue ADD COLUMN blocked_reason TEXT;
+ALTER TABLE wakes ADD COLUMN blocked_reason TEXT;
+ALTER TABLE gate_evidence ADD COLUMN verified_execution INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE gate_evidence ADD COLUMN checkpoint_version INTEGER;
+ALTER TABLE gate_evidence ADD COLUMN stale INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE gate_evidence ADD COLUMN turn_id TEXT;
+"""))
 
 
 def journal_mode_for_runtime(version_info=None) -> str:
@@ -518,14 +530,17 @@ def _busy(error):
     )
 
 
-def _retry_busy(operation):
-    for attempt in range(6):
+def _retry_busy(operation, path, deadline):
+    while True:
         try:
             return operation()
         except sqlite3.OperationalError as error:
-            if attempt == 5 or not _busy(error):
+            if not _busy(error):
                 raise
-            time.sleep(random.uniform(0.01, 0.03) * (attempt + 1))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise BoardError(f"hub database is busy: {path}", 503, retryable=True) from error
+            time.sleep(min(remaining, random.uniform(0.01, 0.05)))
 
 
 class _HubCursor(sqlite3.Cursor):
@@ -590,16 +605,16 @@ class _HubConnection(sqlite3.Connection):
         return result
 
 
-def _initialize(conn):
+def _initialize(conn, path, deadline):
     # A second check under the migration transaction handles simultaneous first opens.
     def applied_versions():
         table = conn.execute("SELECT 1 FROM sqlite_master WHERE name='schema_migrations'").fetchone()
         return {row[0] for row in conn.execute("SELECT version FROM schema_migrations")} if table else set()
 
     expected = {version for version, _ in _MIGRATIONS}
-    if expected <= _retry_busy(applied_versions):
+    if expected <= _retry_busy(applied_versions, path, deadline):
         return
-    _retry_busy(lambda: conn.execute("BEGIN IMMEDIATE"))
+    _retry_busy(lambda: conn.execute("BEGIN IMMEDIATE"), path, deadline)
     try:
         conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT)")
         applied = applied_versions()
@@ -610,21 +625,26 @@ def _initialize(conn):
                 if statement.strip():
                     conn.execute(statement)
             conn.execute("INSERT INTO schema_migrations VALUES (?, ?)", (version, now_iso()))
-        _retry_busy(conn.commit)
+        _retry_busy(conn.commit, path, deadline)
     except BaseException:
         conn.rollback()
         raise
 
 
 def connect(hub_dir=None) -> sqlite3.Connection:
-    root = config.hub(hub_dir)
+    db = _connect(config.hub(hub_dir), time.monotonic() + _BUSY_DEADLINE_SEC)
+    db.execute(f"PRAGMA busy_timeout={int(_BUSY_DEADLINE_SEC * 1000)}")
+    return db
+
+
+def _connect(root, deadline):
     config.native_path(root).mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(config.native_path(root / DB_NAME), timeout=15.0, isolation_level=None,
+    path = root / DB_NAME
+    conn = sqlite3.connect(config.native_path(path), timeout=0, isolation_level=None,
                            factory=_HubConnection)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA busy_timeout=15000")
         wanted = journal_mode_for_runtime()
 
         def set_mode():
@@ -634,9 +654,9 @@ def connect(hub_dir=None) -> sqlite3.Connection:
             if mode != wanted:
                 raise sqlite3.OperationalError(f"Could not set journal mode to {wanted}: {mode}")
 
-        _retry_busy(set_mode)
-        conn.execute("PRAGMA synchronous=FULL")
-        _initialize(conn)
+        _retry_busy(set_mode, path, deadline)
+        _retry_busy(lambda: conn.execute("PRAGMA synchronous=FULL"), path, deadline)
+        _initialize(conn, path, deadline)
         return conn
     except BaseException:
         conn.close()
@@ -651,11 +671,14 @@ def write_transaction(hub_dir=None, *, conn=None):
             raise ValueError("conn must have an open write transaction")
         yield conn
         return
-    with closing(connect(hub_dir)) as db:
-        _retry_busy(lambda: db.execute("BEGIN IMMEDIATE"))
+    root = config.hub(hub_dir)
+    path = root / DB_NAME
+    deadline = time.monotonic() + _BUSY_DEADLINE_SEC
+    with closing(_connect(root, deadline)) as db:
+        _retry_busy(lambda: db.execute("BEGIN IMMEDIATE"), path, deadline)
         try:
             yield db
-            _retry_busy(db.commit)
+            _retry_busy(db.commit, path, time.monotonic() + _BUSY_DEADLINE_SEC)
         except BaseException:
             db.rollback()
             raise
@@ -732,6 +755,16 @@ def _defer_projection(conn, hub_dir, sid):
         conn.projections.add((str(hub_dir), sid))
 
 
+def _refuse_unimported_session(root, sid, db):
+    directory = config.session_dir(root, sid)
+    if not db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
+        for name in ("log.jsonl", "state.json"):
+            source = directory / name
+            if os.path.lexists(config.native_path(source)):
+                raise BoardError(f"unimported legacy session at {source}; import it before using this session ID",
+                                 409, path=str(source))
+
+
 def create_session(hub_dir, title, cwd, *, session_id=None, lead_seat="lead", lead_harness=None,
                    roots=None, trust=None, probe_cfg=None, auto_cfg=None, prompt_cfg=None,
                    markers=None, conn=None):
@@ -748,6 +781,7 @@ def create_session(hub_dir, title, cwd, *, session_id=None, lead_seat="lead", le
                 "markers": config.merge_defaults(defaults.get("markers", {}), markers or {}),
                 "targets": defaults.get("targets", {})}
     with write_transaction(root, conn=conn) as db:
+        _refuse_unimported_session(root, sid, db)
         _insert(db, "sessions", {"id": sid, "title": title, "cwd": cwd, "lead_seat": lead_seat,
                                  "created_at": stamp, "updated_at": stamp,
                                  **{key + "_json": dumps(value) for key, value in settings.items()}})
@@ -783,7 +817,7 @@ def add_seat(hub_dir, session_id, seat_id, harness, *, conn=None, **fields):
 
 
 def create_project(hub_dir, session_id, goal, *, project_id=None, owner_seat=None, acceptance=None,
-                   stage=None, max_auto_turns=20, max_retries=5, conn=None):
+                   stage=None, max_auto_turns=20, max_retries=5, max_quota_ratio=None, conn=None):
     pid = project_id if project_id is not None else f"p-{uuid4().hex}"
     stamp = now_iso()
     with write_transaction(hub_dir, conn=conn) as db:
@@ -792,6 +826,7 @@ def create_project(hub_dir, session_id, goal, *, project_id=None, owner_seat=Non
         _insert(db, "projects", {"id": pid, "session_id": session_id, "goal": goal, "owner_seat": owner_seat,
                                  "acceptance_json": dumps(acceptance or []), "stage": stage,
                                  "max_auto_turns": max_auto_turns, "max_retries": max_retries,
+                                 "max_quota_ratio": max_quota_ratio,
                                  "created_at": stamp, "updated_at": stamp})
         return _select_one(db, "SELECT * FROM projects WHERE id=?", pid)
 
@@ -908,36 +943,99 @@ def _queue_view(item):
     return {**item, "from": item["from_seat"], "re": item["re_seq"], "ts": item["created_at"]}
 
 
+def active_quota_ratio(pools, now):
+    ratios = []
+    for pool in pools:
+        if resets := pool.get("resets_at"):
+            try:
+                reset = datetime.fromisoformat(resets)
+                if (reset if reset.tzinfo else reset.replace(tzinfo=timezone.utc)).timestamp() <= now:
+                    continue
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
+        if pool.get("status_state") == "exhausted":
+            ratios.append(1.0)
+        elif pool.get("used_ratio") is not None:
+            ratios.append(pool["used_ratio"])
+    return max(ratios, default=None)
+
+
+def project_dispatch_block(db, project, session, seat, *, automatic, now):
+    if project["paused"]:
+        return "project_paused"
+    if project["status"] != "active":
+        return "project_inactive"
+    limit = project["max_quota_ratio"]
+    if limit is None:
+        limit = (session["auto_cfg"] or {}).get("max_quota_ratio")
+    if automatic and limit is not None:
+        ratio = active_quota_ratio(_select_all(db, "SELECT * FROM quotas WHERE harness=?", seat["harness"]), now)
+        if ratio is not None and ratio >= limit:
+            return "quota_exceeded"
+    return None
+
+
+@contextmanager
+def _admission_transaction(root, conn):
+    error = None
+    with write_transaction(root, conn=conn) as db:
+        try:
+            yield db
+        except BoardError as exc:
+            if conn is not None or "blocked_reason" not in exc.extra:
+                raise
+            error = exc
+    if error is not None:
+        raise error
+
+
 def admit_turn(hub_dir, session_id, seat_id, *, text=None, from_seat=None, refs=None, re_seq=None,
                model=None, effort=None, fresh=False, timeout_sec=None, allow_prose=False, eta_min=None,
                project_id=None, attempt_id=None, delivery_id=None, separate=False, relay=False,
                parent_turn=None, hop=0, retry_of=None, reply_to=None, allow_approval_bypass=False,
-               conn=None) -> dict:
+               conn=None, now=None) -> dict:
     root = config.hub(hub_dir)
     config.path_component(session_id)
     sender = from_seat or HUMAN
     automatic = sender != HUMAN or bool(relay)
     stamp = now_iso()
-    with write_transaction(root, conn=conn) as db:
-        prior = _select_one(db, "SELECT result_json FROM deliveries WHERE session_id=? AND delivery_id=?",
+    with _admission_transaction(root, conn) as db:
+        prior = _select_one(db, "SELECT result_json,target_turn_id FROM deliveries WHERE session_id=? AND delivery_id=?",
                             session_id, delivery_id) if delivery_id is not None else None
         if prior:
+            if prior["target_turn_id"] and not prior["result"].get("turn"):
+                # Older runner promotions only rewrote the delivery target.
+                turn = get_turn(root, session_id, prior["target_turn_id"], conn=db)
+                return {"ok": True, "queued": False, "turn": {**turn, "delivery_id": delivery_id}, "dedup": True}
             return {**prior["result"], "dedup": True}
         session = _select_one(db, "SELECT * FROM sessions WHERE id=?", session_id)
         if not session or session["status"] != "active":
             raise BoardError("session archived", 409)
+        seat = _select_one(db, "SELECT * FROM seats WHERE session_id=? AND id=?", session_id, seat_id)
+        if not seat:
+            raise BoardError("seat not found", 404)
         if project_id is not None:
             project = _select_one(db, "SELECT * FROM projects WHERE id=? AND session_id=?", project_id, session_id)
             if not project:
                 raise BoardError("project not found", 404)
-            if project["paused"]:
-                raise BoardError("project paused", 409)
+            wake = isinstance(delivery_id, str) and delivery_id.startswith("wake:")
+            reason = project_dispatch_block(db, project, session, seat, automatic=automatic or bool(retry_of) or wake,
+                                            now=time.time() if now is None else now)
+            if reason != project["blocked_reason"]:
+                db.execute("UPDATE projects SET blocked_reason=? WHERE id=?", (reason, project_id))
+            if wake:
+                db.execute("UPDATE wakes SET blocked_reason=? WHERE session_id=? AND status='pending' "
+                           "AND (delivery_id=? OR (delivery_id IS NULL AND 'wake:' || id=?))",
+                           (reason, session_id, delivery_id, delivery_id))
+            if reason:
+                message = {"project_paused": "project paused", "project_inactive": "project is not active",
+                           "quota_exceeded": "project quota limit reached"}[reason]
+                if retry_of and delivery_id is None:
+                    return {"ok": False, "blocked_reason": reason, "error": message}
+                raise BoardError(message, 409, blocked_reason=reason)
             if (automatic and project["auto_turns_used"] >= project["max_auto_turns"]
                     or retry_of and project["retries_used"] >= project["max_retries"]):
                 raise BoardError("project budget exhausted", 409)
-        seat = _select_one(db, "SELECT * FROM seats WHERE session_id=? AND id=?", session_id, seat_id)
-        if not seat:
-            raise BoardError("seat not found", 404)
 
         options = {"relay": bool(relay), "parent_turn": parent_turn, "hop": hop, "retry_of": retry_of,
                    "reply_to": reply_to, "eta_min": eta_min}
@@ -992,6 +1090,7 @@ def admit_turn(hub_dir, session_id, seat_id, *, text=None, from_seat=None, refs=
                                   "retry_of": retry_of, "reply_to_json": dumps(reply_to if reply_to is not None else [sender]),
                                   "eta_min": eta_min, "cwd": seat["worktree_dir"] or seat["cwd"] or session["cwd"],
                                   "receipt_mode": seat["receipt_override"],
+                                  "extra_json": dumps({"delivery_id": delivery_id}) if delivery_id is not None else None,
                                   "model": seat["model"] if model is None else model,
                                   "effort": seat["effort"] if effort is None else effort})
             db.execute("UPDATE seats SET running_turn=? WHERE session_id=? AND id=?", (tid, session_id, seat_id))
@@ -1020,6 +1119,58 @@ def _queue_by_seat(db, sid):
 def get_queue(hub_dir, session_id, seat_id, *, conn=None):
     with _read_snapshot(hub_dir, conn) as db:
         return _queue_by_seat(db, session_id).get(seat_id, [])
+
+
+def promote_queue(root, sid, seat_id, *, conn=None, overrides=None, project_id=None):
+    """Claim the FIFO head and update its delivery receipt in the same transaction."""
+    with write_transaction(root, conn=conn) as db:
+        session = _select_one(db, "SELECT * FROM sessions WHERE id=? AND status='active'", sid)
+        seat = _select_one(db, "SELECT * FROM seats WHERE session_id=? AND id=?", sid, seat_id)
+        if not session or not seat or seat["running_turn"] or db.execute(
+            f"SELECT 1 FROM turns WHERE session_id=? AND seat_id=? AND status IN ({INFLIGHT_SQL})",
+            (sid, seat_id, *INFLIGHT),
+        ).fetchone():
+            return None
+        group = coalescible_prefix(get_queue(root, sid, seat_id, conn=db))
+        if not group or project_id is not None and group[0]["project_id"] != project_id:
+            return None
+        first = group[0]
+        context = ("relay", "parent_turn", "reply_to", "eta_min", "hop", "from_seat")
+        for index, item in enumerate(group[1:], 1):
+            if any(first.get(key) != item.get(key) for key in context):
+                group = group[:index]
+                break
+        options = {key: first.get(key) for key in ("model", "effort", "fresh", "timeout_sec", "allow_prose",
+                                                  "project_id", "attempt_id", "relay", "parent_turn", "retry_of",
+                                                  "reply_to", "eta_min")}
+        options.update({key: value for key, value in (overrides or {}).items() if value is not None})
+        try:
+            result = admit_turn(root, sid, seat_id, re_seq=first["seq"], from_seat=first["from_seat"],
+                                hop=first.get("hop") or 0, allow_approval_bypass=True, conn=db, **options)
+        except BoardError as error:
+            if error.status >= 500:
+                raise
+            result = error.extra
+        if not result.get("turn"):
+            reason = result.get("blocked_reason")
+            if reason and reason != first.get("blocked_reason"):
+                db.executemany("UPDATE turn_queue SET blocked_reason=? WHERE id=?",
+                               [(reason, item["id"]) for item in group])
+                _defer_projection(db, root, sid)
+            return None
+        tid = result["turn"]["id"]
+        db.execute("UPDATE turns SET drained_json=?, extra_json=? WHERE session_id=? AND id=?",
+                   (dumps([item["seq"] for item in group if item["seq"] is not None]),
+                    dumps({"delivery_id": first["delivery_id"]}) if first["delivery_id"] is not None else None,
+                    sid, tid))
+        result["turn"] = get_turn(root, sid, tid, conn=db)
+        for item in group:
+            db.execute("UPDATE deliveries SET status='admitted',target_turn_id=?,target_queue_id=NULL,result_json=? "
+                       "WHERE session_id=? AND target_queue_id=?", (tid, dumps(result), sid, item["id"]))
+            db.execute("UPDATE entries SET state='admitted',updated_at=? WHERE session_id=? AND seq=? AND kind='msg'",
+                       (now_iso(), sid, item["seq"]))
+            db.execute("DELETE FROM turn_queue WHERE id=?", (item["id"],))
+        return result
 
 
 def _state(db, sid, defaults):
@@ -1122,7 +1273,9 @@ def _log_tail(file):
 def _project(hub_dir, sid):
     directory = config.session_dir(hub_dir, sid)
     defaults = config.load_defaults(hub_dir)
-    with _projection_lock(directory / ".projection.lock"):
+    with _projection_lock(directory / ".projection.lock"), _read_snapshot(hub_dir) as db:
+        _refuse_unimported_session(hub_dir, sid, db)
+        state = _state(db, sid, defaults)
         log_path = config.native_path(directory / "log.jsonl")
         with log_path.open("a+b") as file:
             line, offset = _log_tail(file)
@@ -1132,11 +1285,9 @@ def _project(hub_dir, sid):
                 last, offset = 0, 0
             if not isinstance(last, int) or last < 0:
                 last, offset = 0, 0
-            with _read_snapshot(hub_dir) as db:
-                state = _state(db, sid, defaults)
-                if last > state["seq"]:
-                    last, offset = 0, 0
-                entries = _select_all(db, "SELECT * FROM entries WHERE session_id=? AND seq>? ORDER BY seq", sid, last)
+            if last > state["seq"]:
+                last, offset = 0, 0
+            entries = _select_all(db, "SELECT * FROM entries WHERE session_id=? AND seq>? ORDER BY seq", sid, last)
             if file.seek(0, os.SEEK_END) != offset:
                 file.truncate(offset)
             for row in entries:

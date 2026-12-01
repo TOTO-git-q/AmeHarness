@@ -12,6 +12,7 @@ from . import config, store, workspace
 from .contracts import BoardError, now_iso
 
 RECEIPT_PIN = "receipt:submit"
+_OPTIONAL_FIELDS = {"host_verified": {"type": "boolean"}, "target_env": {"type": "string"}}
 _JSON_FENCE = re.compile(r"(\x60{3,}|~{3,})(?:json)?[ \t]*\r?\n(.*?)\r?\n(\1[\x60~]*)[ \t]*", re.S | re.I)
 
 
@@ -86,6 +87,10 @@ def _schema_error(value, schema, where="$"):
     return None
 
 
+def submission_schema(schema):
+    return {**schema, "properties": {**_OPTIONAL_FIELDS, **schema.get("properties", {})}}
+
+
 def parse_receipt(text, schema):
     """Accept one JSON object, optionally enclosed in a single Markdown fence."""
     if isinstance(text, dict):
@@ -103,32 +108,43 @@ def parse_receipt(text, schema):
             return None, "not_json"
     if not isinstance(parsed, dict):
         return None, "not_an_object"
-    error = _schema_error(parsed, schema)
+    error = _schema_error(parsed, submission_schema(schema))
     return (None, f"schema: {error}") if error else (parsed, None)
 
 
-def pin_receipt(hub_dir, session_id, turn_id, value, *, schema=None, conn=None):
-    """Persist the first valid receipt after the MCP bridge has authorized the caller."""
-    checked, error = parse_receipt(value, schema if schema is not None else load_schema(hub_dir)[1])
+def pin_receipt(root, sid, tid, receipt, *, attempt_id=None, conn=None):
+    """Accept one immutable submission for the running turn's current attempt."""
+    checked, error = parse_receipt(receipt, load_schema(root)[1])
     if error:
         raise BoardError(f"invalid receipt ({error})")
-    with store.write_transaction(hub_dir, conn=conn) as db:
-        turn = store.get_turn(hub_dir, session_id, turn_id, conn=db)
+    with store.write_transaction(root, conn=conn) as db:
+        turn = store.get_turn(root, sid, tid, conn=db)
+        if attempt_id is not None and attempt_id != turn["attempt_id"]:
+            raise BoardError("receipt attempt does not own this turn", 403)
         if (turn["status"] != "running" or turn["stop_requested"] or turn.get("receipt_pin_closed")
-                or turn.get("receipt_mode") != "json"):
+                or turn["ended_at"] or turn.get("receipt_mode") != "json"):
             raise BoardError("turn cannot accept a receipt", 409)
-        inserted = db.execute(
-            "INSERT OR IGNORE INTO settle_effects VALUES (?,?,?,?,?,?,?)",
-            (session_id, turn_id, RECEIPT_PIN, "submit_receipt", "done", store.dumps(checked), now_iso())
-        ).rowcount
-        return {"ok": True, "dedup": not bool(inserted)}
+        prior = pinned_receipt(db, sid, turn)
+        if prior is not None:
+            if prior != checked:
+                raise BoardError("a different receipt is already pinned for this turn attempt", 409)
+            return {"ok": True, "dedup": True}
+        submission = {"attempt_id": turn["attempt_id"], "receipt": checked}
+        db.execute(
+            "INSERT INTO settle_effects VALUES (?,?,?,?,?,?,?) "
+            "ON CONFLICT(session_id,turn_id,effect_key) DO UPDATE SET "
+            "result_json=excluded.result_json,created_at=excluded.created_at",
+            (sid, tid, RECEIPT_PIN, "submit_receipt", "done", store.dumps(submission), now_iso()))
+        return {"ok": True, "dedup": False}
 
 
 def pinned_receipt(db, session_id, turn):
     row = db.execute("SELECT result_json FROM settle_effects WHERE session_id=? AND turn_id=? AND effect_key=?",
                      (session_id, turn["id"], RECEIPT_PIN)).fetchone()
     pin = json.loads(row[0]) if row else turn.get("receipt_pin")
-    return pin.get("receipt", pin) if isinstance(pin, dict) else None
+    if isinstance(pin, dict) and pin.get("attempt_id") == turn.get("attempt_id"):
+        return pin.get("receipt", pin)
+    return None
 
 
 def turn_files(hub_dir, session_id, turn_id, cwd):
@@ -179,7 +195,7 @@ def reconcile_receipt(rec, changed, cwd, limits=None, *, candidates=(), unattrib
     out = {
         "status": rec["status"],
         "completed": [short(x, "item_chars", "completed") for x in few("completed")],
-        "artifacts": [], "files_changed": changed, "candidate_files": list(candidates),
+        "reported_artifacts": [], "files_changed": changed, "candidate_files": list(candidates),
         "metrics": [{"name": short(m["name"], "metric_chars", "metrics"),
                      "value": short(m["value"], "metric_chars", "metrics")
                      if isinstance(m["value"], str) else m["value"]} for m in few("metrics")],
@@ -187,6 +203,7 @@ def reconcile_receipt(rec, changed, cwd, limits=None, *, candidates=(), unattrib
                      for c in few("commands")],
         "blocker": short(rec.get("blocker") or "", "blocker_chars", "blocker") if rec["status"] != "done" else "",
     }
+    out.update({key: rec[key] for key in _OPTIONAL_FIELDS if key in rec})
     if unattributed:
         out["files_unattributed"] = list(unattributed)
     weak = {workspace.ws_key(os.path.join(cwd or "", f["path"])) for f in [*candidates, *unattributed]}
@@ -199,7 +216,7 @@ def reconcile_receipt(rec, changed, cwd, limits=None, *, candidates=(), unattrib
             artifact = next((path for path in paths if any(workspace.under(path, base) for base in bases)
                              and config.native_path(path).is_file()), None)
             state = ("missing" if artifact is None else "artifacts_unverified"
-                     if workspace.ws_key(artifact) in weak else "artifacts")
+                     if workspace.ws_key(artifact) in weak else "reported_artifacts")
         except (OSError, ValueError):
             state = "missing"
         out.setdefault(state, []).append(short(name, "item_chars", "artifacts"))
@@ -247,26 +264,47 @@ def _stderr_details(path, reply, policy, failed):
     return {"facts": facts} if facts else {}
 
 
+def delivery_verdict(status, rc, claimed=None, *, no_reply=False):
+    if status != "done" or rc not in (None, 0):
+        return "failed"
+    return claimed or ("no_reply" if no_reply else "done")
+
+
+def turn_artifacts(root, sid, tid, *, verified, candidates, unknown=()):
+    artifacts = {}
+    if candidates:
+        workspace.project_candidate_patch(root, sid, tid)
+        artifacts["candidate_patch"] = f"turns/{tid}/candidate.patch"
+    if verified or candidates or unknown:
+        workspace.project_verified_diff(root, sid, tid)
+        artifacts["diff_patch"] = f"turns/{tid}/diff.patch"
+    return artifacts
+
+
+def render_receipt(record):
+    return "\x60\x60\x60json\n" + json.dumps(record, ensure_ascii=False, indent=1) + "\n\x60\x60\x60"
+
+
 def receipt_close(hub_dir, session_id, turn, status, reply, *, rc=None, usage=None, ended=None, pin=None,
                   native=None, roots=()):
     """Choose the first valid channel, then replace worker claims with workspace evidence."""
     td = config.turn_dir(hub_dir, session_id, turn["id"])
     config.atomic_write(td / "raw_reply.txt", reply.encode("utf-8"))
     mode = turn.get("receipt_mode")
-    base = {"receipt_mode": mode, "harness": turn["harness"], "untrusted": True}
+    changed, candidates, unknown = turn_files(hub_dir, session_id, turn["id"], turn.get("cwd"))
+    artifacts = turn_artifacts(hub_dir, session_id, turn["id"], verified=changed, candidates=candidates, unknown=unknown)
+    base = {"receipt_mode": mode, "harness": turn["harness"], "untrusted": True, "artifacts": artifacts,
+            "claimed_receipt_status": None, "process_exit_code": rc,
+            "effective_delivery_status": delivery_verdict(status, rc)}
     if mode == "prose":
         return reply, base
     policy = receipt_policy(hub_dir)
-    changed, candidates, unknown = turn_files(hub_dir, session_id, turn["id"], turn.get("cwd"))
     started = turn.get("started_at")
     duration = (datetime.fromisoformat(ended) - datetime.fromisoformat(started)).total_seconds() if started and ended else None
-    details = {"files_changed": changed, "candidate_files": candidates,
+    details = {"files_changed": changed, "candidate_files": candidates, "artifacts": artifacts,
                "runtime": {"exit_code": rc, "duration_sec": duration, "input_tokens": (usage or {}).get("input"),
                            "output_tokens": (usage or {}).get("output"), "trigger_reason": turn.get("trigger_reason")}}
-    if candidates:
-        if not config.native_path(td / "candidate.patch").is_file():
-            workspace.project_candidate_patch(hub_dir, session_id, turn["id"])
-        details["candidate_patch"] = f"turns/{turn['id']}/candidate.patch"
+    details.update(artifacts)
     if unknown:
         details["files_unattributed"] = unknown
     _, schema, fallback = load_schema(hub_dir)
@@ -280,11 +318,20 @@ def receipt_close(hub_dir, session_id, turn, status, reply, *, rc=None, usage=No
         if reported is not None:
             checked = reconcile_receipt(reported, changed, turn.get("cwd"), policy.get("limits"),
                                         candidates=candidates, unattributed=unknown, out_dir=td / "out", roots=roots)
-            checked.update(details)
-            return "\x60\x60\x60json\n" + json.dumps(checked, ensure_ascii=False, indent=1) + "\n\x60\x60\x60", {
+            claimed = reported["status"]
+            effective = delivery_verdict(status, rc, claimed)
+            base.update(claimed_receipt_status=claimed, effective_delivery_status=effective)
+            checked.update(details, status=effective, claimed_receipt_status=claimed, process_exit_code=rc,
+                           effective_delivery_status=effective)
+            return render_receipt(checked), {
                 **base, "receipt": checked, "receipt_source": source}
-    details.update(_stderr_details(td / "stderr.log", reply if reason == "not_json" else "", policy, status != "done"))
-    if status != "done":
+    failed = base["effective_delivery_status"] == "failed"
+    details.update(_stderr_details(td / "stderr.log", reply if reason == "not_json" else "", policy, failed))
+    if not failed:
+        base["effective_delivery_status"] = "invalid_receipt"
+    details.update(claimed_receipt_status=None, process_exit_code=rc,
+                   effective_delivery_status=base["effective_delivery_status"])
+    if failed:
         return "", {**base, "receipt": {"status": "no_receipt", **details}}
     message = (policy.get("words", {}).get("invalid") or "Invalid receipt ({reason}). Raw reply at {raw}")
     return message.format(reason=reason, raw=f"turns/{turn['id']}/raw_reply.txt"), {
