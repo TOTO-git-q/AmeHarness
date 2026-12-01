@@ -66,7 +66,7 @@ export function accessOf(ad) {
  * lockHarness: only the seat's own harness is offered (a one-off run can change model / effort, not the vendor).
  * value = {harness, model, effort}; model / effort are '' when left to the harness's own default.
  */
-export function createModelPicker({ adapters = {}, harness = '', model = '', effort = '', onChange = null, compact = false, lockHarness = false } = {}) {
+export function createModelPicker({ adapters = {}, quotas = null, harness = '', model = '', effort = '', onChange = null, compact = false, lockHarness = false } = {}) {
   const ads = adapters || {};
   const V = { harness: harness || Object.keys(ads).find((k) => ads[k]?.available !== false) || '', model: model || '', effort: effort || '' };
   const vendorsEl = h('div.mp-vendors', { role: 'listbox' });
@@ -99,11 +99,26 @@ export function createModelPicker({ adapters = {}, harness = '', model = '', eff
     else if (V.effort && !offered.includes(V.effort)) V.effort = '';
   }
 
+  function vendorQuotaBadge(k, ad) {
+    if (!Array.isArray(quotas) || !quotas.length) return '';
+    const vName = String(ad?.vendor || '').toLowerCase();
+    const q = quotas.find((x) => {
+      const xv = String(x.vendor || '').toLowerCase();
+      if (vName && xv === vName) return true;
+      return (x.pools || []).some((p) => p.harness === k);
+    });
+    if (!q) return '';
+    if (q.status_state === 'unknown' || q.used_ratio == null) return '额度 —';
+    const rem = Math.max(0, Math.min(100, Math.round((1 - Number(q.used_ratio || 0)) * 100)));
+    return `余 ${rem}%`;
+  }
   function paintVendors() {
     fill(vendorsEl, harnessKeys().map((k) => {
       const ad = ads[k] || {};
       const main = ad.vendor || k;
-      const sub = ad.label && ad.label !== main ? ad.label : (main !== k ? k : '');
+      const subBase = ad.label && ad.label !== main ? ad.label : (main !== k ? k : '');
+      const qTxt = vendorQuotaBadge(k, ad);
+      const sub = [subBase, qTxt].filter(Boolean).join(' · ');
       const disabled = ad.available === false;
       const b = h('button.mp-vendor', { type: 'button', role: 'option', disabled, 'aria-selected': String(k === V.harness), dataset: { harness: k } },
         h('span.mp-v-name', disabled ? main + '（未安装）' : main), sub ? h('span.mp-v-sub', sub) : null);
@@ -193,7 +208,7 @@ export function createModelPicker({ adapters = {}, harness = '', model = '', eff
 
   searchIn.addEventListener('input', paintModels);
   searchIn.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter' || e.isComposing) return;
+    if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
     const q = searchIn.value.trim();
     if (!q) return;
     e.preventDefault();
@@ -214,9 +229,9 @@ export function createModelPicker({ adapters = {}, harness = '', model = '', eff
 const modelPopup = anchoredPopup();
 
 /** The picker in a small floating box under `anchor`, with 应用 / 取消. onApply(value) may return a promise. */
-export function openModelPickerPopover(anchor, { adapters, harness, model, effort, title = '切换模型', onApply } = {}) {
+export function openModelPickerPopover(anchor, { adapters, quotas = null, harness, model, effort, title = '切换模型', onApply } = {}) {
   if (modelPopup.toggleClose(anchor)) return;
-  const picker = createModelPicker({ adapters, harness, model, effort });
+  const picker = createModelPicker({ adapters, quotas, harness, model, effort });
   const applyBtn = h('button.ngo-btn.primary.mp-apply', { type: 'button' }, '应用');
   const cancelBtn = h('button.ngo-btn', { type: 'button' }, '取消');
   const pop = h('div.mp-pop.ngo-box.ngo-pop', { role: 'dialog' }, h('div.mp-pop-h', title), picker.el, h('div.mp-pop-btns', cancelBtn, applyBtn));
@@ -225,6 +240,7 @@ export function openModelPickerPopover(anchor, { adapters, harness, model, effor
   const W = pop.offsetWidth, H = pop.offsetHeight;
   pop.style.left = clamp(r.left, 6, window.innerWidth - W - 6) + 'px';
   pop.style.top = (r.bottom + H + 8 > window.innerHeight ? Math.max(40, r.top - H - 6) : r.bottom + 6) + 'px';
+  anchor?.classList.add('active');
   const close = modelPopup.track(anchor, pop);
   cancelBtn.onclick = close;
   applyBtn.onclick = async () => {

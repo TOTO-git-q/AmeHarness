@@ -56,7 +56,6 @@ async function boot() {
       h('div.ngo-box.ns-card',
         h('img', { src: '/ui/img/folderopen.png', width: 64, height: 64, alt: '' }),
         h('div.ns-title', '还没有协作会话'),
-        h('div.ns-text', '新建一个会话，选好工作区文件夹和主控 Agent，就可以开始协作。'),
         h('button.ngo-btn.primary.lg', { onclick: () => toggleWindow('newsession', () => ui.openWindow('newsession', emptyBox)) }, '+ 新建会话'),
         h('button.ngo-btn', { onclick: () => toggleWindow('sessions', () => ui.openWindow('sessions', emptyBox)) }, icon('folderopen', 16), '会话')));
     board.classList.add('empty');
@@ -107,7 +106,7 @@ async function boot() {
     const st = window.__HB_STAGE_READY;
     if (!st) return;
     readySet = true;
-    setTimeout(() => { ui.wires(); window.__HB_READY = { ...st, session: sid, caps: { ...store.api.caps } }; }, 250);
+    setTimeout(() => { ui.wires(); window.__HB_READY = { ...st, session: store.sid, caps: { ...store.api.caps } }; }, 250);
   }
 
   ui.layout = initLayout(board, [split1, split2], ui, store);
@@ -131,6 +130,14 @@ async function boot() {
   });
   store.on('targets', () => { ui.layout.sync(); titlebar.paint(store); });
   store.on('sessions', () => titlebar.paint(store));
+  store.on('approvals', () => titlebar.paint(store));
+  store.on('v2', () => titlebar.paint(store));
+  store.on('session-switched', () => {
+    document.body.classList.toggle('archived', store.archived);
+    ui.layout.sync();
+    titlebar.paint(store);
+    ui.wires();
+  });
   store.on('conn', (c) => document.body.classList.toggle('offline', !c));
   document.body.classList.toggle('archived', store.archived);
   store.on('state', () => document.body.classList.toggle('archived', store.archived));
@@ -162,7 +169,7 @@ function initLayout(board, splitters, ui, store) {
     || (store?.steps || []).some((s) => !s.baseline && (s.files || []).length > 0);
   const hasWorkers = () => (store?.seats || []).length > 1;
   const isCollapsed = () => (L.stagePref === 'closed' ? true : L.stagePref === 'open' ? false : !hasArtifacts());
-  const isTopoHidden = () => (hasWorkers() ? false : L.topoPref === 'open' ? false : L.topoPref === 'closed' ? true : isCollapsed());
+  const isTopoHidden = () => (hasWorkers() ? false : L.topoPref === 'open' ? false : true);
   const save = () => { try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(L)); } catch { /* private mode */ } };
   function apply() {
     const collapsed = isCollapsed();
@@ -189,8 +196,8 @@ function initLayout(board, splitters, ui, store) {
       const B = board.getBoundingClientRect();
       const mv = (ev) => {
         const x = ((ev.clientX - B.left) / B.width) * 100;
+        if (L.wide) L.wide = false;
         if (isCollapsed() || isTopoHidden()) L.chatC = clamp(Math.round(x * 10) / 10, 26, 74);
-        else if (L.wide) return;
         else if (k === 0) L.chat = clamp(Math.round(x * 10) / 10, 18, Math.min(52, 100 - L.topo - 22));
         else {
           const chatPx = document.getElementById('chat').getBoundingClientRect().width;
@@ -240,15 +247,19 @@ function buildTitlebar(ui) {
   const openN = h('i.tb-open.tb-open-n', { hidden: true });
   const pinsN = h('span.tb-count', { hidden: true });
   const ledgerBtn = h('button.tb-btn.tb-ledger', icon('bookmark', 16), h('span.tb-l', '共识'), pinsN, openN);
+  const apprN = h('span.tb-count.has-prop');
+  const apprBtn = h('button.tb-btn.tb-approvals', { hidden: true }, icon('bell', 16), h('span.tb-l', '待批'), apprN);
   const stopAll = h('button.tb-btn.tb-stop-all', { hidden: true }, h('i.sq'), h('span.tb-l', '全部停止'));
   const topoBtn = h('button.tb-btn.topo-toggle-btn', { hidden: true }, h('span.tb-l', '协作'));
-  const stageBtn = h('button.tb-btn.stage-toggle-btn', { hidden: true });
-  const right = h('div.tb-right', relayBtn, ledgerBtn, stopAll, topoBtn, stageBtn);
+  const stageCount = h('span.tb-count', { hidden: true });
+  const stageBtn = h('button.tb-btn.stage-toggle-btn', { hidden: true }, h('span.tb-l', '预览'), stageCount);
+  const right = h('div.tb-right', relayBtn, apprBtn, ledgerBtn, stopAll, topoBtn, stageBtn);
   const el = h('header#titlebar', sessBtn, h('div.tb-drag'), right);
   sessBtn.onclick = () => toggleWindow('sessions', () => ui.openWindow('sessions', sessBtn));
   ledgerBtn.onclick = () => toggleWindow('pins', () => ui.openWindow('pins', ledgerBtn));
+  apprBtn.onclick = () => toggleWindow('approvals', () => ui.openWindow('approvals', apprBtn));
   const paintWindows = () => {
-    for (const [btn, id] of [[sessBtn, 'sessions'], [ledgerBtn, 'pins']]) {
+    for (const [btn, id] of [[sessBtn, 'sessions'], [ledgerBtn, 'pins'], [apprBtn, 'approvals']]) {
       const active = !!findWin(id);
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', String(active));
@@ -283,7 +294,8 @@ function buildTitlebar(ui) {
     try { await store.api.patchSession({ auto: { ...auto, relay: relaySw.checked } }); await store.refreshState(); } catch (e) { toast(e.message, 'bad'); relaySw.checked = !!auto.relay; }
   };
   tip(relayBtn, () => { const a = ui.store?.topology?.auto || ui.store?.session?.auto; return a ? kv([['状态', a.relay ? '开：Agent 之间的回复自动接力' : '停：回复停在连线上等你放行'], ['最多跳数', a.max_hops ?? '—']], '自动') : null; });
-  const busy = (store) => (store?.state?.turns || []).some((t) => t.status === 'running' || t.status === 'queued') || [...(store?.live?.values?.() || [])].some((L) => L.status === 'running' || L.status === 'queued');
+  const BUSY_SET = new Set(['queued', 'starting', 'running', 'settling', 'waiting_workspace']);
+  const busy = (store) => (store?.state?.turns || []).some((t) => BUSY_SET.has(t.status)) || [...(store?.live?.values?.() || [])].some((L) => BUSY_SET.has(L.status));
   function paintStop(store) { stopAll.hidden = !store?.state || !!store.archived || !busy(store); }
   function paint(store) {
     const s = store?.session;
@@ -295,11 +307,12 @@ function buildTitlebar(ui) {
     relaySw.checked = !!auto?.relay;
     relaySw.disabled = !!store?.archived;
     relayBtn.classList.toggle('off', !!auto && !auto.relay);
+    const pendingAppr = (store?.approvals || []).filter((a) => !a.status || a.status === 'pending').length;
+    apprBtn.hidden = !store?.state || pendingAppr === 0;
+    apprN.textContent = String(pendingAppr);
     const pins = store?.state?.pins || [];
     const n = pins.filter((p) => p.state === 'active').length;
     ledgerBtn.hidden = !store?.state;
-    // the button only counts the consensus in force: proposals and open decisions are the lead's to settle, not a
-    // to-do for the person (their numbers are in the hover bubble)
     pinsN.hidden = !n;
     pinsN.textContent = String(n);
     pinsN.classList.toggle('has-prop', false);
@@ -318,7 +331,8 @@ function buildTitlebar(ui) {
       stageBtn.classList.toggle('collapsed', lay.collapsed);
       stageBtn.classList.toggle('active', !lay.collapsed);
       stageBtn.setAttribute('aria-pressed', String(!lay.collapsed));
-      fill(stageBtn, h('span.tb-l', '预览'), lay.collapsed && arts ? h('span.tb-count', String(arts)) : null);
+      stageCount.hidden = !(lay.collapsed && arts);
+      if (lay.collapsed && arts) stageCount.textContent = String(arts);
     }
   }
   return { el, paint, paintStop };

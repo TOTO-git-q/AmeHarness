@@ -11,7 +11,9 @@ let host = null;
 export function initWindows(el) {
   host = el;
   document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape' || e.defaultPrevented) return;
+    if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    const activeEl = document.activeElement;
+    if (activeEl && (activeEl.matches('input, textarea, select') || activeEl.isContentEditable) && !activeEl.closest('#windows, #inspector')) return;
     const insp = document.querySelector('#inspector.open');
     if (insp) { insp.dispatchEvent(new CustomEvent('hb-close')); e.preventDefault(); return; }
     const top = wins[wins.length - 1];
@@ -93,9 +95,14 @@ export function openWindow(o) {
   const own = (fn) => { if (typeof fn === 'function') disposers.push(fn); return fn; };
   w = { id: o.id, el, bodyEl, titleEl, x, y, close, own, dispose, setTitle: (t) => { titleEl.textContent = t; }, ...o.meta };
   let closed = false;
+  let ro = null;
+  let manualSizedOrMoved = false;
+  const setBoardDrag = (on) => document.getElementById('board')?.classList.toggle('win-dragging', on);
   function close() {
     if (closed) return;
     closed = true;
+    setBoardDrag(false);
+    if (ro) { ro.disconnect(); ro = null; }
     const i = wins.indexOf(w);
     if (i >= 0) wins.splice(i, 1);
     el.remove();
@@ -107,29 +114,61 @@ export function openWindow(o) {
   }
   closeBtn.onclick = (e) => { e.stopPropagation(); close(); };
   el.addEventListener('pointerdown', () => activate(w), true);
+  if (o.noClose) {
+    let suppressOriginClick = false;
+    const onOutside = (e) => {
+      if (closed || el.contains(e.target)) return;
+      if (o.origin && o.origin.contains(e.target)) {
+        suppressOriginClick = true;
+        setTimeout(() => { suppressOriginClick = false; }, 0);
+      }
+      close();
+    };
+    const onOriginClick = (e) => {
+      if (!suppressOriginClick) return;
+      suppressOriginClick = false;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+    };
+    document.addEventListener('pointerdown', onOutside, true);
+    o.origin?.addEventListener('click', onOriginClick, true);
+    own(() => {
+      document.removeEventListener('pointerdown', onOutside, true);
+      o.origin?.removeEventListener('click', onOriginClick, true);
+    });
+  }
   // drag by the title bar
   bar.addEventListener('pointerdown', (e) => {
     if (e.target.closest('.ngo-winbtn')) return;
-    const sx = e.clientX, sy = e.clientY, ox = w.x, oy = w.y;
+    e.preventDefault();
+    manualSizedOrMoved = true;
+    if (ro) { ro.disconnect(); ro = null; }
+    el.style.maxHeight = Math.max(window.innerHeight - 48, el.offsetHeight) + 'px';
+    const sx = e.clientX, sy = e.clientY, ox = w.x, oy = w.y, curW = el.offsetWidth || W;
+    setBoardDrag(true);
     bar.setPointerCapture(e.pointerId);
     const mv = (ev) => {
-      w.x = clamp(ox + ev.clientX - sx, -W + 80, window.innerWidth - 80);
+      w.x = clamp(ox + ev.clientX - sx, -curW + 80, window.innerWidth - 80);
       w.y = clamp(oy + ev.clientY - sy, 34, window.innerHeight - 40);
       el.style.left = w.x + 'px'; el.style.top = w.y + 'px';
     };
-    const up = () => { bar.removeEventListener('pointermove', mv); bar.removeEventListener('pointerup', up); };
-    bar.addEventListener('pointermove', mv); bar.addEventListener('pointerup', up);
+    const up = () => {
+      setBoardDrag(false);
+      bar.removeEventListener('pointermove', mv); bar.removeEventListener('pointerup', up); bar.removeEventListener('pointercancel', up);
+    };
+    bar.addEventListener('pointermove', mv); bar.addEventListener('pointerup', up); bar.addEventListener('pointercancel', up);
   });
-  // resize by the bottom-right corner (2026-11-30: a seat window opened low on the screen left its tabs no room and
-  // could not be made bigger); once resized the window keeps that size and its body scrolls inside it
+  // resize by the bottom-right corner
   const grip = h('div.hb-win-grip', { 'aria-hidden': 'true' });
   el.append(grip);
   grip.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     e.stopPropagation();
+    manualSizedOrMoved = true;
+    if (ro) { ro.disconnect(); ro = null; }
     const r = el.getBoundingClientRect(), sx = e.clientX, sy = e.clientY;
     el.classList.add('resized');
-    // on the whole page, not by pointer capture on the 12px grip: capture did not deliver the moves (2026-11-30)
+    setBoardDrag(true);
     const mv = (ev) => {
       el.style.maxWidth = 'none';
       el.style.maxHeight = 'none';
@@ -137,18 +176,26 @@ export function openWindow(o) {
       el.style.width = clamp(r.width + ev.clientX - sx, 280, window.innerWidth - r.left - 4) + 'px';
       el.style.height = clamp(r.height + ev.clientY - sy, 180, window.innerHeight - r.top - 4) + 'px';
     };
-    const up = () => { window.removeEventListener('pointermove', mv, true); window.removeEventListener('pointerup', up, true); };
+    const up = () => {
+      setBoardDrag(false);
+      window.removeEventListener('pointermove', mv, true); window.removeEventListener('pointerup', up, true); window.removeEventListener('pointercancel', up, true);
+    };
     window.addEventListener('pointermove', mv, true);
     window.addEventListener('pointerup', up, true);
+    window.addEventListener('pointercancel', up, true);
   });
   activate(w);
   pop(el, o.origin);
-  // a fit window that grows later (another tab, more rows) is nudged back inside the screen
-  if (o.fit) new ResizeObserver(() => {
-    const r = el.getBoundingClientRect();
-    if (r.bottom > window.innerHeight - 6) { w.y = Math.max(40, window.innerHeight - 6 - r.height); el.style.top = w.y + 'px'; }
-    if (r.right > window.innerWidth - 6) { w.x = Math.max(6, window.innerWidth - 6 - r.width); el.style.left = w.x + 'px'; }
-  }).observe(el);
+  // a fit window that grows later is nudged back inside the screen until manually dragged/resized
+  if (o.fit) {
+    ro = new ResizeObserver(() => {
+      if (closed || manualSizedOrMoved) return;
+      const r = el.getBoundingClientRect();
+      if (r.bottom > window.innerHeight - 6) { w.y = Math.max(40, window.innerHeight - 6 - r.height); el.style.top = w.y + 'px'; }
+      if (r.right > window.innerWidth - 6) { w.x = Math.max(6, window.innerWidth - 6 - r.width); el.style.left = w.x + 'px'; }
+    });
+    ro.observe(el);
+  }
   notifyWinChange();
   return w;
 }
@@ -189,50 +236,47 @@ function pop(el, origin) {
 }
 export function closeAll() { for (const w of wins.slice().reverse()) w.close(); }
 
-/** Keep an anchored popup's pointer dismissal and trigger click in sync. */
+/** Keep anchored popups globally coordinated across menus & model pickers (no 350ms swallow timer). */
+let sharedPopup = null;
+const closingAnchors = new WeakSet();
 export function anchoredPopup() {
-  let current = null;
-  const justClosed = new WeakMap();
   return {
     toggleClose(anchor) {
-      const suppressed = justClosed.delete(anchor);
-      const same = current?.anchor === anchor;
-      current?.close();
-      return suppressed || same;
+      const same = sharedPopup?.anchor === anchor;
+      const justClosed = closingAnchors.delete(anchor);
+      sharedPopup?.close();
+      return same || justClosed;
     },
     track(anchor, el) {
+      sharedPopup?.close();
+      let closed = false;
       const close = () => {
+        if (closed) return;
+        closed = true;
         el.remove();
+        anchor?.classList.remove('active');
+        if (anchor?.hasAttribute('aria-expanded')) anchor.setAttribute('aria-expanded', 'false');
         document.removeEventListener('pointerdown', off, true);
         document.removeEventListener('keydown', onKey, true);
-        if (current?.el === el) current = null;
+        if (sharedPopup?.el === el) sharedPopup = null;
       };
       const off = (e) => {
         if (el.contains(e.target)) return;
-        if (anchor.contains(e.target)) {
-          const gesture = new AbortController();
-          justClosed.set(anchor, gesture);
-          const clear = () => {
-            if (justClosed.get(anchor) === gesture) justClosed.delete(anchor);
-            gesture.abort();
-          };
-          const release = () => setTimeout(clear, 350);
-          const opts = { capture: true, once: true, signal: gesture.signal };
-          document.addEventListener('pointerdown', clear, opts);
-          document.addEventListener('pointercancel', clear, opts);
-          document.addEventListener('pointerup', release, opts);
+        if (anchor && anchor.contains(e.target)) {
+          closingAnchors.add(anchor);
+          setTimeout(() => closingAnchors.delete(anchor), 0);
         }
         close();
       };
       const onKey = (e) => {
-        if (e.key !== 'Escape' || e.isComposing) return;
+        if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
         e.preventDefault();
         e.stopPropagation();
         close();
       };
       document.addEventListener('pointerdown', off, true);
       document.addEventListener('keydown', onKey, true);
-      current = { anchor, el, close };
+      sharedPopup = { anchor, el, close };
       return close;
     },
   };
@@ -248,6 +292,7 @@ export function menu(anchor, items) {
   const mw = m.offsetWidth, mh = m.offsetHeight;
   m.style.left = clamp(r.right - mw, 6, window.innerWidth - mw - 6) + 'px';
   m.style.top = (r.bottom + mh + 6 > window.innerHeight ? r.top - mh - 6 : r.bottom + 6) + 'px';
+  anchor?.classList.add('active');
   const close = menuPopup.track(anchor, m);
 }
 
@@ -273,7 +318,7 @@ export function inlineNickname(name, save, onDone) {
     input.ondblclick = (ev) => ev.stopPropagation();
     input.onblur = () => finish(true);
     input.onkeydown = (ev) => {
-      if (ev.isComposing || (ev.key !== 'Enter' && ev.key !== 'Escape')) return;
+      if (ev.isComposing || ev.keyCode === 229 || (ev.key !== 'Enter' && ev.key !== 'Escape')) return;
       ev.preventDefault();
       ev.stopPropagation();
       finish(ev.key === 'Enter');

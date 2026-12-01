@@ -10,9 +10,11 @@ export const CELLS = 8;
 /** 0..1 context load: ctx_tokens against the seat's lease_policy cap, the window the CLI itself reported, or the
  *  adapter's ctx_window; else a log scale. */
 export function loadFrac(seat, adapters) {
-  const ctx = Number(seat?.metrics?.ctx_tokens || 0);
+  const raw = seat?.metrics?.ctx_tokens;
   const cap = capOf(seat, adapters);
-  if (!ctx) return { frac: 0, ctx, cap, scale: cap ? 'cap' : 'none' };
+  if (raw == null) return { frac: 0, ctx: null, cap, scale: 'unknown' };
+  const ctx = Number(raw);
+  if (!Number.isFinite(ctx) || ctx <= 0) return { frac: 0, ctx: 0, cap, scale: cap ? 'cap' : 'none' };
   if (cap > 0) return { frac: clamp(ctx / cap, 0, 1), ctx, cap, scale: 'cap' };
   return { frac: clamp(Math.log10(Math.max(ctx, 1000) / 1000) / 3, 0.04, 1), ctx, cap: null, scale: 'log' };
 }
@@ -45,8 +47,7 @@ export function cells(frac, n = CELLS) {
 export function thermo(temp, big = false) {
   if (temp.bucket === 'none') return null;
   const name = temp.bucket >= 3 ? 'snowflake' : 'flame';
-  // drawn on a 32px grid; at half size the snowflake breaks up, so it is shown at its own size (2x where big)
-  return h(`span.cache-ico.b${temp.bucket}`, icon(name, big ? 64 : 32));
+  return h(`span.cache-ico.b${temp.bucket}`, icon(name, big ? 64 : 16));
 }
 export const swatch = thermo;
 
@@ -85,9 +86,10 @@ export function meters(seat, adapters) {
   const el = h('span.meters', cells(L.frac), thermo(T));
   tip(el, () => {
     const m = seat.metrics || {};
+    const ctxText = L.ctx == null ? '统计中' : fmtNum(L.ctx);
     return kv([
-      ['上下文', fmtNum(L.ctx) + (L.cap ? ` / ${fmtNum(L.cap)}` : L.scale === 'log' ? '（对数刻度）' : '')],
-      ['缓存', `${seat.cache || '—'}${T.ttl ? ` · 距变冷 ${fmtDur(T.left ?? 0)} / ${fmtDur(T.ttl)}` : ''}`],
+      ['上下文', ctxText + (L.cap ? ` / ${fmtNum(L.cap)}` : L.scale === 'log' ? '（对数刻度）' : '')],
+      ['缓存', `${seat.cache || '—'}${T.ttl && T.left != null ? ` · 距变冷 ${fmtDur(T.left)} / ${fmtDur(T.ttl)}` : ''}`],
       ['命中', seat.cache_hit != null ? (seat.cache_hit * 100).toFixed(1) + '%' : '—'],
       ['input / cache_read / cache_write / output', [m.input, m.cache_read, m.cache_write, m.output].map(fmtNum).join(' / ')],
       ['last_active', fmtTime(m.last_active)],

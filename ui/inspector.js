@@ -35,7 +35,6 @@ export function initInspector(el, ui) {
       if (version === paintVersion) fill(pane, node);
     };
     el.classList.add('open');
-    el.classList.remove('ngo-open'); void el.offsetWidth; el.classList.add('ngo-open');
     paint(cur || tabs[0].k);
   }
   const pre = (text, cls = '') => h(`pre.in-pre${cls ? '.' + cls : ''}`, text == null || text === '' ? '—' : String(text));
@@ -56,8 +55,14 @@ export function initInspector(el, ui) {
     const usageTable = () => {
       const u = t.usage || {};
       const rows = Object.entries(u).filter(([, v]) => typeof v !== 'object');
+      const outcome = t.frozen_outcome || {};
       return h('table.in-table', h('tr', h('th', 'key'), h('th', 'value')), rows.map(([k, v]) => h('tr', h('td', k), h('td', typeof v === 'number' ? fmtNum(v) : String(v)))),
-        h('tr', h('td', 'started'), h('td', fmtTime(t.started))), h('tr', h('td', 'ended'), h('td', fmtTime(t.ended))), h('tr', h('td', 'status'), h('td', t.status)), h('tr', h('td', 'exit_code'), h('td', String(t.exit_code ?? '—'))));
+        h('tr', h('td', 'started'), h('td', fmtTime(t.started))), h('tr', h('td', 'ended'), h('td', fmtTime(t.ended))),
+        h('tr', h('td', 'status'), h('td', t.status)),
+        h('tr', h('td', 'delivery'), h('td', outcome.effective_delivery_status || t.delivery_status || '—')),
+        outcome.claimed_receipt_status ? h('tr', h('td', 'claimed_receipt'), h('td', String(outcome.claimed_receipt_status))) : null,
+        h('tr', h('td', 'exit_code'), h('td', String(t.exit_code ?? '—'))),
+        outcome.host_verified != null ? h('tr', h('td', 'host_verified'), h('td', String(outcome.host_verified))) : null);
     };
     show([seatLabel, `回合 ${tid}`, tab], [
       { k: 'prompt', label: 'prompt.md', render: async () => pre(await api.turnFile(tid, 'prompt.md')) },
@@ -65,7 +70,12 @@ export function initInspector(el, ui) {
       { k: 'usage', label: '用量', render: async () => usageTable() },
       { k: 'events', label: '事件流', render: async () => pre((await api.turnLive(tid)).map((e) => JSON.stringify(e)).join('\n')) },
       { k: 'raw', label: 'events.jsonl', render: async () => pre(await api.turnFile(tid, 'events.jsonl')) },
-      { k: 'diff', label: 'diff.patch', render: async () => diffPre(await api.turnFile(tid, 'diff.patch')) },
+      { k: 'diff', label: 'diff.patch', render: async () => {
+        const p = await api.turnPatch(tid);
+        if (!p) return pre('—');
+        const label = p.kind === 'candidate' ? '观测候选改动 (candidate.patch)' : '已核验改动 (diff.patch)';
+        return h('div', h('div.in-table', h('span.v2-badge', label)), diffPre(p.text));
+      } },
       { k: 'stderr', label: 'stderr', render: async () => pre(await api.turnFile(tid, 'stderr.log')) },
       { k: 'json', label: 'turn.json', render: async () => pre(JSON.stringify(t, null, 2)) },
     ], tab);

@@ -9,7 +9,7 @@
 // and only while we still hold the live child handle (a child that has exited is forgotten at once: its PID may
 // already belong to someone else).
 'use strict';
-const { app, BrowserWindow, Menu, shell, ipcMain, dialog, Tray, nativeImage } = require('electron');
+const { app, BrowserWindow, Menu, shell, ipcMain, dialog, Tray, nativeImage, screen } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -91,9 +91,23 @@ const running = (child) => !!child && child.exitCode === null && child.signalCod
 function own(child, name) { const rec = { pid: child.pid, name, child }; owned.push(rec); return rec; }
 function disown(rec) { const i = owned.indexOf(rec); if (i >= 0) owned.splice(i, 1); }
 function killChild(child) { if (running(child)) killPid(child.pid); }
-function killOwned() { while (owned.length) { const rec = owned.pop(); if (rec.child.exitCode === null && rec.child.signalCode === null) killPid(rec.pid); } }
+function killOwned() {
+  while (owned.length) {
+    const rec = owned.pop();
+    if (rec.child.exitCode === null && rec.child.signalCode === null) killPid(rec.pid);
+    try { rec.closeLog?.(); } catch {}
+  }
+}
 function hubDir(env = process.env) {
   if (env.HARNESS_HUB_DIR) return env.HARNESS_HUB_DIR;
+  try {
+    const pointer = env.HARNESS_HUB_POINTER || (process.platform === 'win32' && env.APPDATA ? path.join(env.APPDATA, 'HarnessBoard', 'hub.json') : null);
+    if (pointer) {
+      const val = JSON.parse(fs.readFileSync(path.resolve(ROOT, pointer), 'utf8'));
+      const sel = val && typeof val === 'object' ? (val.hub_dir || val.hubDir) : val;
+      if (typeof sel === 'string' && sel.trim() && fs.existsSync(path.parse(path.resolve(sel.trim())).root)) return sel.trim();
+    }
+  } catch {}
   try {
     const config = env.HARNESS_HUB_LOCATION || path.join(ROOT, 'hub_location.json');
     const cfg = JSON.parse(fs.readFileSync(path.resolve(ROOT, config), 'utf8'));
@@ -103,25 +117,46 @@ function hubDir(env = process.env) {
   return path.join(os.homedir(), '.gemini', 'harness_hub');
 }
 
-function getJson(url, timeout = 1500) {
+function normHubKey(p) {
+  if (!p) return '';
+  const resolved = path.resolve(String(p)).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+function reqJson(method, url, body = null, timeout = 2000, extraHeaders = {}) {
   return new Promise((resolve) => {
-    const req = http.get(url, { timeout }, (res) => {
-      let body = '';
+    const data = body == null ? null : Buffer.from(JSON.stringify(body), 'utf8');
+    const headers = { ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}) };
+    if (data) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = data.length;
+    }
+    const req = http.request(url, {
+      method,
+      timeout,
+      headers,
+    }, (res) => {
+      let out = '';
       res.setEncoding('utf8');
-      res.on('data', (c) => { body += c; });
-      res.on('end', () => { try { resolve({ status: res.statusCode, json: JSON.parse(body) }); } catch { resolve({ status: res.statusCode, json: null }); } });
+      res.on('data', (c) => { out += c; });
+      res.on('end', () => { try { resolve({ status: res.statusCode, json: JSON.parse(out) }); } catch { resolve({ status: res.statusCode, json: null }); } });
     });
     req.on('timeout', () => { req.destroy(); resolve(null); });
     req.on('error', () => resolve(null));
+    if (data) req.write(data);
+    req.end();
   });
 }
+function getJson(url, timeout = 1500) { return reqJson('GET', url, null, timeout); }
 async function findLiveFacade() {
   try {
-    const info = JSON.parse(fs.readFileSync(path.join(hubDir(), 'server.json'), 'utf8'));
+    const targetHub = hubDir();
+    const info = JSON.parse(fs.readFileSync(path.join(targetHub, 'server.json'), 'utf8'));
     const url = info.url || (info.port ? `http://127.0.0.1:${info.port}` : null);
     if (!url) return null;
     const r = await getJson(`${url}/api/health`);
-    return r && r.status === 200 ? url : null;
+    if (!r || r.status !== 200 || !r.json || !r.json.ok) return null;
+    if (r.json.hub && normHubKey(r.json.hub) !== normHubKey(targetHub)) return null;
+    return url;
   } catch { return null; }
 }
 function spawnKernel({ env = process.env, port = 0, log } = {}) {
@@ -129,11 +164,13 @@ function spawnKernel({ env = process.env, port = 0, log } = {}) {
     const child = spawn(PY, ['board.py', 'serve', '--port', String(port)], { cwd: ROOT, env: { ...env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const rec = own(child, 'kernel');
     const logStream = log ? fs.createWriteStream(log, { flags: 'a' }) : null;
+    const closeLog = () => { if (logStream && !logStream.destroyed) logStream.end(); };
+    rec.closeLog = closeLog;
     let buf = '', done = false;
     const timer = setTimeout(() => { if (!done) { done = true; reject(new Error('kernel printed no start JSON within 20s')); } }, 20000);
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
-      if (logStream) logStream.write(chunk);
+      if (logStream && !logStream.destroyed) logStream.write(chunk);
       if (done) return;
       buf += chunk;
       const nl = buf.indexOf('\n');
@@ -144,9 +181,9 @@ function spawnKernel({ env = process.env, port = 0, log } = {}) {
       catch { reject(new Error(`kernel first line is not the start JSON: ${line.slice(0, 200)}`)); }
     });
     child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (c) => { if (logStream) logStream.write(c); });
-    child.on('exit', (code) => { disown(rec); if (!done) { done = true; clearTimeout(timer); reject(new Error(`kernel exited with ${code}`)); } });
-    child.on('error', (e) => { if (child.pid === undefined) disown(rec); if (!done) { done = true; clearTimeout(timer); reject(e); } });
+    child.stderr.on('data', (c) => { if (logStream && !logStream.destroyed) logStream.write(c); });
+    child.on('exit', (code) => { closeLog(); disown(rec); if (!done) { done = true; clearTimeout(timer); reject(new Error(`kernel exited with ${code}`)); } });
+    child.on('error', (e) => { closeLog(); if (child.pid === undefined) disown(rec); if (!done) { done = true; clearTimeout(timer); reject(e); } });
   });
 }
 function runSeed(scene, env, url) {
@@ -169,19 +206,33 @@ function runSeed(scene, env, url) {
     child.on('error', reject);
   });
 }
-/** Stop every running/queued turn in a scratch hub through the kernel's own exact-PID stop. */
-function stopTurns(hub, env) {
-  const sdir = path.join(hub, 'sessions');
+/** Stop every running/queued turn in a scratch hub through the v2 kernel's exact-PID stop. */
+async function stopTurns(hub, env, baseUrl = null) {
   let n = 0;
-  for (const sid of fs.existsSync(sdir) ? fs.readdirSync(sdir) : []) {
-    const tdir = path.join(sdir, sid, 'turns');
-    for (const tid of fs.existsSync(tdir) ? fs.readdirSync(tdir) : []) {
-      let t = null;
-      try { t = JSON.parse(fs.readFileSync(path.join(tdir, tid, 'turn.json'), 'utf8')); } catch { continue; }
-      if (t && (t.status === 'running' || t.status === 'queued')) {
-        spawnSync(PY, ['board.py', 'stop', '-s', sid, '--turn', tid], { cwd: ROOT, env, stdio: 'ignore', windowsHide: true, timeout: 20000 });
-        n++;
-      }
+  let sids = [];
+  let token = '';
+  try { token = fs.readFileSync(path.join(hub, '.hb_token'), 'utf8').trim(); } catch {}
+  const headers = token ? { 'X-HB-Token': token } : {};
+  if (baseUrl) {
+    const sr = await getJson(`${baseUrl}/api/sessions`, 2500);
+    sids = ((sr && sr.json && sr.json.sessions) || []).map((s) => s.id).filter(Boolean);
+    let httpOk = sids.length > 0;
+    for (const sid of sids) {
+      const r = await reqJson('POST', `${baseUrl}/api/sessions/${encodeURIComponent(sid)}/stop`, { clear_queues: true }, 5000, headers);
+      if (r && r.status === 200 && r.json && Array.isArray(r.json.stopped)) n += r.json.stopped.length;
+      else httpOk = false;
+    }
+    if (httpOk) return n;
+    n = 0;
+  }
+  const listRes = spawnSync(PY, ['board.py', 'sessions'], { cwd: ROOT, env, encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  if (listRes.status === 0 && listRes.stdout) {
+    try { sids = (JSON.parse(listRes.stdout).sessions || []).map((s) => s.id).filter(Boolean); } catch {}
+  }
+  for (const sid of sids) {
+    const st = spawnSync(PY, ['board.py', 'stop', '-s', sid, '--all', '--clear-queues'], { cwd: ROOT, env, encoding: 'utf8', windowsHide: true, timeout: 20000 });
+    if (st.status === 0 && st.stdout) {
+      try { const j = JSON.parse(st.stdout); n += Array.isArray(j.stopped) ? j.stopped.length : 1; } catch {}
     }
   }
   return n;
@@ -190,9 +241,30 @@ function stopTurns(hub, env) {
 /* ---------------------------------------------------------------- window */
 // Told to the preload (never to page content): an automated run may expose its test hooks to the drive scripts.
 const SHELL_FLAGS = HEADLESS ? ['--hb-headless'] : [];
-function makeWindow({ width, height, show }) {
+function clampBounds(saved, defW, defH) {
+  const b = saved && typeof saved === 'object' ? saved : {};
+  let w = Number.isFinite(b.width) ? Math.max(820, Math.round(b.width)) : defW;
+  let h = Number.isFinite(b.height) ? Math.max(560, Math.round(b.height)) : defH;
+  const hasPos = Number.isFinite(b.x) && Number.isFinite(b.y);
+  const probe = hasPos ? { x: Math.round(b.x), y: Math.round(b.y), width: w, height: h } : { x: 0, y: 0, width: w, height: h };
+  try {
+    const area = (hasPos ? screen.getDisplayMatching(probe) : screen.getPrimaryDisplay()).workArea;
+    w = Math.min(w, area.width);
+    h = Math.min(h, area.height);
+    if (hasPos) {
+      const x = Math.max(area.x, Math.min(Math.round(b.x), area.x + area.width - w));
+      const y = Math.max(area.y, Math.min(Math.round(b.y), area.y + area.height - h));
+      return { x, y, width: w, height: h, maximized: !!b.maximized };
+    }
+  } catch {}
+  return { width: w, height: h, maximized: !!b.maximized };
+}
+function makeWindow({ width, height, show, persist = false }) {
+  const box = persist ? clampBounds(prefs().bounds, width, height) : { width, height, maximized: false };
   const win = new BrowserWindow({
-    width, height, useContentSize: true, show,
+    width: box.width, height: box.height,
+    ...(box.x != null ? { x: box.x, y: box.y } : {}),
+    useContentSize: true, show,
     backgroundColor: '#fff8ff',
     title: 'Harness',
     icon: ICON,
@@ -202,8 +274,22 @@ function makeWindow({ width, height, show }) {
     autoHideMenuBar: true,
     webPreferences: { backgroundThrottling: false, contextIsolation: true, nodeIntegration: false, spellcheck: false, preload: path.join(__dirname, 'preload.js'), additionalArguments: SHELL_FLAGS },
   });
-  win.on('page-title-updated', (e) => e.preventDefault());
   win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+  if (persist) {
+    let saveTimer = null;
+    const writeBounds = () => {
+      if (win.isDestroyed()) return;
+      const max = win.isMaximized();
+      const b = max ? (prefs().bounds || win.getNormalBounds()) : win.getBounds();
+      savePrefs({ bounds: { x: b.x, y: b.y, width: b.width, height: b.height, maximized: max } });
+    };
+    const scheduleSave = () => { clearTimeout(saveTimer); saveTimer = setTimeout(writeBounds, 250); };
+    win.on('move', scheduleSave);
+    win.on('resize', scheduleSave);
+    win.on('maximize', scheduleSave);
+    win.on('unmaximize', scheduleSave);
+    if (box.maximized) win.once('ready-to-show', () => { if (!win.isDestroyed()) win.maximize(); });
+  }
   return win;
 }
 // Shell capabilities belong to the top-level workbench document only: a call arriving from any sub-frame (a lens, or
@@ -272,7 +358,7 @@ function startTray(win) {
 /* ---------------------------------------------------------------- interactive */
 async function interactive() {
   Menu.setApplicationMenu(null);
-  const win = makeWindow({ width: 1680, height: 1000, show: false });
+  const win = makeWindow({ width: 1680, height: 1000, show: false, persist: !args.probe });
   // Show the window as soon as it has something to show. Waiting on 'ready-to-show' alone left the app running with
   // its window hidden for good (seen 2026-11-29, packaged and from source alike), so the first finished or failed
   // load shows it too, and a timer is the last resort.
@@ -378,7 +464,7 @@ async function headless() {
   if (out && !args.batch) fs.mkdirSync(path.dirname(out), { recursive: true });
   const errors = [];
   const report = { scene: args.shot || 'selftest', out, ok: false };
-  let tmpHub = null, env = process.env;
+  let tmpHub = null, env = process.env, win = null;
   try {
     let url;
     const scene = args.shot || 'orchestra';
@@ -399,7 +485,7 @@ async function headless() {
       report.hub = tmpHub;
     }
     report.url = url;
-    const win = makeWindow({ width: w || 1680, height: hgt || 1000, show: !!args.show });
+    win = makeWindow({ width: w || 1680, height: hgt || 1000, show: !!args.show });
     const wc = win.webContents;
     wc.on('console-message', (_e, level, message, line, sourceId) => {
       if (level >= 3) errors.push(`console.error: ${message} (${String(sourceId).replace(/^https?:\/\/[^/]+/, '')}:${line})`);
@@ -494,9 +580,11 @@ async function headless() {
   } catch (e) {
     errors.push(String(e && e.stack || e));
   } finally {
-    if (tmpHub) { report.stopped = stopTurns(tmpHub, env); }
+    if (win && !win.isDestroyed()) { try { win.destroy(); } catch {} }
+    if (tmpHub) { report.stopped = await stopTurns(tmpHub, env, report.kernel); }
     killOwned();
     if (tmpHub && !args.keep) {
+      await sleep(200);
       for (let i = 0; i < 10; i++) {
         try { fs.rmSync(tmpHub, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
         if (!fs.existsSync(tmpHub)) break;

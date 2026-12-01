@@ -80,11 +80,16 @@ export function initWires(board, store, ui) {
       s('polygon', { points: `${x},${y - k + 1} ${x + k - 1},${y} ${x},${y + k - 1} ${x - k + 1},${y}`, fill: color, opacity: op }));
   }
 
+  const heldNodes = new Map();
+  const seenHeld = new Set();
+  function clearHeld() {
+    for (const [hk, node] of heldNodes) { node.k.remove(); heldNodes.delete(hk); }
+  }
   function draw() {
     const B = board.getBoundingClientRect();
     svg.setAttribute('width', B.width); svg.setAttribute('height', B.height);
     svg.setAttribute('viewBox', `0 0 ${B.width} ${B.height}`);
-    fill(layer);
+    seenHeld.clear();
     const ink = cssVar('--ngo-ink-purple');
     const amber = cssVar('--ngo-amber');
     const green = cssVar('--ngo-ok');
@@ -92,7 +97,7 @@ export function initWires(board, store, ui) {
     const topoCol = document.getElementById('topo');
     const headEl = document.getElementById('root-node');
     const tv = ui.topo?.scroll;
-    if (!topoCol || !headEl || !tv || board.classList.contains('solo-chat') || board.classList.contains('topo-hidden') || !topoCol.offsetWidth) { fill(svg); return; }
+    if (!topoCol || !headEl || !tv || board.classList.contains('solo-chat') || board.classList.contains('topo-hidden') || !topoCol.offsetWidth) { fill(svg); clearHeld(); return; }
     const topo = rel(topoCol), head = rel(headEl), view = rel(tv);
     // a folded stage has no artefact rail on show: no lines run into it
     const folded = board.classList.contains('stage-collapsed');
@@ -312,20 +317,34 @@ export function initWires(board, store, ui) {
         arrow(gArt, c.x - 1, c.cy, 'r', pink, { size: 6 });
       }
     }
+    for (const [hk, node] of heldNodes) {
+      if (!seenHeld.has(hk)) { node.k.remove(); heldNodes.delete(hk); }
+    }
   }
 
   /** A relay parked on this line: the stopped block itself is the "continue" key. */
   function heldKey(e, x, y) {
-    const k = h('button.held-key', { style: { left: x - 9 + 'px', top: y - 9 + 'px', '--seat': seatHex(e.from) }, dataset: { from: e.from, to: e.to } }, h('span.tri'));
-    tip(k, () => kv([['run', e.to], ['reply', e.seq != null ? '#' + e.seq : '—'], ['turn', e.turn || '—']], '继续'));
-    k.onclick = async (ev) => {
-      ev.stopPropagation();
-      if (store.archived) return;
-      k.disabled = true;
-      try { await store.api.run(e.to, { trigger: e.seq }); await store.refreshState(); }
-      catch (err) { toast(err.message, 'bad'); k.disabled = false; }
-    };
-    layer.append(k);
+    const key = `${e.from}|${e.to}|${e.seq ?? ''}`;
+    seenHeld.add(key);
+    let rec = heldNodes.get(key);
+    if (!rec) {
+      const k = h('button.held-key', { dataset: { from: e.from, to: e.to } }, h('span.tri'));
+      rec = { k, edge: e };
+      tip(k, () => kv([['run', rec.edge.to], ['reply', rec.edge.seq != null ? '#' + rec.edge.seq : '—'], ['turn', rec.edge.turn || '—']], '继续'));
+      k.onclick = async (ev) => {
+        ev.stopPropagation();
+        if (store.archived || k.disabled) return;
+        k.disabled = true;
+        try { await store.api.run(rec.edge.to, { trigger: rec.edge.seq }); await store.refreshState(); }
+        catch (err) { toast(err.message, 'bad'); k.disabled = false; }
+      };
+      layer.append(k);
+      heldNodes.set(key, rec);
+    }
+    rec.edge = e;
+    rec.k.style.left = x - 9 + 'px';
+    rec.k.style.top = y - 9 + 'px';
+    rec.k.style.setProperty('--seat', seatHex(e.from));
   }
 
   new ResizeObserver(() => ui.wires()).observe(board);
