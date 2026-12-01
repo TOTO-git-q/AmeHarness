@@ -705,10 +705,11 @@ def start_turn(sid, seat, *, text=None, model=None, effort=None, fresh=False, re
             store._record_delivery(db, sid, delivery_id, admission["turn"]["project_id"],
                                    admission["turn"]["attempt_id"], "admitted", admission, turn_id=tid)
         else:
+            hop = options.pop("hop", (caller.get("hop") or 0) + 1 if caller.get("id") else 0)
             admission = store.admit_turn(hub(), sid, seat, text=text, model=model, effort=effort, fresh=fresh, refs=refs,
                                          timeout_sec=timeout, re_seq=trigger if trigger is not None else re_,
                                          from_seat=row["from_seat"] if trigger is not None else _caller(sid),
-                                         parent_turn=caller.get("id"), allow_prose=allow_prose,
+                                         parent_turn=caller.get("id"), hop=hop, allow_prose=allow_prose,
                                          delivery_id=delivery_id, conn=db, **options)
     if admission.get("turn"):
         tid = admission["turn"]["id"]

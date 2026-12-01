@@ -733,3 +733,35 @@ def test_browser_http_dispatch(board, monkeypatch):
         assert sent["result"] == {"binding_id": "tab", "kind": "text", "human": True, "text": "test"}
         assert not api("POST", prefix + "/takeover/end", {"binding_id": "tab"})["binding"]["takeover_active"]
         assert api("POST", prefix + "/stop", {"instance_id": "owned"})["stopped"]
+
+
+def test_start_turn_propagates_hop_and_clears_held_edge(board, monkeypatch):
+    root, tree = board
+    facade.create_session(cwd=tree, sid="hop-test")
+    for seat_id in ("lead", "worker", "reviewer"):
+        facade.add_seat("hop-test", {"id": seat_id, "harness": "test"})
+    lead_turn = store.admit_turn(root, "hop-test", "lead", text="go")["turn"]
+    monkeypatch.setenv("HARNESS_BOARD_SESSION", "hop-test")
+    monkeypatch.setenv("HARNESS_BOARD_SEAT", "lead")
+    monkeypatch.setenv("HARNESS_BOARD_TURN", lead_turn["id"])
+    child = facade.start_turn("hop-test", "worker", text="sub-task", detach=True)
+    assert child["parent_turn"] == lead_turn["id"] and child["hop"] == 1
+    monkeypatch.setenv("HARNESS_BOARD_SEAT", "worker")
+    monkeypatch.setenv("HARNESS_BOARD_TURN", child["id"])
+    grandchild = facade.start_turn("hop-test", "reviewer", text="nested", detach=True)
+    assert grandchild["parent_turn"] == child["id"] and grandchild["hop"] == 2
+    reply = store.append_entry(root, "hop-test", kind="msg", from_seat="worker", to=["reviewer"], text="done")
+    with store.write_transaction(root) as db:
+        db.execute("UPDATE turns SET reply_seq=?,reply_to_json=?,signals_json=? WHERE session_id=? AND id=?",
+                   (reply["seq"], json.dumps(["reviewer"]), json.dumps(["relay_paused:max_hops"]), "hop-test", child["id"]))
+    held_edges = [e for e in store.topology(root, "hop-test")["edges"]
+                  if e["kind"] == "reply" and e["from"] == "worker" and e["to"] == "reviewer"]
+    assert held_edges and held_edges[0]["held"] is True
+    facade.stop("hop-test", seat="reviewer", tid=grandchild["id"])
+    with store.write_transaction(root) as db:
+        db.execute("UPDATE seats SET running_turn=NULL WHERE session_id=? AND id='reviewer'", ("hop-test",))
+    store.admit_turn(root, "hop-test", "reviewer", re_seq=reply["seq"], from_seat="worker")
+    cleared_edges = [e for e in store.topology(root, "hop-test")["edges"]
+                     if e["kind"] == "reply" and e["from"] == "worker" and e["to"] == "reviewer"]
+    assert cleared_edges and cleared_edges[0]["held"] is False
+    facade.stop_all("hop-test", clear_queues=True)

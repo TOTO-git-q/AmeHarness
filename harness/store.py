@@ -1329,6 +1329,15 @@ def topology(hub_dir=None, session_id=None, *, conn=None):
     inflight = set(state["inflight_turns"])
     edges, nodes, artifacts, tasks = {}, [], {}, {}
     by_turn = {t["id"]: t for t in turns}
+    consumed = set()
+    for seat in state["seats"]:
+        for queued in seat["queue"]:
+            consumed.add((seat["id"], queued["seq"]))
+    for turn in turns:
+        if turn["trigger"] is not None:
+            consumed.add((turn["seat"], turn["trigger"]))
+        for seq in turn["drained"] or []:
+            consumed.add((turn["seat"], seq))
 
     def edge(kind, sender, receiver, seq=None, tid=None, ts=None, live=False, held=False):
         item = edges.setdefault((kind, sender, receiver), {"kind": kind, "from": sender, "to": receiver,
@@ -1364,9 +1373,10 @@ def topology(hub_dir=None, session_id=None, *, conn=None):
             edge("dispatch", turn["trigger_from"] or HUMAN, sid, turn["trigger"], tid,
                  turn["started"] or entries.get(turn["trigger"], {}).get("ts"), tid in inflight)
         if turn["reply_seq"]:
-            held = any(signal == "relay_held" or str(signal).startswith("relay_paused")
-                       for signal in turn["signals"] or [])
+            paused = any(signal == "relay_held" or str(signal).startswith("relay_paused")
+                         for signal in turn["signals"] or [])
             for recipient in turn["reply_to"] or [turn["trigger_from"] or HUMAN]:
+                held = paused and recipient != HUMAN and (recipient, turn["reply_seq"]) not in consumed
                 edge("reply", sid, recipient, turn["reply_seq"], tid, turn["ended"], held=held)
 
     for file in files:
