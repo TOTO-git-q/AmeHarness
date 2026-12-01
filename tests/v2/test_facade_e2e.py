@@ -1,10 +1,11 @@
 """Exercise the public Windows CLI and loopback HTTP against the SQLite board."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import http.client
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,8 @@ from uuid import uuid4
 import pytest
 
 import hub_server
-from harness import config, store
+from harness import browser, config, engine, facade, store, worktrees
+from harness.contracts import BoardError, HUMAN
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,12 +28,13 @@ BOARD = [sys.executable, "-B", str(ROOT / "board.py")]
 @pytest.fixture
 def board(monkeypatch):
     base = Path(tempfile.gettempdir()).resolve()
-    directory = base / f"facade-{uuid4().hex[:10]}"
+    directory = base / f"k{uuid4().hex[:8]}"
     directory.mkdir()
-    root, tree = directory / "hub", directory / "tree"
+    root, tree = directory / "h", directory / "w"
     root.mkdir()
     tree.mkdir()
     monkeypatch.setenv("HARNESS_HUB_DIR", str(root))
+    monkeypatch.setenv("HARNESS_HUB_POINTER", str(directory / "pointer.json"))
     for variable in ("HARNESS_BOARD_SESSION", "HARNESS_BOARD_SEAT", "HARNESS_BOARD_TURN"):
         monkeypatch.delenv(variable, raising=False)
     actor = directory / "actor.py"
@@ -54,6 +57,11 @@ if token:
     (out / "rpc.txt").write_text(names[0], encoding="utf-8")
 if "hold until stopped" in prompt:
     time.sleep(30)
+for marker, status, code in (("k2-false-success", "done", 17), ("k2-blocked-receipt", "blocked", 0)):
+    if marker in prompt:
+        print(json.dumps({"status": status, "completed": [], "artifacts": [], "metrics": [],
+                          "commands": [], "blocker": "fixture blocker" if status == "blocked" else ""}))
+        sys.exit(code)
 print("actor finished")
 """, encoding="utf-8")
     definition = {"exe": [[sys.executable, str(actor)]], "new": ["test", "{mcp_args}"], "parser": "text",
@@ -67,13 +75,19 @@ print("actor finished")
         yield root, tree
     finally:
         if directory.resolve() == directory and directory.parent == base:
-            shutil.rmtree(config.native_path(directory, force=True))
+            def remove_readonly(func, path, error):
+                if os.name != "nt" or not isinstance(error, PermissionError) or not os.path.isfile(path):
+                    raise error
+                os.chmod(path, stat.S_IWRITE)
+                func(path)
+
+            shutil.rmtree(config.native_path(directory, force=True), onexc=remove_readonly)
 
 
-def cli(*args, launcher=None, env=None, stdin=None):
+def cli(*args, launcher=None, env=None, stdin=None, exit_code=0):
     child = subprocess.run([*(launcher or BOARD), *map(str, args)], cwd=ROOT, input=stdin,
                            env=env, capture_output=True, text=True, encoding="utf-8", timeout=25)
-    assert child.returncode == 0, (args, child.stdout, child.stderr)
+    assert child.returncode == exit_code, (args, child.stdout, child.stderr)
     return json.loads(child.stdout)
 
 
@@ -136,6 +150,163 @@ def test_legacy_and_v2_cli(board):
     assert cli("archive", *session)["session"]["status"] == "archived"
     assert cli("unarchive", *session)["session"]["status"] == "active"
     assert cli("delete", "--confirm", sid, *session)["deleted"] == sid
+
+
+@pytest.mark.parametrize(("marker", "claimed", "rc", "effective"), [
+    ("k2-false-success", "done", 17, "failed"),
+    ("k2-blocked-receipt", "blocked", 0, "blocked"),
+])
+def test_wait_cli_requires_successful_process_and_delivery(board, marker, claimed, rc, effective):
+    root, tree = board
+    facade.create_session(cwd=tree, sid="verdict")
+    args = ["-s", "verdict"]
+    cli("seat", "worker", "--harness", "test", "--receipt", "json", *args)
+    project = cli("project", "create", "--id", "work", "--goal", "Verify delivery", *args)["project"]
+    result = cli("run", "--seat", "worker", "--wait", "--project-id", project["id"], "--attempt-id", "try-1",
+                 "--text", marker, *args, exit_code=1)
+    assert result["ok"] is False
+    assert result["claimed_receipt_status"] == claimed
+    assert result["process_exit_code"] == rc
+    assert result["effective_delivery_status"] == effective
+    assert result["turn"]["project_id"] == project["id"] and result["turn"]["attempt_id"] == "try-1"
+    wake = cli("wake", "--seat", "worker", "--in", "1h", "--project-id", project["id"], "--attempt-id",
+               "try-2", "--text", "continue", *args)["wake"]
+    assert (wake["project_id"], wake["attempt_id"]) == (project["id"], "try-2")
+
+
+@pytest.fixture
+def attached_worktree(board):
+    root, tree = board
+
+    def git(*args, cwd=tree):
+        return subprocess.check_output(["git", "-c", "core.longpaths=true", *args], cwd=cwd,
+                                       stderr=subprocess.STDOUT, encoding="utf-8").strip()
+
+    git("init", "-q")
+    (tree / "input.txt").write_text("original", encoding="utf-8")
+    git("add", "input.txt")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "baseline")
+    facade.create_session(cwd=tree, sid="git")
+    assert cli("seat", "worker", "--harness", "test", "--no-worktree", "-s", "git")["seat"]["worktree"] is False
+    seat = cli("seat", "worker", "--worktree", "-s", "git")["seat"]
+    path = Path(worktrees.prepare(root, "git", seat, tree))
+    return root, tree, path, git
+
+
+def test_seat_delete_retains_dirty_worktree_and_failed_cleanup(attached_worktree, monkeypatch):
+    root, tree, path, git = attached_worktree
+    (path / "input.txt").write_text("dirty", encoding="utf-8")
+    denied = cli("seat", "worker", "--delete", "-s", "git", exit_code=2)
+    assert denied["dirty"] and Path(denied["worktree"]) == path
+    assert path.is_dir() and facade.get_seat("git", "worker")["id"] == "worker"
+    perform = worktrees._git
+
+    def fail_branch(cwd, *args, **kwargs):
+        if args[:2] == ("branch", "-D"):
+            raise BoardError("branch deletion failed", 409)
+        return perform(cwd, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worktrees, "_git", fail_branch)
+        with pytest.raises(BoardError, match="branch deletion failed"):
+            facade.delete_seat("git", "worker", force=True)
+    assert not path.exists()
+    assert facade.get_seat("git", "worker")["worktree_branch"] == "hb/git/worker"
+    assert git("branch", "--list", "hb/git/worker")
+    assert cli("seat", "worker", "--delete", "--force", "-s", "git")["deleted"] == "worker"
+    assert git("branch", "--list", "hb/git/worker") == ""
+    assert cli("seat", "-s", "git")["seats"] == []
+
+
+def test_hub_migration_rejects_ahead_worktree_before_copy(attached_worktree, monkeypatch):
+    old, _, path, git = attached_worktree
+    dst = old.parent / "moved"
+    pointer = Path(os.environ["HARNESS_HUB_POINTER"])
+    pointer.write_text(json.dumps({"hub_dir": str(old)}), encoding="utf-8")
+    monkeypatch.delenv("HARNESS_HUB_DIR")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm",
+        "ahead", cwd=path)
+    result = cli("hub", "--set", dst, "--migrate", exit_code=2)
+    assert result["worktrees"] == [str(path)]
+    assert str(path) in result["error"] and path.is_dir()
+    assert not dst.exists()
+    assert Path(cli("hub")["hub"]) == old
+
+
+def test_hub_migration_leaves_clean_seat_usable(attached_worktree, monkeypatch):
+    old, tree, original, _ = attached_worktree
+    dst = old.parent / "d"
+    Path(os.environ["HARNESS_HUB_POINTER"]).write_text(json.dumps({"hub_dir": str(old)}), encoding="utf-8")
+    monkeypatch.delenv("HARNESS_HUB_DIR")
+    assert cli("hub", "--set", dst, "--migrate")["migrated"] == ["git"]
+    seat = facade.get_seat("git", "worker")
+    migrated = Path(worktrees.prepare(dst, "git", seat, tree))
+    assert original.is_dir() and migrated.is_relative_to(dst)
+    assert (migrated / "input.txt").read_text(encoding="utf-8") == "original"
+    assert cli("seat", "worker", "--delete", "-s", "git")["deleted"] == "worker"
+    assert original.is_dir()
+
+
+def test_cli_project_gate_close_session_and_hooks(board):
+    root, tree = board
+    (tree / "gate.txt").write_text("evidence", encoding="utf-8")
+    facade.create_session(cwd=tree, sid="controls")
+    args = ["-s", "controls"]
+    cli("seat", "lead", "--harness", "test", *args)
+    session = cli("session", "--lead-seat", "lead", "--confirm-dispatch", *args)
+    assert (session["lead_seat"], session["confirm_dispatch"]) == ("lead", True)
+    assert cli("session", "--no-confirm-dispatch", *args)["confirm_dispatch"] is False
+    project = cli("project", "create", "--id", "check", "--goal", "Verify", "--acceptance",
+                  '[{"id":"readiness","text":"gate passes"}]', *args)["project"]["id"]
+    cid = engine.register_continuation(root, project, "lead", "external_event", {"event": "ready"}, "continue",
+                                       session_id="controls")["id"]
+    assert cli("project", "continuations", project, *args)["continuations"][0]["id"] == cid
+    assert cli("project", "cancel-continuation", project, cid, *args)["continuation"]["status"] == "cancelled"
+    assert cli("project", "event", project, "--event", "ready", "--event-id", "stable", *args)["dedup"] is False
+    assert cli("project", "event", project, "--event", "ready", "--event-id", "stable", *args)["dedup"] is True
+    denied = cli("project", "close", project, *args, exit_code=1)
+    assert denied["closed"] is False and "missing_gate" in denied["blocking_reasons"]
+    result = cli("project", "gate-run", project, "--criterion-id", "readiness", "--command",
+                 "echo phase-k2-gate", "--inputs", "gate.txt", *args)["evidence"]
+    assert result["passed"] and result["verified_execution"]
+    assert cli("project", "close", project, *args)["project"]["status"] == "completed"
+    hook = {"id": "probe", "argv": [sys.executable, "-B", "-c", "pass"], "enabled": False}
+    assert cli("health-hooks", "--json", json.dumps([hook]), *args)["hooks"][0]["id"] == "probe"
+    assert cli("health-hooks", *args)["hooks"][0]["enabled"] is False
+    assert cli("subtask", "conflicts", *args)["conflicts"] == []
+
+
+def test_cli_quota_refresh_returns_three_vendor_states(board):
+    root, tree = board
+    with store.write_transaction(root) as db:
+        store._insert(db, "quotas", {"pool_key": "fixture", "vendor": "Anthropic", "harness": "claude",
+                                    "source": "fixture", "used_ratio": 0, "updated_at": "2026-01-01T00:00:00+00:00"})
+    script = tree / "quota.py"
+    script.write_text("import sys\nassert sys.argv[1:] == ['-p', '/quota']\nprint('Pro: 20% used')\n",
+                      encoding="utf-8")
+    path = root / "adapters.json"
+    definitions = json.loads(path.read_text(encoding="utf-8"))
+    definitions["agy"]["exe"] = [[sys.executable, str(script)]]
+    path.write_text(json.dumps(definitions), encoding="utf-8")
+    snapshot = cli("quota", "--refresh")["quotas"]
+    assert {row["vendor"]: row["status_state"] for row in snapshot} == {
+        "anthropic": "zero", "openai": "unknown", "google": "nonzero"}
+
+
+def test_cli_empirical_seat_presets(board):
+    _, tree = board
+    facade.create_session(cwd=tree, sid="presets")
+    cases = [
+        ("worker", None, "gpt-6.2-sol", "high", "write"),
+        ("ui-worker", None, "opus", "high", "write"),
+        ("auditor", None, "gpt-6.2-astra", "high", "read"),
+        ("auditor", "agy", "gemini-4-neon-high", None, "read"),
+        ("measure", None, "gpt-6.1-terra", "medium", "read"),
+    ]
+    for index, (preset, harness, model, effort, access) in enumerate(cases):
+        override = ["--harness", harness] if harness else []
+        seat = cli("seat", f"seat-{index}", "--preset", preset, "-s", "presets", *override)["seat"]
+        assert (seat["model"], seat["effort"], seat["access"], seat["receipt_override"]) == (model, effort, access, "json")
 
 
 @contextmanager
@@ -340,12 +511,130 @@ def test_v2_http_routes_and_continuation_after_settle(board):
         assert api("POST", prefix + "/unarchive")["session"]["status"] == "active"
 
 
+def test_phase_k2_http_routes_and_revision_events(board, monkeypatch):
+    root, tree = board
+    with server(background=False) as (_, port, req, api):
+        facade.create_session(cwd=tree, sid="revision")
+        prefix = "/api/sessions/revision"
+        for seat in ("lead", "worker"):
+            api("POST", prefix + "/seats", {"id": seat, "harness": "test"})
+        project = "verified"
+        p = prefix + "/projects/" + project
+        api("POST", prefix + "/projects", {"id": project, "goal": "Ship",
+                                          "acceptance": [{"id": "gate", "text": "exit zero"}]})
+        url = "https://gemini.google.com/app"
+        manager = browser.BrowserManager(root)
+        instance = manager.register_external(9222, instance_id="fixture")["id"]
+        monkeypatch.setattr(browser.BrowserManager, "_target", lambda self, actual, target: {"url": url})
+        binding = api("POST", "/api/browser/bind", {"instance_id": instance, "target_id": "tab",
+                      "session_id": "revision", "seat_id": "worker", "url": url})["binding"]
+        with store.write_transaction(root) as db:
+            db.execute("UPDATE browser_bindings SET takeover_active=1 WHERE id=?", (binding["id"],))
+        abandoned = api("POST", "/api/browser/takeover/abandon", {"instance_id": instance, "reason": "fixture over"})
+        assert abandoned["abandoned"] == 1
+        assert abandoned["bindings"][0]["submission_state"] == "needs_reconciliation"
+        assert req("POST", "/api/browser/bind", {
+            "instance_id": instance, "target_id": "tab", "session_id": "revision", "seat_id": "worker",
+            "url": url + "/wrong"})[0] == 409
+        assert cli("browser", "abandon-takeover", "--instance-id", instance)["abandoned"] == 0
+        assert not api("GET", prefix + "/health-hooks")["hooks"]
+        hook = {"id": "smoke", "argv": [sys.executable, "-B", "-c", "pass"], "enabled": False}
+        api("POST", prefix + "/health-hooks", {"hooks": [hook]})
+        assert api("GET", prefix + "/health-hooks")["hooks"][0]["id"] == "smoke"
+
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=8)) as stream:
+            stream.request("GET", prefix + "/events")
+            response = stream.getresponse()
+            assert response.status == 200
+
+            def matching(name, predicate):
+                while True:
+                    event, _, data = read_event(response)
+                    if event == name and predicate(data):
+                        return data
+
+            api("PATCH", prefix + "/session", {"title": "Revised", "lead_seat": "lead", "relay": False,
+                                               "auto": {"confirm_dispatch": True}})
+            update = matching("session", lambda data: data["session"]["title"] == "Revised")
+            session = update["session"]
+            assert session["lead_seat"] == "lead" and not session["relay"] and session["auto"]["confirm_dispatch"]
+            approval = store.admit_turn(root, "revision", "worker", from_seat="lead", text="confirm")["approval"]
+            assert matching("approval", lambda data: data["id"] == approval["id"])["status"] == "pending"
+            api("POST", f"{prefix}/approvals/{approval['id']}/decide", {"decision": "reject"})
+            assert matching("approval", lambda data: data["status"] == "rejected")["id"] == approval["id"]
+            api("POST", prefix + "/subtasks", {"task_id": "child"})
+            api("POST", prefix + "/subtasks/events", {"task_id": "child", "event_id": "start", "kind": "start"})
+            event = matching("subtask", lambda data: data.get("event_id") == "start")
+            assert event["subtask"]["task_id"] == "child"
+            api("POST", prefix + "/subtasks/events", {"task_id": "child", "event_id": "start", "kind": "failed"})
+            assert api("GET", prefix + "/subtasks/conflicts")["conflicts"][0]["event_id"] == "start"
+            api("POST", prefix + "/archive")
+            archived = matching("session", lambda data: data["session"]["archived"])
+            assert archived["rev"] > update["rev"]
+            api("POST", prefix + "/unarchive")
+
+        continuation = api("POST", p + "/continuations", {"seat_id": "worker", "kind": "external_event",
+                           "condition": {"event": "ready"}, "prompt_text": "continue"})["continuation"]
+        assert api("GET", p + "/continuations")["continuations"][0]["id"] == continuation["id"]
+        response = api("POST", f"{prefix}/continuations/{continuation['id']}/cancel")
+        assert response["continuation"]["status"] == "cancelled"
+        body = {"event": "ready", "event_id": "ready-1", "project_id": project}
+        assert api("POST", prefix + "/events/external", body)["dedup"] is False
+        assert api("POST", prefix + "/events/external", body)["dedup"] is True
+        assert api("POST", p + "/gate/run", {"criterion_id": "gate", "cwd": str(tree),
+                   "command": [sys.executable, "-B", "-c", "print('verified')"]})["evidence"]["verified_execution"]
+        assert api("POST", p + "/close")["closed"]
+        quotas = api("GET", "/api/quota?refresh=1")["quotas"]
+        assert {row["vendor"] for row in quotas} == {"anthropic", "openai", "google"}
+
+
+def test_demo_seed_verifies_hub_before_writing_configuration(board):
+    root, tree = board
+    original = {name: (root / name).read_bytes() for name in ("adapters.json", "defaults.json")}
+    other = root.parent / "other"
+    with server(background=False) as (_, port, _, _):
+        args = [sys.executable, "-B", str(ROOT / "demo" / "seed.py"), "--url", f"http://127.0.0.1:{port}",
+                "--scene", "selftest"]
+        result = subprocess.run([*args, "--force"], cwd=ROOT, env={**os.environ, "HARNESS_HUB_DIR": str(other)},
+                                capture_output=True, text=True, encoding="utf-8", timeout=10)
+        assert result.returncode == 1 and "hub mismatch" in result.stderr
+        assert not other.exists()
+        facade.create_session(cwd=tree, sid="real")
+        result = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=10)
+        assert result.returncode == 1 and "next to real sessions" in result.stderr
+        assert {name: (root / name).read_bytes() for name in original} == original
+
+
+def test_demo_workspace_is_reserved_before_populating(board, monkeypatch):
+    from demo import seed
+
+    root, tree = board
+    sample = tree / "sample.txt"
+    sample.write_text("baseline", encoding="utf-8")
+    monkeypatch.setattr(seed, "S", tree)
+    copy = shutil.copyfile
+
+    def copy_after_reservation(source, destination, *args, **kwargs):
+        if source == sample:
+            assert Path(facade.load_session("demo-seed")["cwd"]) == destination.parent
+        return copy(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(seed.shutil, "copyfile", copy_after_reservation)
+    sid, work = seed.make_session("demo-seed", "fixture", [("sample.txt", "out.txt")])
+    assert work.parent == root.parent and (work / "out.txt").read_text(encoding="utf-8") == "baseline"
+    assert facade.load_session(sid)["baseline"]["state"] == "ready"
+
+
 def test_contract_dump_and_windows_launcher(board):
     child = subprocess.run([sys.executable, "-B", "tools/contract_dump.py"], cwd=ROOT,
                            capture_output=True, text=True, encoding="utf-8", timeout=20)
     assert child.returncode == 0, child.stderr
     for item in ("## CLI", "## HTTP", "## ENV", "## KIT", "_mcp", "/api/quota", "HARNESS_MCP_TOKEN"):
         assert item in child.stdout
+    for heading, entries in (("ENTRY KINDS", ("pin", "wake", "meta_report")),
+                             ("SESSION FILES", ("state.json", "log.jsonl"))):
+        body = child.stdout.split(f"## {heading}\n", 1)[1].split("\n## ", 1)[0]
+        assert all(f"- {entry}\n" in body for entry in entries), body
     if os.name == "nt":
         assert cli("sessions", launcher=[str(ROOT / "hb.exe")],
                    env={**os.environ, "HARNESS_BOARD_PY": sys.executable, "PYTHONDONTWRITEBYTECODE": "1"})["ok"]
@@ -356,6 +645,11 @@ def test_serve_handshake_and_heartbeat_background(board):
     (root / "defaults.json").write_text(json.dumps({"heartbeat": {"enabled": True, "interval_sec": 60}}),
                                        encoding="utf-8")
     store.create_session(root, "Existing", tree, session_id="existing")
+    store.create_session(root, "Other", tree, session_id="other")
+    log = root / "hook-count.txt"
+    engine.set_health_hooks(root, [{"id": "once", "argv": [sys.executable, "-B", "-c",
+                            "import sys; from pathlib import Path; p=Path(sys.argv[1]); "
+                            "p.write_text((p.read_text() if p.exists() else '') + 'x')", str(log)]}], actor=HUMAN)
     child = subprocess.Popen([*BOARD, "serve", "--port", "0"], cwd=ROOT, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, encoding="utf-8")
     try:
@@ -371,10 +665,10 @@ def test_serve_handshake_and_heartbeat_background(board):
         info = json.loads(result["line"])
         assert info["ok"] and info["port"] > 0
 
-        def heartbeat():
+        def heartbeat(sid):
             connection = http.client.HTTPConnection("127.0.0.1", info["port"], timeout=5)
             try:
-                connection.request("GET", "/api/sessions/existing/heartbeat")
+                connection.request("GET", f"/api/sessions/{sid}/heartbeat")
                 response = connection.getresponse()
                 assert response.status == 200
                 return json.loads(response.read())["heartbeat"]
@@ -383,7 +677,11 @@ def test_serve_handshake_and_heartbeat_background(board):
             finally:
                 connection.close()
 
-        assert until(heartbeat)["session_id"] == "existing"
+        first, second = [until(lambda: heartbeat(sid)) for sid in ("existing", "other")]
+        assert [first["session_id"], second["session_id"]] == ["existing", "other"]
+        assert first["ts"] == second["ts"] and first["metrics"]["health_hooks"] == second["metrics"]["health_hooks"]
+        assert first["metrics"]["health_hooks"][0]["ok"]
+        assert log.read_text() == "x"
     finally:
         child.terminate()
         child.communicate(timeout=10)
@@ -395,6 +693,8 @@ def test_http_hub_switch_copies_sqlite_and_relocates_uploads(board, monkeypatch)
     location = old.parent / "location.json"
     location.write_text(json.dumps({"hub_dir": str(old)}), encoding="utf-8")
     monkeypatch.setenv("HARNESS_HUB_LOCATION", str(location))
+    monkeypatch.delenv("HARNESS_HUB_POINTER")
+    monkeypatch.setenv("APPDATA", str(old.parent / "appdata"))
     monkeypatch.delenv("HARNESS_HUB_DIR")
     with server(background=False) as (_, _, req, api):
         api("POST", "/api/sessions", {"id": "move", "cwd": str(tree)})

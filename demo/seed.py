@@ -16,14 +16,20 @@ All demo copy (titles, seat names, dialogue, decisions) lives in the data sectio
 import argparse
 import json
 import os
+import shutil
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from harness import config, facade
+from harness.contracts import BoardError, INFLIGHT
+
 S = ROOT / 'samples'
 ACTOR = [sys.executable, str(ROOT / 'demo' / 'actor.py')]
 SKIPPED = []
@@ -75,11 +81,11 @@ def state(sid):
 
 
 def wait_idle(sid, timeout=120, allow_running=()):
-    """Wait until no turn is running/queued (except seats listed in allow_running)."""
+    """Wait for turns to settle, except on seats listed in allow_running."""
     t0 = time.time()
     while time.time() - t0 < timeout:
         st = state(sid)
-        busy = [t for t in st.get('turns') or [] if t.get('status') in ('running', 'queued') and t.get('seat') not in allow_running]
+        busy = [t for t in st.get('turns') or [] if t.get('status') in INFLIGHT and t.get('seat') not in allow_running]
         queued = [s['id'] for s in st.get('seats') or [] if (s.get('queue') or []) and s['id'] not in allow_running]
         if not busy and not queued:
             return st
@@ -143,7 +149,7 @@ def actor_adapters():
 
 
 def hub_dir():
-    return Path(os.environ.get('HARNESS_HUB_DIR') or Path.home() / '.gemini' / 'harness_hub')
+    return config.hub()
 
 
 def write_scripts(sid, scripts, work):
@@ -157,31 +163,27 @@ def write_scripts(sid, scripts, work):
 
 
 def make_session(sid, title, files):
-    work = hub_dir() / 'work' / sid
-    if work.exists():
-        import shutil
-        shutil.rmtree(work)
-    work.mkdir(parents=True)
-    for src, dst in files:
-        s, d = S / src, work / dst
-        d.parent.mkdir(parents=True, exist_ok=True)
-        if s.is_dir():
-            import shutil
-            shutil.copytree(s, d)
-        else:
-            d.write_bytes(s.read_bytes())
-    st, r = H.post('/api/sessions', {'title': title, 'cwd': str(work).replace('\\', '/'), 'id': sid})
-    if st >= 400:
-        raise SystemExit(f'seed: create session {sid}: {r}')
-    sess = r.get('session') or r
-    # §8.7: the baseline may be scanned in the background
-    t0 = time.time()
-    while time.time() - t0 < 30:
-        b = (H.get(sp(sid, '/session'))[1] or {}).get('session', {}).get('baseline')
-        if not b or b.get('state') in ('ready', 'error'):
-            break
-        time.sleep(0.2)
-    return sess['id'], work
+    hub = hub_dir()
+    work = hub.parent / f'{sid}-{uuid4().hex[:10]}'
+    work.mkdir()
+
+    def populate(directory):
+        for src, dst in files:
+            source, target = S / src, directory / dst
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source.is_dir():
+                shutil.copytree(source, target)
+            else:
+                shutil.copyfile(source, target)
+
+    try:
+        with facade.hub_pinned(hub):
+            facade.create_session(title, work, sid=sid, populate=populate)
+    except BoardError as error:
+        if error.status == 409 and not any(work.iterdir()):
+            work.rmdir()
+        raise SystemExit(f'seed: create session {sid}: {error}') from error
+    return sid, work
 
 
 def add_seat(sid, seat):
@@ -361,8 +363,8 @@ def seed_orchestra():
     time.sleep(1.0)
     wait_entry(sid, lambda e: e.get('kind') == 'worklog' and '保持灰色' in (e.get('text') or ''), 25)
     say(sid, 'you', 'opus', '页面定稿后把说明书里的截图位补上。')
-    if not wait_turn(sid, 'opus', ('queued',), 12, after=n0):
-        skip('lock_wait', 'opus turn never showed status queued')
+    if not wait_turn(sid, 'opus', ('queued', 'waiting_workspace'), 12, after=n0):
+        skip('lock_wait', 'opus turn never showed queued or waiting_workspace')
     for text in ('顺手把日志区的字号调到 12px。', '完成后在状态行里写一句「已导出」。'):
         say(sid, 'you', 'sol', text)
     time.sleep(0.6)
@@ -533,12 +535,17 @@ def main():
         info = json.loads((hub_dir() / 'server.json').read_text(encoding='utf-8'))
         url = info.get('url') or f'http://127.0.0.1:{info["port"]}'
     H = Http(url)
+    status, health = H.get('/api/health')
+    hub = hub_dir()
+    remote_hub = health.get('hub') if status == 200 and isinstance(health, dict) and health.get('ok') else None
+    if not isinstance(remote_hub, str) or not remote_hub or facade.path_key(remote_hub) != facade.path_key(hub):
+        raise SystemExit(f'seed: hub mismatch (server {remote_hub!r}, local {str(hub)!r})')
     if not os.environ.get('HARNESS_HUB_DIR') and not a.force:
         raise SystemExit('seed: set HARNESS_HUB_DIR to a scratch hub (or --force)')
-    real = [s['id'] for s in H.get('/api/sessions')[1].get('sessions') or [] if not str(s.get('id', '')).startswith('demo-')]
+    with facade.hub_pinned(hub):
+        real = [s['id'] for s in facade.list_sessions() if not s['id'].startswith('demo-')]
     if real and not a.force:
         raise SystemExit(f'seed: refusing to stage demo adapters next to real sessions: {real[:5]}')
-    hub = hub_dir()
     hub.mkdir(parents=True, exist_ok=True)
     (hub / 'adapters.json').write_text(json.dumps(actor_adapters(), ensure_ascii=False, indent=1), encoding='utf-8')
     os.environ.setdefault('DEMO_PACE', '0.9')

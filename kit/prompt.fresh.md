@@ -1,5 +1,7 @@
 {{convention}}
 
+开始前从用户原话、Pins 和工单的 `scope` / `non_goal` / `verify` 确认验收边界。转派时逐字保留原话与 Stage Lens 定位串。交付按本轮回执索引引用产物，并写清验证环境。
+
 {{#mounts}}
 {{mounts}}
 {{/mounts}}
