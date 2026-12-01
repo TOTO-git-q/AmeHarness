@@ -52,13 +52,22 @@ export function openSeatWin(store, ui, id, origin, tab = 'track') {
       h('span.grow'),
       h('div.sw-acts', h('button.ngo-btn.sw-talk', { onclick: () => ui.setRecipient(id) }, icon('send', 16), '在左栏和它对话'), rawBtn));
   };
+  const seatTabs = [['track', '轨迹'], ['shifts', '历史'], ['ops', '操作']];
+  const tabBar = tabs(seatTabs, cur, (key) => { cur = key; paint(); });
+  const page = h('div.sw-page');
+  let status = null;
+  body.append(tabBar, page);
   const paint = () => {
     if (!store.seat(id)) { w.close(); return; }
     paintHead();
-    const page = h('div.sw-page');
     body.classList.toggle('wide', cur === 'shifts');
-    while (headEl.nextSibling) headEl.nextSibling.remove();
-    body.append(statusPanel(store, ui, id), tabs([['track', '轨迹'], ['shifts', '历史'], ['ops', '操作']], cur, (k) => { cur = k; paint(); }), page);
+    // Keep the controls the user is pressing mounted during live status updates.
+    const nextStatus = statusPanel(store, ui, id);
+    if (status) status.replaceWith(nextStatus);
+    else body.insertBefore(nextStatus, tabBar);
+    status = nextStatus;
+    seatTabs.forEach(([key], i) => tabBar.children[i].classList.toggle('active', key === cur));
+    page.replaceChildren();
     if (cur === 'track') trackTab(page, store, ui, id);
     else if (cur === 'shifts') shiftsTab(page, store, ui, id);
     else opsTab(page, store, ui, id, w);

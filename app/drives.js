@@ -24,7 +24,22 @@ function ctx(wc, win, extra = {}) {
       await c.move(r.x + r.w * dx, r.y + r.h * dy); await sleep(80);
       return r;
     },
-    async clickSel(sel, dx = 0.5, dy = 0.5) { const r = await c.rect(sel); if (!r) return null; await c.click(r.x + r.w * dx, r.y + r.h * dy); return r; },
+    async clickSel(sel, dx = 0.5, dy = 0.5) {
+      const r = await c.waitFor(`(async () => {
+        const el = document.querySelector(${JSON.stringify(sel)});
+        if (!el) return null;
+        const first = el.getBoundingClientRect();
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const box = el.getBoundingClientRect();
+        const x = Math.round(box.left + box.width * ${dx}), y = Math.round(box.top + box.height * ${dy});
+        if (Math.round(first.left + first.width * ${dx}) !== x || Math.round(first.top + first.height * ${dy}) !== y ||
+            !el.contains(document.elementFromPoint(x, y))) return null;
+        return {x: box.left, y: box.top, w: box.width, h: box.height};
+      })()`);
+      if (!r) return null;
+      await c.click(r.x + r.w * dx, r.y + r.h * dy);
+      return r;
+    },
     async type(text) { for (const ch of text) { wc.sendInputEvent({ type: 'char', keyCode: ch }); await sleep(8); } },
     async key(keyCode) { wc.sendInputEvent({ type: 'keyDown', keyCode }); await sleep(20); wc.sendInputEvent({ type: 'keyUp', keyCode }); await sleep(40); },
     done() { return { ok: c.checks.every((x) => x.ok), checks: c.checks }; },
