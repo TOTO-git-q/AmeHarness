@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ from uuid import uuid4
 
 import pytest
 
-from harness import config, engine, inbox, markers, mcp_bridge, prompt, receipt, runner, store, workspace
+from harness import browser, config, engine, inbox, markers, mcp_bridge, prompt, receipt, runner, store, workspace
 
 
 @pytest.fixture
@@ -470,6 +471,8 @@ def test_live_stdin_distinguishes_written_and_consumed(board, monkeypatch, consu
     assert "later" in _reply(board, turn)["text"] if consumed else _reply(board, turn)["text"] == "first only"
     events = [event["data"]["state"] for event in _live(board, tid) if event["ev"] == "inject"]
     assert events == (["written", "consumed"] if consumed else ["written"])
+    events = [event["ev"] for event in _live(board, tid) if event["ev"].startswith("inject_")]
+    assert events == ["inject_written", "inject_acked" if consumed else "inject_requeued"]
 
 
 def test_next_queue_keeps_timeout_and_prose_barriers(board, monkeypatch):
@@ -687,6 +690,9 @@ def test_cli_wait_reports_overlap_and_does_not_leave_dispatch_queued(board, busy
 
 def test_waiting_workspace_is_live_and_respects_turn_deadline(board):
     hub, tree, sid = board
+    completed = _finish(board, _admit(board, "worker", _directive(reply=json.dumps(_receipt()))))
+    lease = completed["lease_after"]
+    assert lease["touched"] and lease["touched"] <= completed["ended"]
     ancestor = _admit(board)["turn"]["id"]
     assert workspace.acquire_workspace_lock(hub, sid, ancestor, "lead", tree)["acquired"]
     child = _admit(board, "worker", timeout_sec=0.5, parent_turn=ancestor)["turn"]["id"]
@@ -700,8 +706,13 @@ def test_waiting_workspace_is_live_and_respects_turn_deadline(board):
         assert event["data"]["waiting_on"]["turn_id"] == ancestor
         assert event["data"]["last_event_at"] and event["data"]["current_action"] == "waiting_workspace"
         assert not _db_rows(board, "SELECT * FROM workspace_waiters")
+        assert turn["lease_before"] == lease and turn["lease_after"] is None
+        assert next(seat["lease"] for seat in store.get_state(hub, sid)["seats"] if seat["id"] == "worker") == lease
     finally:
         workspace.release_workspace_lock(hub, sid, ancestor)
+    resumed = _finish(board, _admit(board, "worker", _directive(reply=json.dumps(_receipt()))))
+    assert resumed["mode"] == "resume"
+    assert resumed["lease_after"]["touched"] > lease["touched"]
 
 
 def test_stall_warning_uses_silence_and_repeated_tool_errors(board, monkeypatch):
@@ -714,14 +725,18 @@ def test_stall_warning_uses_silence_and_repeated_tool_errors(board, monkeypatch)
     clock[0] = 90.0
     watch.check_silence()
     assert not _db_rows(board, "SELECT * FROM turn_live_events WHERE turn_id=?", turn["id"])
+    watch.observe_output("stderr")  # The pipe can deliver bytes before the next newline.
     clock[0] = 91.0
+    watch.check_silence()
+    assert not _db_rows(board, "SELECT * FROM turn_live_events WHERE turn_id=?", turn["id"])
+    clock[0] = 181.0
     watch.check_silence()
     watch.check_silence()
     for i in range(4):
         watch.observe("tool_end", "command failed", {"tool": "test_tool", "id": i, "exit_code": 1})
     warnings = _live(board, turn["id"])
     assert [e["data"]["reason"] for e in warnings] == ["silence", "repeated_tool_error"]
-    assert warnings[0]["data"]["last_event_at"] == first["last_event_at"]
+    assert warnings[0]["data"]["last_event_at"] >= first["last_event_at"]
     assert warnings[0]["data"]["current_action"] == "test_tool"
     assert warnings[1]["data"]["count"] == 3
 
@@ -764,4 +779,158 @@ def test_project_checkpoint_and_failed_gate_survive_fresh_and_resume(board):
         assert '"next_action": "Repair the gate"' in text
         assert "python -m pytest" in text and "The assertion &lt;failed&gt;." in text
         assert "Active [pin] constraints stay binding" in text and "voice independent" in text
+        assert turn["prefix_hash"] == sha256(text.split("Project checkpoint handoff")[0].encode("utf-8")).hexdigest()
+
+
+def test_lease_policy_and_golden_fork(board):
+    turn = {"fresh": False, "model": "model-x"}
+    adapter = {"new": ["exec"], "resume": ["resume"], "fork": ["fork"], "ctx_window": 100}
+    lease = {"handle": "active", "ctx_tokens": 59, "ctx_window": 100, "compacted": False}
+    extra = {"golden_lease": {"handle": "golden", "harness": "fake-codex"}}
+    seat = {"harness": "fake-codex", "lease": lease, "extra": extra}
+    assert runner._lease_mode(turn, seat, adapter) == ("resume", "active")
+    lease["ctx_tokens"] = 60
+    assert runner._lease_plan(turn, seat, adapter, hub_dir=board[0]) == ("new", None, "ctx_limit")
+    extra["use_golden_fork"] = True
+    assert runner._lease_mode(turn, seat, adapter) == ("fork", "golden")
+    lease["compacted"] = True
+    assert runner._lease_plan(turn, seat, adapter, hub_dir=board[0]) == ("fork", "golden", "compact")
+    assert runner._lease_mode(turn, seat, {**adapter, "fork": []}) == ("new", None)
+    assert runner._lease_mode({"fresh": True}, seat, adapter) == ("new", None)
+    explicit = {"fresh": True, "extra": {"fork_from_golden": True}}
+    assert runner._lease_mode(explicit, seat, adapter) == ("fork", "golden")
+    seat["lease_policy"] = {"rotate_on_compact": False, "max_ctx_ratio": 0}
+    assert runner._lease_mode(turn, seat, adapter) == ("resume", "active")
+
+
+def test_session_log_context_rotates_and_archives_lease(board):
+    hub, _, sid = board
+    path = hub / "adapters.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings["fake-codex"]["session_log"] = {
+        "glob": [str(hub / "{handle}.jsonl")], "ctx": ["usage", "ctx"], "window": ["usage", "window"],
+    }
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    body = _directive(reply=json.dumps(_receipt()))
+    first = _finish(board, _admit(board, "worker", body))
+    handle = first["lease_after"]["handle"]
+    (hub / f"{handle}.jsonl").write_text('{"usage": {"ctx": 600, "window": 1000}}\n', encoding="utf-8")
+    second = _finish(board, _admit(board, "worker", body))
+    assert second["mode"] == "resume"
+    for details in (second, second["lease_after"], second["usage"]):
+        assert (details["ctx_tokens"], details["ctx_window"], details["compacted"]) == (600, 1000, False)
+    third = _finish(board, _admit(board, "worker", body))
+    assert (third["mode"], third["rotation_reason"]) == ("new", "ctx_limit")
+    seat = next(seat for seat in store.get_state(hub, sid)["seats"] if seat["id"] == "worker")
+    assert seat["past_leases"] == [{**second["lease_after"], "reason": "ctx_limit", "ended": third["ended"]}]
+
+
+@pytest.mark.parametrize("mode", ["new", "resume"])
+def test_prefix_ignores_dynamic_sections_and_handoff(board, mode):
+    hub, tree, sid = board
+    mount = tree / "instructions.md"
+    mount.write_text("Stable mount", encoding="utf-8")
+    (hub / "convention.md").write_text("Stable convention", encoding="utf-8")
+    seat = {"id": "lead", "harness": "fake-text", "mounts": [str(mount)], "lease": {"cursor": 1}}
+    store.append_entry(hub, sid, kind="pin", text="Baseline pin")
+    first_metadata, second_metadata, empty_metadata = {}, {}, {}
+    first, *_ = prompt.build_prompt(hub, sid, seat, mode, handoff={"checkpoint_version": 1}, metadata=first_metadata)
+    target = store.append_entry(hub, sid, to=["lead"], text="New pending message")
+    second, *_ = prompt.build_prompt(hub, sid, seat, mode, receipt="json", trigger_seqs=[target["seq"]],
+                                    handoff={"checkpoint_version": 2}, metadata=second_metadata)
+    empty, *_ = prompt.build_prompt(hub, sid, seat, mode, metadata=empty_metadata)
+    prefix = first.split("Project checkpoint handoff", 1)[0]
+    assert first_metadata == second_metadata == empty_metadata == {"prefix_hash": sha256(prefix.encode()).hexdigest()}
+    assert second.startswith(prefix) and empty.startswith(prefix)
+    assert prefix.index("Stable convention") < prefix.index("Stable mount")
+    if mode == "new":
+        assert prefix.index("Stable mount") < prefix.index("Baseline pin")
+    assert second.index("Project checkpoint handoff") < second.index("New pending message")
+    assert '"checkpoint_version": 2' in second
+
+
+def test_settle_records_checkpoint_before_promoting_and_starting_successor(board, monkeypatch):
+    hub, _, sid = board
+    pid = store.create_project(hub, sid, "Project objective", owner_seat="lead")["id"]
+    parent = _admit(board, project_id=pid)["turn"]["id"]
+    assert _admit(board, text="queued follow-up", project_id=pid)["queued"]
+    original = runner._STEPS["next"]
+    promoted = []
+
+    def next_step(root, session, turn, plan, db):
+        if turn["id"] == parent:
+            project = engine.get_project(root, pid, session_id=session, conn=db)
+            assert project["checkpoint"]["last_turn"]["turn_id"] == parent
+        return original(root, session, turn, plan, db)
+
+    def spawn(root, session, tid):
+        promoted.append(tid)
+        assert runner.execute_turn(root, session, tid)["status"] == "done"
+
+    monkeypatch.setitem(runner._STEPS, "next", next_step)
+    monkeypatch.setattr(runner, "spawn_runner", spawn)
+    assert runner.execute_turn(hub, sid, parent)["status"] == "done"
+    assert promoted == ["t-2"]
+    text = (_td(board, "t-2") / "prompt.md").read_text(encoding="utf-8")
+    assert f'"turn_id": "{parent}"' in text
+
+
+def test_live_telemetry_is_persisted_while_adapter_is_running(board, monkeypatch):
+    hub, _, sid = board
+    events = [
+        {"type": "system", "subtype": "init", "session_id": "telemetry-session"},
+        {"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "auto"}},
+        {"event": "plan_update", "data": {"plan": [{"step": "Check output", "status": "in_progress"}]}},
+        {"event": "subagent", "data": {"task_id": "task-1", "event_id": "event-1", "status": "running",
+                                       "summary": "Checking output", "provenance": "parent_summary"}},
+        {"event": "rate_limit_backoff", "data": {"retry_after_sec": 4}},
+        {"type": "assistant", "message": {"usage": {"input_tokens": 12}}},
+        {"type": "assistant", "message": {"usage": {"input_tokens": 14}}},
+    ]
+    release = hub / "fake_store" / "release" / "telemetry"
+    script = ("import json,sys,time; from pathlib import Path\n"
+              "sys.stdin.buffer.read()\n"
+              f"for event in {events!r}: print(json.dumps(event), flush=True)\n"
+              "print('first tool line\\nlatest tool line\\n', file=sys.stderr, flush=True)\n"
+              f"while not Path({str(release)!r}).exists(): time.sleep(0.02)\n"
+              "print(json.dumps(dict(type='result',subtype='success',result='done')))\n")
+    script_path = hub / "telemetry.py"
+    script_path.write_text(script, encoding="utf-8")
+    path = hub / "adapters.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings["telemetry"] = {"exe": [[sys.executable, "-B", str(script_path)]], "new": ["--run"],
+                             "parser": "claude-stream", "handle": "stream", "access": {"read": {"lock": "shared"}}}
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    store.add_seat(hub, sid, "live", "telemetry", access="read")
+    calls = []
+    monkeypatch.setattr(store, "record_api_call", lambda *args: calls.append(args), raising=False)
+    admission = _admit(board, "live", timeout_sec=15)
+    tid = admission["turn"]["id"]
+    required = {"compact", "plan_update", "subagent", "rate_limit_backoff", "usage", "cmd_tail"}
+
+    def observed():
+        try:
+            rows = _live(board, tid)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return None
+        usage = [row["data"]["input"] for row in rows if row["ev"] == "usage"]
+        if required <= {row["ev"] for row in rows} and usage == [12, 14]:
+            return {row["ev"]: row for row in rows}
+
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(_finish, board, admission)
+        try:
+            live = _wait(observed)
+            assert _row(board, tid)["status"] == "running"
+            assert live["plan_update"]["data"]["plan"] == events[2]["data"]["plan"]
+            assert live["rate_limit_backoff"]["data"]["retry_after_sec"] == 4
+            assert live["usage"]["data"]["scope"] == "call"
+            assert live["cmd_tail"]["data"]["stream"] == "stderr" and live["cmd_tail"]["text"] == "latest tool line"
+            journal = browser.replay_subtask_events(hub, sid, task_id="task-1")
+            assert [(event["event_id"], event["source"]) for event in journal] == [("event-1", "self_reported")]
+        finally:
+            _release(board, "telemetry")
+        turn = future.result(timeout=10)
+    assert turn["status"] == "done" and turn["lease_after"]["compacted"]
+    assert [args[-1]["input"] for args in calls] == [12, 14]
 

@@ -1,8 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import time
@@ -10,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 
-from harness import adapters, engine, facade, runner, store
+from harness import adapters, engine, facade, runner, store, workspace
 from harness.contracts import BoardError, HUMAN
 
 
@@ -109,37 +111,140 @@ def test_gate_bytes_are_rechecked_without_probe_and_evidence_is_immutable(board)
     assert not engine.is_gate_valid(hub, newer["id"])
 
 
+def git(cwd, *args, data=None):
+    return subprocess.run(["git", "-C", str(cwd), *args], input=data, check=True,
+                          capture_output=True).stdout.decode("utf-8").strip()
+
+
+def update_head(cwd, message):
+    tree = git(cwd, "write-tree")
+    identity = "Engine <engine@example.invalid> 1796126400 +0000"
+    raw = f"tree {tree}\nauthor {identity}\ncommitter {identity}\n\n{message}\n"
+    object_id = git(cwd, "hash-object", "-t", "commit", "-w", "--stdin", data=raw.encode("ascii"))
+    git(cwd, "update-ref", "HEAD", object_id)
+    return object_id
+
+
 def test_git_gate_binds_head_index_and_workspace(board):
     hub, cwd = board
-
-    def git(*args):
-        return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
-
-    def update_head(message):
-        tree = git("write-tree")
-        identity = "Engine <engine@example.invalid> 1796126400 +0000"
-        raw = f"tree {tree}\nauthor {identity}\ncommitter {identity}\n\n{message}\n"
-        object_id = subprocess.run(
-            ["git", "-C", str(cwd), "hash-object", "-t", "commit", "-w", "--stdin"],
-            input=raw.encode("ascii"), check=True, capture_output=True).stdout.decode().strip()
-        git("update-ref", "HEAD", object_id)
-
-    git("init")
+    git(cwd, "init")
     source = cwd / "a.py"
     source.write_text("1", encoding="utf-8")
-    git("add", "a.py")
-    update_head("base")
+    git(cwd, "add", "a.py")
+    head = update_head(cwd, "base")
     pid = project(hub)
     gate = engine.record_gate_evidence(hub, pid, "c", "test", 0, cwd)
-    assert gate["git_commit"] == git("rev-parse", "HEAD")
+    assert gate["git_commit"] == head
     source.write_text("2", encoding="utf-8")
-    git("add", "a.py")
+    git(cwd, "add", "a.py")
     source.write_text("1", encoding="utf-8")
     assert not engine.is_gate_valid(hub, gate["id"])
-    git("reset", "HEAD", "--", "a.py")
+    git(cwd, "reset", "HEAD", "--", "a.py")
     assert engine.is_gate_valid(hub, gate["id"])
-    update_head("new head")
+    update_head(cwd, "new head")
     assert not engine.is_gate_valid(hub, gate["id"])
+
+
+def test_git_state_capsule_tracks_index_and_worktree(board):
+    _, cwd = board
+    assert workspace.git_state_capsule(cwd) == {"is_git": False}
+    git(cwd, "init", "-b", "capsule")
+    source = cwd / "file with spaces.txt"
+    source.write_text("baseline\n", encoding="utf-8")
+    git(cwd, "add", source.name)
+    unborn = workspace.git_state_capsule(cwd)
+    assert unborn["head_commit"] is None and unborn["branch"] == "capsule"
+    assert unborn["staged_files"] == [source.name]
+    head = update_head(cwd, "baseline")
+    assert not workspace.git_state_capsule(cwd)["dirty"]
+
+    source.write_text("staged\n", encoding="utf-8")
+    git(cwd, "add", source.name)
+    source.write_text("unstaged\n", encoding="utf-8")
+    (cwd / "new.txt").touch()
+    index = cwd / ".git" / "index"
+    before = index.read_bytes(), index.stat().st_mtime_ns
+    capsule = workspace.git_state_capsule(cwd)
+    assert capsule == {"is_git": True, "head_commit": head, "branch": "capsule", "dirty": True,
+                       "staged_files": [source.name], "unstaged_files": [source.name], "untracked_files": ["new.txt"],
+                       "diff_stat": capsule["diff_stat"]}
+    assert capsule["diff_stat"].count(source.name) == 2 and len(capsule["diff_stat"]) <= 4000
+    assert (index.read_bytes(), index.stat().st_mtime_ns) == before
+    git(cwd, "checkout", "--detach", head)
+    assert workspace.git_state_capsule(cwd)["branch"] is None
+
+
+def test_checkpoint_capsule_preserves_verified_gate_across_noop_read(board):
+    hub, cwd = board
+    git(cwd, "init", "-b", "work")
+    (cwd / "code.txt").write_text("work\n", encoding="utf-8")
+    git(cwd, "add", "code.txt")
+    head = update_head(cwd, "work")
+    store.add_seat(hub, "main", "reader", "claude", access="read")
+    pid = project(hub, acceptance=["tests"])
+
+    def settle(seat):
+        turn = store.admit_turn(hub, "main", seat, project_id=pid, attempt_id="work")["turn"]
+        finish(hub, turn["id"])
+        return turn["id"], engine.on_turn_finished(hub, "main", turn["id"])
+
+    work_id, work = settle("worker")
+    gate = engine.run_project_gate(hub, "main", pid, criterion_id="tests", cwd=cwd,
+                                   command=[sys.executable, "-c", "assert open('code.txt').read() == 'work\\n'"])
+    assert gate["passed"] and gate["turn_id"] == work_id
+    read_id, read = settle("reader")
+    assert read["checkpoint_version"] == work["checkpoint_version"] == 1
+    assert engine.on_turn_finished(hub, "main", read_id)["dedup"]
+    saved = engine.get_project(hub, pid)
+    assert saved["checkpoint"]["git_capsule"] == workspace.git_state_capsule(cwd)
+    assert saved["checkpoint"]["gate_summary"] == [
+        {"criterion_id": "tests", "passed": True, "verified_execution": True, "head_commit": head}]
+    assert not saved["gate_evidence"][0]["stale"] and engine.can_close_project(hub, pid)
+
+    (cwd / "changed.txt").touch()
+    changed_id, changed = settle("reader")
+    assert changed["checkpoint_version"] == 2
+    saved = engine.get_project(hub, pid)
+    assert saved["checkpoint"]["last_turn"]["turn_id"] == changed_id
+    assert saved["checkpoint"]["git_capsule"]["untracked_files"] == ["changed.txt"]
+    assert saved["gate_evidence"][0]["stale"] and not engine.can_close_project(hub, pid)
+
+
+def test_turn_api_calls_migrate_and_deduplicate(board):
+    hub, cwd = board
+    legacy = hub.with_name("legacy")
+    legacy.mkdir()
+    with closing(sqlite3.connect(legacy / store.DB_NAME)) as db:
+        db.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT)")
+        for version, migration in store._MIGRATIONS[:2]:
+            db.executescript(migration)
+            db.execute("INSERT INTO schema_migrations VALUES (?, 'before')", (version,))
+        db.execute("INSERT INTO sessions (id, title, cwd) VALUES ('old', 'Existing session', ?)", (str(cwd),))
+        db.commit()
+
+    assert not store.list_api_calls(legacy, "old")
+    assert store.get_state(legacy, "old")["session"]["title"] == "Existing session"
+    assert [row["version"] for row in rows(legacy, "schema_migrations")] == [1, 2, 3]
+    first = store.record_api_call(legacy, "old", "t-1", "lead", {"response_id": "r1", "call_index": 0,
+                                                                "is_first_call": True, "input_tokens": 17})
+    with store.write_transaction(legacy) as db:
+        updated = store.record_api_call(legacy, "old", "t-1", "lead", {"response_id": "r1", "output_tokens": 5},
+                                        conn=db)
+        assert updated == {**first, "output_tokens": 5}
+        assert store.list_api_calls(legacy, "old", turn_id="t-1", conn=db) == [updated]
+    assert first["compacted"] == 0 and first["ts"]
+
+    def record_idless(tokens):
+        return store.record_api_call(legacy, "old", "t-1", "lead", {"call_index": 1, "input_tokens": tokens})
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        idless = list(threads.map(record_idless, [11, 12]))
+    assert idless[0]["id"] == idless[1]["id"]
+    store.record_api_call(legacy, "old", "t-1", "lead", {"call_index": 2})
+    store.record_api_call(legacy, "old", "t-2", "lead", {"response_id": "r1"})
+    assert [call["call_index"] for call in store.list_api_calls(legacy, "old", turn_id="t-1")] == [0, 1, 2]
+    assert len(store.list_api_calls(legacy, "old")) == 4
+    assert not store.list_api_calls(legacy, "different-session")
 
 
 @pytest.mark.parametrize("receipt", ["blocked", "invalid_receipt", "in_progress", None])

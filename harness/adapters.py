@@ -29,8 +29,10 @@ def load_adapters(hub_dir=None) -> dict:
     for k, v in over.items():
         if k.startswith('_') or not isinstance(v, dict):
             continue
-        merged = {**out.get(k, {}), **v}
-        out[k] = {mk: mv for mk, mv in merged.items() if mv is not None}
+        out[k] = {**out.get(k, {}), **v}
+        for key, value in v.items():
+            if value is None:
+                out[k].pop(key, None)
     return out
 
 
@@ -80,7 +82,7 @@ def _extract_catalog_items(raw_items, spec: dict) -> list:
                     item[target_key] = str(val).strip()
         if fields.get('ctx_window'):
             ctx = _dot_get(raw, fields['ctx_window'])
-            if isinstance(ctx, (int, float)) and ctx > 0:
+            if isinstance(ctx, (int, float)) and not isinstance(ctx, bool) and 0 < ctx < math.inf:
                 item['ctx_window'] = int(ctx)
         if 'efforts' in fields:
             eff_raw = _dot_get(raw, fields['efforts']) if fields['efforts'] else None
@@ -177,6 +179,13 @@ def discover_models(name: str, ad: dict, refresh: bool = False) -> list:
                     data = read_json(p)
                     raw_items = _dot_get(data, spec['items_path']) if spec.get('items_path') else data
                     items = _extract_catalog_items(raw_items, spec)
+                    if spec.get('aliases_path'):
+                        aliases = _object(_dot_get(data, spec['aliases_path']))
+                        for item in items:
+                            names = [alias for alias, target in aliases.items()
+                                     if _object(target).get('default') == item['id']]
+                            if names:
+                                item['aliases'] = names
                 except (OSError, ValueError, BoardError):
                     continue
                 if items:
@@ -223,13 +232,37 @@ def discover_models(name: str, ad: dict, refresh: bool = False) -> list:
     return [dict(m) for m in items]
 
 
+def _positive_int(value):
+    return value if type(value) is int and value > 0 else None
+
+
+def effective_ctx_window(ad, model=None, observed=None) -> int | None:
+    """Resolve the context window from runtime telemetry, the selected model, or the adapter default."""
+    if window := _positive_int(observed):
+        return window
+    ad = ad or {}
+    model = model or ad.get('default_model')
+    if model:
+        name = ad.get('parser') or ad.get('label') or ''
+        for catalog in (discover_models(name, ad), ad.get('model_catalog') or []):
+            for item in catalog:
+                if (model in (item.get('id'), item.get('base_id'))
+                        or model in (item.get('aliases') or [])
+                        or model in (item.get('effort_models') or {}).values()):
+                    if window := _positive_int(item.get('ctx_window')):
+                        return window
+    return _positive_int(ad.get('ctx_window'))
+
+
 def adapters_public(refresh: bool = False, *, hub_dir=None) -> dict:
     """What a UI may know about each harness: enough to label seats and offer (never enforce) input hints."""
-    fields = ('vendor', 'label', 'parser', 'handle', 'cache_ttl_sec', 'models', 'model_catalog', 'efforts',
+    fields = ('vendor', 'label', 'parser', 'handle', 'models', 'model_catalog', 'efforts',
               'ctx_window', 'default_access', 'access_meta', 'dispatch', 'seat_presets', 'capabilities')
     out = {}
     for k, v in load_adapters(hub_dir).items():
         entry = {**{f: v.get(f) for f in fields if v.get(f) is not None}, 'access': sorted((v.get('access') or {}))}
+        if 'cache_ttl_sec' in v:
+            entry['cache_ttl_sec'] = v['cache_ttl_sec']
         # whether this machine has the CLI at all (the picker greys out the missing ones); its path stays private
         try:
             entry['available'] = bool(resolve_exe(k, v))
@@ -359,24 +392,55 @@ def _dig(obj, path):
     return obj
 
 
-def read_session_log(ad, path, offset=0) -> dict:
-    """What that record says from byte `offset` on: the last context size and window it reports, and whether the
-    CLI compacted the conversation (`session_log.ctx` / `.window` are key paths, `.compacted` key path -> value)."""
+def read_session_log(ad, handle) -> dict:
+    """Summarize the native session log for a lease handle."""
     spec = (ad or {}).get('session_log') or {}
-    out = {'ctx': None, 'window': None, 'compacted': False}
+    out = {'ctx': None, 'window': None, 'compacted': False,
+           'last_call_ts': None, 'first_call_hit_ratio': None}
+    records, counts = {}, []
+    marks = (spec.get('compacted') or {}).items()
     try:
-        rows = _session_log_rows(path, offset)
+        path = handle if isinstance(handle, os.PathLike) else session_log_path(ad, handle)
+        if path is None:
+            return out
+        for row in _session_log_rows(path):
+            body = _object(row.get('payload')) or row
+            info = _object(body.get('info')) or body
+            kind = body.get('type') if row.get('type') == 'event_msg' else row.get('type')
+            if kind in ('compacted', 'context_compacted') or (
+                    marks and all(_dig(row, key.split('.')) == val for key, val in marks)):
+                out['compacted'] = True
+            window = _dig(row, spec.get('window')) or info.get('model_context_window') or body.get('model_context_window')
+            if window := _positive_int(window):
+                out['window'] = window
+            ts = row.get('timestamp')
+            if kind == 'token_usage_record':
+                usage = _object(body.get('usage'))
+                if usage:
+                    response_id = body.get('response_id') or row.get('response_id')
+                    records.setdefault(response_id or object(), (ts, usage))
+            elif kind == 'token_count':
+                usage = _object(info.get('last_token_usage'))
+                if usage:
+                    counts.append((ts, usage))
+            ctx = _dig(row, spec.get('ctx'))
+            if type(ctx) is int and ctx >= 0:
+                out['ctx'] = ctx
     except OSError:
         return out
-    marks = list((spec.get('compacted') or {}).items())
-    for r in rows:
-        v, w = _dig(r, spec.get('ctx')), _dig(r, spec.get('window'))
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
-            out['ctx'] = int(v)
-        if isinstance(w, (int, float)) and not isinstance(w, bool):
-            out['window'] = int(w)
-        if marks and all(_dig(r, k.split('.')) == val for k, val in marks):
-            out['compacted'] = True
+    # token_count also carries the context window but repeats token_usage_record on modern Codex rollouts.
+    calls = list(records.values()) if records else counts
+    if calls:
+        for ts, usage in calls:
+            ctx = usage.get('input_tokens')
+            if type(ctx) is int and ctx >= 0:
+                out['ctx'] = ctx
+            if isinstance(ts, str) and ts:
+                out['last_call_ts'] = ts
+        first = calls[0][1]
+        total, cached = _positive_int(first.get('input_tokens')), first.get('cached_input_tokens')
+        if total and type(cached) is int and 0 <= cached <= total:
+            out['first_call_hit_ratio'] = cached / total
     return out
 
 
@@ -462,6 +526,7 @@ class MessageStream(_JsonParser):
 
     def feed(self, ev):
         t, out = ev.get('type'), []
+        parent = ev.get('parent_tool_use_id')
         if t == 'system':
             if ev.get('subtype') == 'init' and ev.get('session_id'):
                 out.append(('handle', ev['session_id'], {}))
@@ -496,8 +561,15 @@ class MessageStream(_JsonParser):
                     name, inp = b.get('name', ''), b.get('input') or {}
                     target = inp.get('file_path') or inp.get('notebook_path') or ''
                     detail = target or inp.get('command') or inp.get('pattern') or inp.get('path') or ''
-                    self.tools[b.get('id')] = (name, target)
-                    out.append(('tool', f'{name} {detail}'.strip(), {'tool': name, 'id': b.get('id')}))
+                    tool_id = b.get('id')
+                    self.tools[tool_id] = (name, target)
+                    out.append(('tool', f'{name} {detail}'.strip(), {'tool': name, 'id': tool_id}))
+                    if tool_id and name in ('Agent', 'Task'):
+                        out.append(self._subagent(ev, tool_id, 'start', inp.get('description') or name))
+                    if name in ('TodoWrite', 'TaskCreate', 'TaskUpdate'):
+                        steps = inp.get('todos') if name == 'TodoWrite' else [inp]
+                        if isinstance(steps, list):
+                            out.append(('plan_update', '', {'steps': steps, 'tool': name}))
             self._streamed.clear()
             u = msg.get('usage')
             if isinstance(u, dict):
@@ -506,14 +578,27 @@ class MessageStream(_JsonParser):
             content = (ev.get('message') or {}).get('content')
             for b in content if isinstance(content, list) else []:
                 if isinstance(b, dict) and b.get('type') == 'tool_result':
-                    name, target = self.tools.pop(b.get('tool_use_id'), ('', ''))
+                    tool_id = b.get('tool_use_id')
+                    name, target = self.tools.pop(tool_id, ('', ''))
                     err = bool(b.get('is_error'))
                     out.append(('tool_end', name + (' error' if err else ' ok'),
-                                {'tool': name, 'id': b.get('tool_use_id'), 'is_error': err}))
+                                {'tool': name, 'id': tool_id, 'is_error': err}))
                     if name in self.file_tools and target and not err:
                         out.append(('file', target, {'tool': name}))
+                    if name in ('Agent', 'Task'):
+                        status = 'failed' if err else 'completed'
+                        summary = b.get('content') if isinstance(b.get('content'), str) else name
+                        out.append(self._subagent(ev, tool_id, status, summary))
         elif t == 'rate_limit_event':
-            out.append(('quota', '', {'format': 'claude', 'value': ev.get('rate_limit_info') or {}}))
+            info = ev.get('rate_limit_info') or {}
+            out.append(('quota', '', {'format': 'claude', 'value': info}))
+            details = _object(info)
+            status = details.get('status')
+            resets_at = details.get('resetsAt') or details.get('resets_at')
+            state = re.sub(r'[-\s]+', '_', str(status or '').casefold())
+            if (any(word in state for word in ('throttl', 'wait', 'reject', 'rate_limit', 'backoff'))
+                    or (resets_at is not None and not state.startswith('allowed'))):
+                out.append(('rate_limit_backoff', '', {'resets_at': resets_at, 'status': status, 'info': info}))
         elif t == 'result':
             self._streamed.clear()
             if ev.get('subtype') == 'success':
@@ -524,7 +609,18 @@ class MessageStream(_JsonParser):
                 out.append(('usage', '', self._usage(ev['usage'], 'turn', cost_usd=ev.get('total_cost_usd'))))
             if ev.get('session_id'):
                 out.append(('handle', ev['session_id'], {}))
+        if parent:
+            status = {'completed': 'completed', 'failed': 'failed', 'stopped': 'failed'}.get(ev.get('status'), 'progress')
+            summary = ev.get('summary') or ev.get('description') or ev.get('text') or ''
+            out.append(self._subagent(ev, parent, status, summary))
         return out
+
+    @staticmethod
+    def _subagent(ev, task_id, status, summary):
+        summary = str(summary or '')[:400]
+        return ('subagent', summary, {'task_id': task_id, 'event_id': ev.get('uuid') or ev.get('event_id') or task_id,
+                                     'status': status, 'summary': summary,
+                                     'parent_tool_use_id': ev.get('parent_tool_use_id')})
 
     @staticmethod
     def _usage(u, scope, **extra):
@@ -539,9 +635,19 @@ class ThreadJsonl(_JsonParser):
     def feed(self, ev):
         t, item, out = ev.get('type', ''), ev.get('item') or {}, []
         it = item.get('type', '')
-        limits = ev.get('rate_limits') or (ev.get('payload') or {}).get('rate_limits')
+        payload = _object(ev.get('payload'))
+        limits = ev.get('rate_limits') or payload.get('rate_limits')
         if isinstance(limits, dict):
             out.append(('quota', '', {'format': 'codex', 'value': limits}))
+        if t == 'compacted' or (t == 'event_msg' and payload.get('type') == 'context_compacted'):
+            out.append(('compact', '', _object(ev.get('compact_metadata') or payload.get('compact_metadata'))))
+        for plan in (ev, payload, item):
+            if any(plan.get(key) in ('update_plan', 'plan_update', 'todo_list') for key in ('type', 'name', 'tool')):
+                args = _object(plan.get('arguments') or plan.get('input')) or plan
+                steps = _plan_steps(args, ('plan', 'steps', 'items'))
+                if steps is not None:
+                    out.append(('plan_update', '', {'steps': steps, 'explanation': args.get('explanation')}))
+                    break
         if t == 'thread.started' and ev.get('thread_id'):
             out.append(('handle', ev['thread_id'], {}))
         elif t == 'item.started' and it not in ('agent_message', 'reasoning'):
@@ -589,6 +695,9 @@ class StepStream(_JsonParser):
         self.completed = set()
         self.file_steps = {}
         self.file_tools = {_tool_key(name) for name in (ad or {}).get('file_tools', _STEP_FILE_TOOLS)}
+        self._cumulative_result = (ad or {}).get('result_usage_cumulative', True)
+        self._seen_step_usage = set()
+        self._step_usage_sum = dict.fromkeys(('input', 'cache_read', 'cache_write', 'output', 'thinking'), 0)
 
     def feed(self, ev):
         name, out = ev.get('event'), []
@@ -623,8 +732,26 @@ class StepStream(_JsonParser):
                                                    'exit_code': body.get('exit_code')}))
                     if not failed and _tool_key(tool) in self.file_tools:
                         out.extend(_step_file_events(tool, updates))
-            if isinstance(body.get('usage'), dict):
-                out.append(('usage', '', self._usage(body['usage'], 'call')))
+                if _tool_key(tool) == 'updatesteps':
+                    wrapper = _object(body.get('tool_call') or body.get('tool_use') or body.get(stype))
+                    args = _object(body.get('arguments') or body.get('input')
+                                   or wrapper.get('arguments') or wrapper.get('input'))
+                    if (steps := _plan_steps(args or body, ('steps', 'Steps'))) is not None:
+                        out.append(('plan_update', '', {'steps': steps}))
+            usage = body.get('usage')
+            if isinstance(usage, dict):
+                call = self._usage(usage, 'call')
+                if not self._cumulative_result:
+                    out.append(('usage', '', call))
+                elif state in _STEP_TERMINAL and idx not in self._seen_step_usage:
+                    if idx is not None and usage:
+                        self._seen_step_usage.add(idx)
+                        for key in self._step_usage_sum:
+                            self._step_usage_sum[key] += call[key]
+                    out.append(('usage', '', call))
+        elif name == 'update_steps':
+            if (steps := _plan_steps(body or ev, ('steps', 'Steps'))) is not None:
+                out.append(('plan_update', '', {'steps': steps}))
         elif name == 'result':
             denied = body.get('denied_actions')
             if isinstance(denied, list) and denied:
@@ -637,8 +764,18 @@ class StepStream(_JsonParser):
                 out.append(('final', body.get('response') or '', {}))
             else:
                 out.append(('error', str(body.get('error') or body.get('status') or name), {'terminal': True}))
-            if isinstance(body.get('usage'), dict):
-                out.append(('usage', '', self._usage(body['usage'], 'turn')))
+            usage = body.get('usage')
+            if not self._cumulative_result:
+                if isinstance(usage, dict):
+                    out.append(('usage', '', self._usage(usage, 'turn')))
+            else:
+                if isinstance(usage, dict):
+                    session_usage = {**self._usage(usage, 'session'), 'cumulative': True}
+                    out.append(('usage', '', session_usage))
+                if self._seen_step_usage:
+                    out.append(('usage', '', {**self._step_usage_sum, 'scope': 'turn'}))
+                elif isinstance(usage, dict):
+                    out.append(('usage', '', {**session_usage, 'scope': 'turn'}))
         return out
 
     @staticmethod
@@ -755,6 +892,23 @@ def _template_flags(template):
                 yield token.split("=", 1)[0]
 
 
+def _place_parent_options(template, parent_flags):
+    """Move configured value options before the innermost subcommand."""
+    command = _command_path(template)
+    if not parent_flags or len(command) < 2:
+        return template
+    parent, local = [], []
+    remaining = iter(template[len(command):])
+    for part in remaining:
+        if parent_flags.intersection(_template_flags([part])):
+            parent.append(part)
+            if isinstance(part, str) and "=" not in part:
+                parent.append(next(remaining))
+        else:
+            local.append(part)
+    return [*command[:-1], *parent, command[-1], *local]
+
+
 def _security_flags(ad, mode, access):
     required = _mode_policy(ad, "hard_security", mode)
     flags = set(_template_flags(ad.get(mode)))
@@ -824,6 +978,10 @@ def cli_probe(hub_dir, harness, *, adapter=None, mode=None, access=None, refresh
     for action in ([mode] if mode is not None else modes or ["new"]):
         path = paths.get(action, ())
         available = set(flags.get(" ".join(path), ()))
+        parent_flags = set(_mode_policy(ad, "parent_flags", action).values())
+        if parent_flags and len(path) > 1:
+            available -= parent_flags
+            available.update(parent_flags.intersection(flags.get(" ".join(path[:-1]), ())))
         observed[action] = sorted(available)
         missing.update(name for name, flag in _security_flags(ad, action, access).items() if flag not in available)
         optional[action] = {name: flag for name, flag in _mode_policy(ad, "optional_flags", action).items()
@@ -862,7 +1020,8 @@ def prepare_cli_argv(hub_dir, harness, mode, variables, *, access=None, adapter=
         raise BoardError("cannot remove an optional flag from an ungrouped access profile", 409)
     settings = {**variables, **(profile.get("vars") or {}), "access_args": profile_args, "extra_args": extras}
     # A security-relevant variable must actually expand into the final command.
-    args = expand_args(filtered, settings)
+    parent_flags = set(_mode_policy(ad, "parent_flags", mode).values())
+    args = expand_args(_place_parent_options(filtered, parent_flags), settings)
     present = set(_template_flags(args))
     missing = required - present
     if missing:
@@ -890,6 +1049,13 @@ def _object(value):
         except ValueError:
             return {}
     return value if isinstance(value, dict) else {}
+
+
+def _plan_steps(body, keys):
+    for key in keys:
+        if isinstance(body.get(key), list):
+            return body[key]
+    return None
 
 
 def _step_tool(body, step_type):

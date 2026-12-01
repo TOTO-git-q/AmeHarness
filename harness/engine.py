@@ -199,16 +199,29 @@ def record_checkpoint(hub_dir, project_id, checkpoint, *, stage=None, owner_seat
             seat = _seat(db, project["session_id"], owner_seat)
             if seat is None or _is_meta(seat):
                 raise BoardError("project owner must be an ordinary session seat")
-        content = {**(project["checkpoint"] or {}), **checkpoint, "goal": project["goal"],
+        previous = project["checkpoint"] or {}
+        content = {**previous, **checkpoint, "goal": project["goal"],
                    "acceptance": project["acceptance"], "stage": project["stage"] if stage is None else stage,
                    "owner_seat": project["owner_seat"] if owner_seat is None else owner_seat}
         gates = store._select_all(db, "SELECT id, criterion_id, attempt_id, command, cwd, exit_code, passed, "
-                                  "content_sha256, verified_execution, checkpoint_version, stale FROM gate_evidence "
+                                  "content_sha256, verified_execution, checkpoint_version, stale, git_commit FROM gate_evidence "
                                   "WHERE project_id=? ORDER BY created_at, rowid", project_id)
         content["gate_evidence"] = gates
-        db.execute("UPDATE projects SET checkpoint_version=checkpoint_version+1, checkpoint_json=?, "
+        last = content.get("last_turn")
+        attempt = last.get("attempt_id") if isinstance(last, dict) else None
+        latest = {gate["criterion_id"]: gate for gate in gates if gate["attempt_id"] == attempt}
+        content["gate_summary"] = [
+            {"criterion_id": gate["criterion_id"], "passed": bool(gate["passed"]),
+             "verified_execution": True, "head_commit": gate["git_commit"]}
+            for gate in latest.values() if gate["verified_execution"]
+        ]
+        if content == previous:
+            return project
+        metadata = {"gate_evidence", "gate_summary"}
+        changed = any(key not in previous or previous[key] != content[key] for key in content.keys() - metadata)
+        db.execute("UPDATE projects SET checkpoint_version=checkpoint_version+?, checkpoint_json=?, "
                    "stage=?, owner_seat=?, updated_at=? WHERE id=?",
-                   (store.dumps(content), content["stage"], content["owner_seat"], now_iso(), project_id))
+                   (int(changed), store.dumps(content), content["stage"], content["owner_seat"], now_iso(), project_id))
         return _project(db, project_id)
 
 
@@ -421,8 +434,12 @@ def _project_gates(db, project):
 
 
 def _final_turn(db, project):
-    return store._select_one(db, "SELECT * FROM turns WHERE session_id=? AND project_id=? "
-                             "ORDER BY turn_num DESC LIMIT 1", project["session_id"], project["id"])
+    return store._select_one(db, """
+        SELECT t.* FROM turns t LEFT JOIN settle_effects effect
+        ON effect.session_id=t.session_id AND effect.turn_id=t.id AND effect.effect_key='engine:finished'
+        WHERE t.session_id=? AND t.project_id=? AND COALESCE(json_extract(effect.result_json, '$.checkpoint_unchanged'), 0)=0
+        ORDER BY t.turn_num DESC LIMIT 1
+        """, project["session_id"], project["id"])
 
 
 def is_gate_valid(hub_dir, evidence_id, *, project_id=None, session_id=None):
@@ -1622,13 +1639,28 @@ def on_turn_finished(hub_dir, session_id, turn_id, *, output=None, now=None, con
                 project = _project(db, turn["project_id"], session_id)
                 previous = project["checkpoint"] or {}
                 failures = previous.get("failed_attempts") or []
-                if result["exit_code"] != 0 or result["status"] not in _SUCCESS \
-                        or result["receipt_status"] in {"failed", "blocked", "invalid_receipt"}:
+                failed = (result["exit_code"] != 0 or result["status"] not in _SUCCESS
+                          or result["receipt_status"] in {"failed", "blocked", "invalid_receipt"})
+                if failed:
                     failures = [*failures, result]
                 last = previous.get("last_turn") or {}
-                latest = result if result["turn_num"] >= last.get("turn_num", 0) else last
+                checkpoint = {"failed_attempts": failures}
+                if result["turn_num"] >= last.get("turn_num", 0):
+                    capsule = workspace.git_state_capsule(result["cwd"])
+                    steps = turn["steps"] or {}
+                    adapter = adapters.load_adapters(hub_dir).get(turn["harness"], {})
+                    if (not failed and result["receipt_status"] in {"done", None}
+                            and last.get("receipt_status") == "done" and last.get("exit_code") == 0
+                            and last.get("status") in _SUCCESS
+                            and result["attempt_id"] == last.get("attempt_id") and result["cwd"] == last.get("cwd")
+                            and capsule == previous.get("git_capsule") and not steps
+                            and seat and not adapters.needs_ws_lock(adapter, seat)):
+                        # Keep the gate bound to the work turn and recheck its input fingerprint at closure.
+                        effect["checkpoint_unchanged"] = True
+                    else:
+                        checkpoint.update(last_turn=result, workspace=result["cwd"], git_capsule=capsule)
                 effect["checkpoint_version"] = record_checkpoint(
-                    hub_dir, project["id"], {"last_turn": latest, "workspace": latest["cwd"], "failed_attempts": failures},
+                    hub_dir, project["id"], checkpoint,
                     session_id=session_id, conn=db)["checkpoint_version"]
             db.execute("INSERT INTO settle_effects (session_id, turn_id, effect_key, step_name, status, result_json, created_at) "
                        "VALUES (?, ?, ?, 'engine', 'done', ?, ?)", (*keys, store.dumps(effect), now_iso()))
