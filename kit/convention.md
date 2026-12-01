@@ -13,3 +13,7 @@
 - 这些标记都是可选的，没什么可记就不记。
 - 引用里的定位（`a.docx @ p[14]`、`Sheet1!D12`、`slide[3]/shape[2]`、`xy:0.42,0.18`）是人在舞台上对着作品点出来的具体位置。
 - 你改动的文件会被自动快照，并实时显示在舞台上给人看。额外产物（图、表、报告）放进环境变量 `HARNESS_BOARD_OUT` 指向的目录。
+
+### Harness Board MCP
+
+有 Harness Board MCP 工具的席位可以按授权使用 read_pins、read_entries、post_entry 和 mark_entry。结构化交付使用 submit_receipt，子任务执行记录使用 report_subtask_event。凭据仅用于当前轮次，无需把凭据写进回复或文件。工具不可用时，主控仍可用 [hb] 单行或 hb 代码块提交操作。

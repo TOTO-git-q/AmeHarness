@@ -1082,7 +1082,8 @@ def run_heartbeat_once(hub_dir, session_id, now=None, *, cfg=None):
         session = _session(db, session_id)
         auto = session["auto_cfg"] or {}
         lead = _seat(db, session_id, session["lead_seat"])
-    settings = config.merge_defaults(defaults.get("heartbeat", {}), auto.get("heartbeat") or {})
+    settings = config.merge_defaults(defaults.get("heartbeat", {}), defaults.get("meta_seats", {}))
+    settings = config.merge_defaults(settings, auto.get("heartbeat") or {})
     if "auto_wake" in auto:
         settings["auto_wake"] = auto["auto_wake"]
     settings = config.merge_defaults(settings, cfg or {})
@@ -1348,3 +1349,33 @@ def on_turn_finished(hub_dir, session_id, turn_id, *, output=None, now=None, con
                        "VALUES (?, ?, ?, 'engine', 'done', ?, ?)", (*keys, store.dumps(effect), now_iso()))
     fired = [] if meta else fire_due_continuations(hub_dir, session_id, now, conn=conn)
     return {"meta_report": None, **effect, "fired": fired, "dedup": bool(prior)}
+
+
+def run_meta(hub_dir, session_id, role):
+    """Admit a human-requested review through the same seat and quota guards."""
+    if role not in _ROLES:
+        raise BoardError("unknown meta role", 404)
+    defaults = config.load_defaults(hub_dir)
+    preset = defaults.get("seat_presets", {}).get(role, {})
+    definitions = adapters.load_adapters(hub_dir)
+    with store._read_snapshot(hub_dir) as db:
+        session = _session(db, session_id)
+        existing = _seat(db, session_id, session["lead_seat"])
+    available = _available_harnesses(definitions)
+    if existing and existing["harness"] not in available:
+        available.append(existing["harness"])
+    settings = config.merge_defaults(defaults.get("heartbeat", {}), defaults.get("meta_seats", {}))
+    preferred = settings.get(role, {}).get("prefer_harnesses", preset.get("prefer_harnesses", []))
+    candidates = list(dict.fromkeys([*(name for name in preferred if name in available), *available]))
+    template = (config.KIT / f"prompt.{role}.md").read_text(encoding="utf-8").strip()
+    now = _epoch()
+    metrics = collect(hub_dir, session_id, now)
+    with store.write_transaction(hub_dir) as db:
+        session = _session(db, session_id)
+        if session["status"] != "active":
+            raise BoardError("session archived", 409)
+        wake = _wake_meta(hub_dir, db, session, role, metrics, [], now, settings, template, definitions,
+                          candidates, preset)
+    if not wake:
+        raise BoardError("meta seat unavailable, busy, or rate limited", 409)
+    return wake

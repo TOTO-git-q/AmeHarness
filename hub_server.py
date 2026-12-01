@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""hub_server.py — thin HTTP + SSE facade over board.py (ARCHITECTURE.md §4).  No business logic lives here:
-every route translates to one board.* call.  Bound to 127.0.0.1 only; Host must be loopback; writes with a
-foreign Origin are refused, and a write that carries an Origin at all (= it comes from a browser page) must also
-carry this process's handshake token, which only the top-level workbench document is ever given."""
+"""Loopback HTTP and SSE facade over the SQLite board."""
 from __future__ import annotations
 
 import contextlib
@@ -20,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-import board as B
+from harness import adapters, browser, config, engine, facade as B, files, inbox, mcp_bridge, runner, store
 
 LOOPBACK = {'127.0.0.1', 'localhost', '::1', '[::1]'}
 WRITE_METHODS = {'POST', 'PUT', 'PATCH', 'DELETE'}
@@ -40,7 +37,6 @@ def _load_token() -> str:
     return secrets.token_urlsafe(32)
 
 
-TOKEN = _load_token()  # handed out only inside the top-level index page
 TOKEN_HEADER = 'X-HB-Token'
 TOKEN_META = 'hb-token'
 BODY_LIMIT = 4 << 20        # JSON bodies
@@ -71,27 +67,6 @@ def mime_for(name: str) -> str:
     return MIME.get(ext) or mimetypes.guess_type(name)[0] or 'application/octet-stream'
 
 
-_ADAPTER_CACHE = (None, None)
-_ADAPTER_LOCK = threading.Lock()
-
-
-def _adapters_cached():
-    global _ADAPTER_CACHE
-    with _ADAPTER_LOCK:
-        signature = []
-        for root in (B.ROOT / 'kit', B.hub()):
-            for name in ('adapters.json', 'defaults.json'):
-                path = root / name
-                try:
-                    stamp = path.stat().st_mtime_ns
-                except OSError:
-                    stamp = None
-                signature.append((path, stamp))
-        if _ADAPTER_CACHE[0] != signature:
-            _ADAPTER_CACHE = signature, B.load_adapters()
-        return _ADAPTER_CACHE[1]
-
-
 class Handler(BaseHTTPRequestHandler):
     server_version = 'harness-board'
     protocol_version = 'HTTP/1.1'
@@ -119,7 +94,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get('Origin') is None:
             return True
         return hmac.compare_digest((self.headers.get(TOKEN_HEADER) or '').encode('utf-8', 'replace'),
-                                   TOKEN.encode('utf-8'))
+                                   self.server.token.encode('utf-8'))
 
     def _send(self, code, body: bytes, ctype, extra=None):
         self.send_response(code)
@@ -193,7 +168,10 @@ class Handler(BaseHTTPRequestHandler):
         if not raw:
             return {}
         try:
-            return json.loads(raw.decode('utf-8-sig'))
+            value = json.loads(raw.decode('utf-8-sig'))
+            if not isinstance(value, dict):
+                raise B.BoardError('body must be a JSON object')
+            return value
         except ValueError:
             if (self.headers.get('Content-Type') or '').startswith('text/'):
                 return {'text': raw.decode('utf-8', 'replace')}
@@ -275,14 +253,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._discard_body()
                 raise B.BoardError(refusal, 403)
             self._read_body()
-            with B.hub_pinned():  # one data root for the whole request, whatever a hub switch does meanwhile
-                if method in WRITE_METHODS and urlsplit(self.path).path != '/api/hub':
-                    with B.HUB_GATE.shared():
-                        self._route(method)
-                else:
+            if method in WRITE_METHODS:
+                with B.HUB_GATE, B.hub_pinned():
+                    self._route(method)
+            else:
+                with B.hub_pinned():
                     self._route(method)
         except B.BoardError as ex:
             self._json({'ok': False, 'error': str(ex), **ex.extra}, ex.status)
+        except (TypeError, ValueError) as ex:
+            self._json({'ok': False, 'error': str(ex)}, 400)
         except (ConnectionError, BrokenPipeError):
             self.close_connection = True
         except Exception as ex:  # report, keep serving
@@ -306,6 +286,8 @@ class Handler(BaseHTTPRequestHandler):
                 res = B.set_hub_dir(b.get('hub_dir'), bool(b.get('migrate')))
                 old_hub, new_hub = Path(res['previous']), Path(res['hub'])
                 if B.path_key(old_hub) != B.path_key(new_hub):
+                    with B.hub_pinned(new_hub):
+                        self.server.token = _load_token()
                     # every event stream still reading the old root ends now; its client reconnects onto the new one
                     self.server.hub_epoch += 1
                     cur = B.read_json(old_hub / 'server.json', {}) or {}
@@ -316,6 +298,14 @@ class Handler(BaseHTTPRequestHandler):
                         except OSError:
                             pass
                 return self._json({'ok': True, **res})
+        if path == '/api/quota' and method == 'GET':
+            return self._json({'ok': True, 'quotas': B.quotas(q.get('refresh') == '1')})
+        mcp = re.fullmatch(r'/api/mcp/([A-Za-z0-9_-]+)', path)
+        if mcp and method == 'POST':
+            response = mcp_bridge.handle_http_rpc(B.hub(), mcp[1], self._raw())
+            return self._json(response) if response is not None else self._send(204, b'', 'application/json')
+        if path.startswith('/api/browser/'):
+            return self._browser(method, path.removeprefix('/api/browser/'), q)
         if path == '/api/kit' and method == 'GET':
             return self._json({'ok': True, **B.kit_list()})
         if path == '/api/sessions':
@@ -331,9 +321,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._session(method, m.group(1), m.group(2) or '', q)
         if path == '/api/adapters' and method == 'GET':
             refresh = str(q.get('refresh') or '').lower() in ('1', 'true', 'yes')
-            return self._json({'ok': True, 'adapters': B.adapters_public(refresh=refresh)})
+            return self._json({'ok': True, 'adapters': adapters.adapters_public(refresh=refresh, hub_dir=B.hub())})
         if path == '/api/lenses' and method == 'GET':
-            rev, lenses = B.lenses_scan(q.get('session') or None)
+            rev, lenses = files.lenses_scan(q.get('session') or None)
             return self._json({'ok': True, 'rev': rev, 'lenses': lenses})
         m = re.match(r'^/(?:api/)?kit/([^/]+)$', path)
         if m:
@@ -345,10 +335,10 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r'^/fs/([^/]+)/([^/]+)/(.+)$', raw)
         if m and method == 'GET':
             sid, step, p = unquote(m.group(1)), unquote(m.group(2)), unquote(m.group(3))
-            src = B.fs_locate(sid, step, p)
+            src = files.fs_locate(sid, step, p)
             return self._file(src, name=p, cache='no-cache' if step == 'live' else 'private, max-age=86400')
         if path.startswith('/lenses/') and method == 'GET':
-            return self._file(B.lens_locate(path[len('/lenses/'):]))
+            return self._file(files.lens_locate(path[len('/lenses/'):]))
         if method == 'GET' and path in ('/', '/index.html'):
             return self._index()
         if method == 'GET' and path.startswith('/ui/'):
@@ -362,7 +352,7 @@ class Handler(BaseHTTPRequestHandler):
         html = (B.ROOT / 'ui' / 'index.html').read_bytes()
         dest = (self.headers.get('Sec-Fetch-Dest') or '').strip().lower()
         if dest in ('', 'document'):
-            tag = f'<meta name="{TOKEN_META}" content="{TOKEN}">'.encode('utf-8')
+            tag = f'<meta name="{TOKEN_META}" content="{self.server.token}">'.encode('utf-8')
             html = html.replace(b'<head>', b'<head>\n' + tag, 1)
         self._send(200, html, 'text/html; charset=utf-8')
 
@@ -372,16 +362,40 @@ class Handler(BaseHTTPRequestHandler):
         if rest in ('', '/') and method == 'DELETE':
             return J({'ok': True, **B.delete_session(sid, q.get('confirm'))})
         rest = rest if rest not in ('', '/') else '/state'
+        if ((rest in ('/run', '/fork', '/release') and method == 'POST') or
+                (rest == '/queue' and method == 'DELETE')):
+            seat = config.path_component(q.get('seat') or self._body().get('seat'))
+            rest = f'/seats/{seat}{rest}'
+        if rest.split('/')[1] in ('projects', 'heartbeat', 'meta', 'approvals', 'subtasks'):
+            return self._v2_session(method, sid, rest, q)
+        if rest == '/wakes':
+            if method == 'GET':
+                return J({'ok': True, 'wakes': B.list_wakes(sid)})
+            if method == 'POST':
+                body = self._body()
+                result = B.cancel_wake(sid, int(body['cancel'])) if 'cancel' in body else B.schedule_wake(sid, body)
+                return J({'ok': True, **result})
+        wake = re.fullmatch(r'/wakes/(\d+)', rest)
+        if wake and method == 'DELETE':
+            return J({'ok': True, **B.cancel_wake(sid, int(wake[1]))})
+        file_route = re.fullmatch(r'/fs/([^/]+)/(.+)', rest)
+        if file_route and method == 'GET':
+            step, path = file_route.groups()
+            source = files.fs_locate(sid, step, path)
+            return self._file(source, name=path, cache='no-cache' if step == 'live' else 'private, max-age=86400')
         if rest == '/archive' and method == 'POST':
             return J({'ok': True, 'session': B.archive_session(sid, bool(self._body().get('stop')))})
         if rest == '/unarchive' and method == 'POST':
             return J({'ok': True, 'session': B.unarchive_session(sid)})
-        if rest == '/stop' and method == 'POST':
-            return J({'ok': True, **B.stop_all(sid, bool(self._body().get('clear_queues')))})
+        if rest in ('/stop', '/stop_all') and method == 'POST':
+            body = self._body()
+            if rest == '/stop' and (body.get('seat') or body.get('turn')):
+                return J({'ok': True, **B.stop(sid, body.get('seat'), body.get('turn'))})
+            return J({'ok': True, **B.stop_all(sid, bool(body.get('clear_queues')))})
         if rest == '/topology' and method == 'GET':
             return J({'ok': True, **B.topology(sid)})
         if rest == '/uploads' and method == 'POST':
-            return J({'ok': True, **B.upload(sid, q.get('name') or 'upload', self._raw())})
+            return J({'ok': True, **files.upload(sid, q.get('name') or 'upload', self._raw())})
         if rest == '/events' and method == 'GET':
             return self._sse(sid, q.get('after') or self.headers.get('Last-Event-ID'))
         if rest == '/state' and method == 'GET':
@@ -431,14 +445,15 @@ class Handler(BaseHTTPRequestHandler):
                     return J({'ok': True, **B.worktree_merge(sid, seat)})
                 if act == 'run':
                     trigger = b.get('trigger')
-                    if trigger is not None and (type(trigger) is not int or not any(
-                            e['seq'] == trigger and seat in (e.get('to') or []) for e in B.load_entries(sid))):
-                        raise B.BoardError('trigger must address this seat', 400)
                     t = B.start_turn(sid, seat, text=b.get('text'), model=b.get('model'), effort=b.get('effort'),
                                      fresh=bool(b.get('fresh')), refs=b.get('refs'), detach=True,
                                      timeout=b.get('timeout_sec'), re_=b.get('re'), trigger=trigger,
-                                     allow_prose=bool(b.get('allow_prose')))
-                    return J({'ok': True, **t, 'turn': None} if t.get('queued') else {'ok': True, 'turn': t})
+                                     allow_prose=bool(b.get('allow_prose')), project_id=b.get('project_id'),
+                                     attempt_id=b.get('attempt_id'), separate=bool(b.get('separate')),
+                                     delivery_id=b.get('delivery_id'))
+                    if t.get('queued') or t.get('approval_pending'):
+                        return J({'ok': True, **t, 'turn': None})
+                    return J({'ok': True, 'turn': t})
                 if act == 'fork':
                     return J({'ok': True, 'seat': B.fork_seat(sid, seat, b)})
                 if act == 'stop':
@@ -448,19 +463,19 @@ class Handler(BaseHTTPRequestHandler):
         if rest == '/steps':
             if method == 'GET':
                 after = int(q.get('after') if q.get('after') not in (None, '') else -1)
-                return J({'ok': True, 'steps': [s for s in B.load_steps(B.sdir(sid)) if s['n'] > after]})
+                return J({'ok': True, 'steps': files.load_steps(sid, after)})
             if method == 'POST':
-                return J({'ok': True, 'step': B.manual_step(sid, self._body().get('label') or '')})
+                return J({'ok': True, 'step': files.manual_step(sid, self._body().get('label') or '')})
         m = re.match(r'^/steps/(\d+)/restore$', rest)
         if m and method == 'POST':
-            return J({'ok': True, **B.restore(sid, int(m.group(1)), self._body().get('paths'))})
+            return J({'ok': True, **files.restore(sid, int(m.group(1)), self._body().get('paths'))})
         if rest == '/targets' and method == 'GET':
-            return J({'ok': True, **B.targets(sid, all_=q.get('all') in ('1', 'true'), q=q.get('q'),
+            return J({'ok': True, **files.targets(sid, all_=q.get('all') in ('1', 'true'), q=q.get('q'),
                                               limit=q.get('limit'))})
         if rest == '/resolve' and method == 'GET':
-            return J({'ok': True, **B.resolve(sid, q.get('path') or '', q.get('step') or 'live')})
+            return J({'ok': True, **files.resolve(sid, q.get('path') or '', q.get('step') or 'live')})
         if rest == '/turns' and method == 'GET':
-            return J({'ok': True, 'turns': B.list_turns(B.sdir(sid))})
+            return J({'ok': True, 'turns': B.list_turns(sid)})
         m = re.match(r'^/turns/([^/]+)(/live)?$', rest)
         if m and method == 'GET':
             if m.group(2):
@@ -468,89 +483,153 @@ class Handler(BaseHTTPRequestHandler):
             return J({'ok': True, 'turn': B.get_turn(sid, m.group(1))})
         raise B.BoardError('not found', 404)
 
-    # ---- SSE: polls the session's files, so turns run by any process (CLI, inbox, other facades) stream live
+
+    def _v2_session(self, method, sid, rest, q):
+        def send(**result):
+            return self._json({'ok': True, **result})
+
+        def select(*keys):
+            return {key: q[key] for key in keys if key in q}
+
+        parts = rest.strip('/').split('/')
+        resource = parts[0]
+        if resource == 'projects':
+            if len(parts) == 1:
+                if method == 'GET':
+                    return send(projects=B.list_projects(sid))
+                if method == 'POST':
+                    return send(project=B.project_action(sid, 'create', body=self._body()))
+            if len(parts) == 2 and method == 'GET':
+                return send(project=B.project_action(sid, 'show', parts[1]))
+            if len(parts) == 3:
+                _, pid, action = parts
+                if action == 'continuations' and method == 'GET':
+                    return send(continuations=B.project_action(sid, action, pid, select('status')))
+                if action == 'continuations' and method == 'POST':
+                    return send(continuation=engine.register_continuation(
+                        B.hub(), pid, session_id=sid, **self._body()))
+                if method == 'POST' and action in ('pause', 'resume', 'checkpoint', 'gate'):
+                    result = B.project_action(sid, action, pid, self._body())
+                    return send(**{'evidence' if action == 'gate' else 'project': result})
+        elif resource == 'heartbeat':
+            if parts == ['heartbeat'] and method == 'GET':
+                return send(**B.heartbeat_status(sid))
+            if parts == ['heartbeat', 'once'] and method == 'POST':
+                return send(**B.heartbeat_once(sid))
+        elif resource == 'meta' and len(parts) == 2 and method == 'POST':
+            return send(**B.run_meta(sid, parts[1]))
+        elif resource == 'approvals':
+            if len(parts) == 1 and method == 'GET':
+                return send(approvals=B.list_approvals(sid, q.get('status')))
+            if len(parts) == 3 and parts[2] == 'decide' and method == 'POST':
+                return send(**B.decide_approval(sid, parts[1], self._body().get('decision')))
+        elif resource == 'subtasks':
+            if len(parts) == 1 and method == 'GET':
+                return send(**B.subtask_action(sid, 'list', select('task_id', 'parent_turn_id', 'project_id')))
+            if len(parts) == 2 and parts[1] == 'events' and method == 'GET':
+                return send(**B.subtask_action(sid, 'replay', {
+                    'after_hub_seq': int(q.get('after_hub_seq') or q.get('after') or 0), **select('task_id')}))
+            action = {('subtasks',): 'register', ('subtasks', 'events'): 'event',
+                      ('subtasks', 'import'): 'import'}.get(tuple(parts))
+            if action and method == 'POST':
+                return send(**B.subtask_action(sid, action, self._body()))
+        raise B.BoardError('not found', 404)
+
+    def _browser(self, method, action, q):
+        manager = self.server.browser_manager()
+        if action == 'status' and method == 'GET':
+            with store._read_snapshot(B.hub()) as db:
+                instances = store._select_all(db, 'SELECT * FROM browser_instances WHERE hub_id=? ORDER BY created_at',
+                                              manager.hub_id)
+                bindings = store._select_all(db, 'SELECT b.* FROM browser_bindings b JOIN browser_instances i '
+                                             'ON b.instance_id=i.id WHERE i.hub_id=? ORDER BY b.updated_at', manager.hub_id)
+            return self._json({'ok': True, 'instances': instances, 'bindings': bindings,
+                               'takeover_active': any(binding['takeover_active'] for binding in bindings)})
+        if action == 'frame' and method == 'GET':
+            binding = q.get('binding_id')
+            if not binding:
+                raise B.BoardError('binding_id is required')
+            frame = manager.capture_frame(binding)
+            return self._json({'ok': True, 'frame': frame})
+        if method == 'POST':
+            body = self._body()
+            if action == 'start':
+                return self._json({'ok': True, 'instance': manager.start()})
+            if action == 'stop':
+                if not body.get('instance_id'):
+                    raise B.BoardError('instance_id is required')
+                return self._json({'ok': True, 'stopped': manager.stop(body['instance_id'])})
+            if action in ('input', 'takeover/begin', 'takeover/end'):
+                binding = body.get('binding_id')
+                if not binding:
+                    raise B.BoardError('binding_id is required')
+                if action == 'input':
+                    result = manager.send_input(binding, body.get('kind'), human=bool(body.get('human', True)),
+                                                **(body.get('params') or {}))
+                    return self._json({'ok': True, 'result': result})
+                change = manager.begin_takeover if action.endswith('/begin') else manager.end_takeover
+                return self._json({'ok': True, 'binding': change(binding)})
+        raise B.BoardError('not found', 404)
+
     def _sse(self, sid, after):
-        d = B.sdir(sid)
-        epoch = self.server.hub_epoch  # this stream belongs to the data root it was opened on
-        rows = B.load_entries(d)
-        head = rows[-1]['seq'] if rows else 0
+        root, epoch = B.hub(), self.server.hub_epoch
+        with store._read_snapshot(root) as db:
+            head = db.execute('SELECT COALESCE(MAX(seq),0) FROM entries WHERE session_id=?', (sid,)).fetchone()[0]
+            live = db.execute('SELECT COALESCE(MAX(id),0) FROM turn_live_events WHERE session_id=?', (sid,)).fetchone()[0]
+            step = db.execute('SELECT COALESCE(MAX(n),-1) FROM steps WHERE session_id=?', (sid,)).fetchone()[0]
         seq = int(after) if after not in (None, '') else head
+        lens_every = float(config.dflt('server', 'lens_scan_sec', 10, hub_dir=root) or 10)
+        lens_rev = files.lenses_scan(sid)[0]
 
-        def emit(event, data, id_=None):
-            msg = f'event: {event}\n' + (f'id: {id_}\n' if id_ is not None else '')
-            msg += 'data: ' + json.dumps(data, ensure_ascii=False).replace('\n', '\\n') + '\n\n'
-            self.wfile.write(msg.encode('utf-8'))
+        def seat_snapshot():
+            seats = B.get_state(sid)['seats']
+            signature = [{key: value for key, value in seat.items() if key != 'idle_sec'} for seat in seats]
+            return seats, signature
 
-        tdir = d / 'turns'
+        def emit(event, data, id_):
+            raw = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
+            self.wfile.write(f'event: {event}\nid: {id_}\ndata: {raw}\n\n'.encode('utf-8'))
 
-        def directories():
-            return set(os.listdir(tdir)) if tdir.is_dir() else set()
-
-        known = directories()
-        offs = {}
-        finished = set()
-        for tid in B.inflight_turn_ids(d):
-            if tid not in known:
-                offs[tid] = 0
-                continue
-            rows, offset = B.read_jsonl_from(tdir / tid / 'live.jsonl', 0)
-            if any(row['ev'] == 'end' for row in rows):
-                finished.add(tid)
-            else:
-                offs[tid] = offset
-        lens_every = float(B.dflt('server', 'lens_scan_sec', 10) or 10)
-        step_off = (d / 'steps.jsonl').stat().st_size if (d / 'steps.jsonl').exists() else 0
-        seats_sig, lens_rev = None, B.lenses_scan(sid)[0]
-        last_ping = last_slow = last_lens = 0.0
-        # Baselines are taken before the headers go out: anything the client does after connecting is a change.
+        _, seats_sig = seat_snapshot()
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
         self.send_header('Cache-Control', 'no-cache')
         self.send_header('X-Accel-Buffering', 'no')
+        self.send_header('Connection', 'close')
         self.end_headers()
         self.close_connection = True
+        if self.command == 'HEAD':
+            return
+        last_ping = last_seats = last_lens = 0.0
         try:
             self.wfile.write(b'retry: 2000\n\n')
             while not self.server.stopping and self.server.hub_epoch == epoch:
-                if not (d / 'session.json').exists():  # destroyed
-                    break
-                if B.load_entries(d) and B.load_entries(d)[-1]['seq'] > seq:
-                    for e in B.get_log(sid, seq):
-                        emit('entry', e, e['seq'])
-                        seq = e['seq']
-                now = time.time()
-                candidates = set(B.inflight_turn_ids(d))
-                if now - last_slow >= 1.0:
-                    names = directories()
-                    candidates.update(names - known)
-                    known = names
-                for n in candidates - finished:
-                    offs.setdefault(n, 0)
-                for n in list(offs):
-                    evs, offs[n] = B.read_jsonl_from(tdir / n / 'live.jsonl', offs[n])
-                    for ev in evs:
-                        emit('turn', ev, seq)
-                        if ev['ev'] == 'end':
-                            finished.add(n)
-                            del offs[n]
-                            break
-                evs, step_off = B.read_jsonl_from(d / 'steps.jsonl', step_off)
-                for s in evs:
-                    emit('step', s, seq)
-                if now - last_slow >= 1.0:
-                    last_slow = now
-                    ad = _adapters_cached()
-                    seats = [B.seat_view(d, s, ad) for s in B.load_seats(d)]
-                    for s in seats:
-                        s.pop('idle_sec', None)  # changes every second; not a reason to push
-                    sig = json.dumps(seats, sort_keys=True, ensure_ascii=False)
-                    if sig != seats_sig:
-                        if seats_sig is not None:
-                            emit('seats', {'seats': [B.seat_view(d, s, ad) for s in B.load_seats(d)]}, seq)
-                        seats_sig = sig
+                with store._read_snapshot(root) as db:
+                    if not db.execute('SELECT 1 FROM sessions WHERE id=?', (sid,)).fetchone():
+                        break
+                    entries = store.get_log(root, sid, seq, conn=db)
+                    events = store._select_all(db, 'SELECT * FROM turn_live_events WHERE session_id=? AND id>? '
+                                              'ORDER BY id', sid, live)
+                for entry in entries:
+                    seq = entry['seq']
+                    emit('entry', entry, seq)
+                for row in events:
+                    live = row['id']
+                    data = {key: row[key] for key in ('i', 'ts', 'ev', 'text', 'data')}
+                    emit('turn', {**data, 'turn': row['turn_id'], 'seat': row['seat_id']}, seq)
+                for item in files.load_steps(sid, step):
+                    step = item['n']
+                    emit('step', item, seq)
+                now = time.monotonic()
+                if now - last_seats >= 1:
+                    last_seats = now
+                    seats, signature = seat_snapshot()
+                    if signature != seats_sig:
+                        seats_sig = signature
+                        emit('seats', {'seats': seats}, seq)
                 if now - last_lens >= lens_every:
                     last_lens = now
-                    rev, lenses = B.lenses_scan(sid)
+                    rev, lenses = files.lenses_scan(sid)
                     if rev != lens_rev:
                         lens_rev = rev
                         emit('lenses', {'rev': rev, 'lenses': lenses}, seq)
@@ -559,7 +638,7 @@ class Handler(BaseHTTPRequestHandler):
                     emit('ping', {'ts': B.now_iso(), 'seq': seq}, seq)
                 self.wfile.flush()
                 time.sleep(0.25)
-        except (ConnectionError, BrokenPipeError, OSError, B.BoardError):  # client gone, or session destroyed
+        except (OSError, B.BoardError):
             pass
 
 
@@ -567,84 +646,103 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
     stopping = False
-    hub_epoch = 0  # bumped by every hub switch; event streams opened before it end
+    hub_epoch = 0
+
+    def browser_manager(self):
+        root = B.hub()
+        with self.browser_lock:
+            if root not in self.browsers:
+                self.browsers[root] = browser.BrowserManager(root)
+            return self.browsers[root]
 
 
-def _background(srv: Server):
-    """Maintain sessions and deliver alarms and inbox requests on the pinned data root."""
-    last_wake = 0.0
-    while not srv.stopping:
+def _background(srv):
+    """Recover and run scheduled work after opening the listening socket."""
+    next_sweep, next_quota = 0, 0
+    heartbeat_at = {}
+
+    def run(label, action, *args):
         try:
-            with B.hub_pinned(), B.HUB_GATE.shared(timeout=5):
-                base = B.sessions_dir()
-                if time.time() - last_wake >= float(B.wake_policy().get('sweep_sec', 10)):
-                    last_wake = time.time()
-                    for d in (sorted(base.iterdir()) if base.is_dir() else []):  # alarms seats set (8.22)
-                        if not (d / 'session.json').is_file():
-                            continue
-                        try:
-                            B.recover(d.name, throttle=3)
-                        except Exception as ex:
-                            sys.stderr.write(f'[hub] recover {d.name}: {ex!r}\n')
-                        try:
-                            B.fire_due_wakes(d.name)
-                        except Exception as ex:
-                            sys.stderr.write(f'[hub] wake {d.name}: {ex!r}\n')
-                for d in (sorted(base.iterdir()) if base.is_dir() else []):
-                    if not B.inbox_has_work(d):
-                        continue
-                    try:
-                        B.ingest_inbox(d.name)
-                    except Exception as ex:
-                        sys.stderr.write(f'[hub] inbox {d.name}: {ex!r}\n')
-        except B.BoardError:
-            pass  # a switch is in progress: next sweep
+            return action(*args)
+        except Exception as error:
+            print(f'[hub] {label}: {error!r}', file=sys.stderr)
+            return None
+
+    while not srv.stopping:
+        with B.hub_pinned():
+            root = B.hub()
+            if getattr(srv, 'maintenance_epoch', None) != srv.hub_epoch:
+                srv.maintenance_epoch = srv.hub_epoch
+                next_sweep, next_quota = 0, 0
+                heartbeat_at.clear()
+            now = time.monotonic()
+            sweep = now >= next_sweep
+            if sweep:
+                next_sweep = now + float(B.wake_policy().get('sweep_sec', 10))
+            heartbeat = config.dflt('heartbeat', fallback={}, hub_dir=root)
+            sessions = run('list sessions', B.list_sessions) or []
+            for session in sessions:
+                if srv.stopping:
+                    break
+                sid = session['id']
+                if session['status'] != 'active':
+                    continue
+                if sweep:
+                    run(f'recover {sid}', B.recover, sid)
+                    fired = run(f'continuations {sid}', engine.fire_due_continuations, root, sid)
+                    for admission in fired or []:
+                        run(f'launch continuation {sid}', runner.spawn_admitted, root, sid, admission)
+                    run(f'wake {sid}', B.fire_due_wakes, sid)
+                if inbox.inbox_has_work(config.session_dir(root, sid)):
+                    run(f'inbox {sid}', inbox.ingest_inbox, root, sid)
+                interval = float(heartbeat.get('interval_sec', 60))
+                if heartbeat.get('enabled', True) and interval > 0 and now >= heartbeat_at.get(sid, 0):
+                    heartbeat_at[sid] = now + interval
+                    run(f'heartbeat {sid}', B.heartbeat_once, sid)
+            if now >= next_quota:
+                next_quota = now + 900
+                run('quota', lambda: B.quotas(collect=True))
         time.sleep(0.4)
 
 
-def make_server(port=47800) -> Server:
+def make_server(port=47800):
     srv = Server(('127.0.0.1', int(port)), Handler)
+    srv.token = _load_token()
+    srv.browsers = {}
+    srv.browser_lock = threading.Lock()
     return srv
 
 
-def serve(port=47800) -> int:
+def serve(port=47800):
     try:
         srv = make_server(port)
-    except OSError as ex:
-        sys.stdout.write(json.dumps({'ok': False, 'error': f'cannot bind 127.0.0.1:{port}: {ex}'}) + '\n')
-        sys.stdout.flush()
+    except OSError as error:
+        print(json.dumps({'ok': False, 'error': f'cannot bind 127.0.0.1:{port}: {error}'}), flush=True)
         return 1
     port = srv.server_address[1]
     url = f'http://127.0.0.1:{port}'
-    for s in B.list_sessions():  # reclaim turns orphaned by a crash before we start serving
-        try:
-            B.recover(s['id'])
-        except Exception as ex:
-            sys.stderr.write(f'[hub] recover {s["id"]}: {ex!r}\n')
+    print(json.dumps({'ok': True, 'port': port, 'url': url, 'pid': os.getpid()}), flush=True)
     info = {'port': port, 'pid': os.getpid(), 'pid_ctime': B.process_create_time(os.getpid()), 'url': url,
             'started': B.now_iso()}
-    B.hub().mkdir(parents=True, exist_ok=True)
     B.write_json_atomic(B.hub() / 'server.json', info)
-    sys.stdout.write(json.dumps({'ok': True, 'port': port, 'url': url, 'pid': os.getpid()}) + '\n')
-    sys.stdout.flush()
-    threading.Thread(target=_background, args=(srv,), daemon=True).start()
+    thread = threading.Thread(target=_background, args=(srv,), daemon=True)
+    thread.start()
     try:
         srv.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
         pass
     finally:
         srv.stopping = True
-        cur = B.read_json(B.hub() / 'server.json', {}) or {}
-        if cur.get('pid') == os.getpid():
-            try:
-                os.remove(B.hub() / 'server.json')
-            except OSError:
-                pass
+        srv.server_close()
+        path = B.hub() / 'server.json'
+        if (B.read_json(path, {}) or {}).get('pid') == os.getpid():
+            with contextlib.suppress(OSError):
+                path.unlink()
     return 0
 
 
 if __name__ == '__main__':
     import argparse
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--port', type=int, default=47800)
-    sys.exit(serve(ap.parse_args().port))
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--port', type=int, default=47800)
+    sys.exit(serve(parser.parse_args().port))

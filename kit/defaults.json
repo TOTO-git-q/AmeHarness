@@ -38,11 +38,21 @@
       "seat_sep": " · "
     }
   },
-  "auto": {"relay": true, "max_hops": 8},
+  "auto": {"relay": true, "max_hops": 8, "confirm_dispatch": false},
+  "heartbeat": {
+    "enabled": true,
+    "interval_sec": 60,
+    "auto_wake": false,
+    "quiet_hours": [22, 7]
+  },
+  "meta_seats": {
+    "curator": {"cooldown_sec": 7200, "max_per_day": 4, "max_quota_ratio": 0.95},
+    "critic": {"cooldown_sec": 14400, "max_per_day": 4, "max_quota_ratio": 0.95}
+  },
   "seat": {"access": "write", "scope": "addressed", "worktree": false,
            "lease_policy": {"rotate_on_compact": true, "max_ctx_ratio": 0.6}},
   "lead_mounts": ["kit/lead.md", "kit/harnesses.md"],
-  "lead_seat": {"id": "lead", "label": "Lead", "scope": "all", "lease_policy": {"rotate_on_compact": true},
+  "lead_seat": {"id": "lead", "preset": "lead", "label": "Lead", "scope": "all", "lease_policy": {"rotate_on_compact": true},
                 "access_prefer": ["coord", "read"], "effort_prefer": []},
   "seat_presets": {
     "_doc": "Named seat templates. Creating or patching a seat with a preset copies its atomic fields into seats.json. Explicit seat fields take precedence, and auto_policy overrides individual keys. Seats with no preset keep the regular defaults.",
@@ -50,7 +60,7 @@
       "access": "coord",
       "receipt": null,
       "capabilities": [],
-      "mcp_tools": [],
+      "mcp_tools": ["read_pins", "read_entries", "read_metrics", "post_entry", "mark_entry", "propose_action", "manage_seat", "dispatch_turn", "stop_seat", "submit_receipt", "register_continuation", "list_continuations", "cancel_continuation", "report_subtask_event"],
       "auto_policy": {"meta": false, "no_relay": false, "no_trigger_meta": false, "hidden_when_ok": false}
     },
     "worker": {
@@ -64,14 +74,14 @@
       "access": "read",
       "receipt": "prose",
       "capabilities": [],
-      "mcp_tools": [],
+      "mcp_tools": ["read_pins", "read_entries", "read_metrics"],
       "auto_policy": {"meta": false, "no_relay": false, "no_trigger_meta": false, "hidden_when_ok": false}
     },
     "curator": {
       "access": "read",
       "receipt": "json",
       "capabilities": [],
-      "mcp_tools": [],
+      "mcp_tools": ["read_pins", "read_entries", "read_metrics", "submit_pin_diff"],
       "auto_policy": {"meta": true, "no_relay": true, "no_trigger_meta": true, "hidden_when_ok": true},
       "prefer_harnesses": []
     },
@@ -79,7 +89,7 @@
       "access": "read",
       "receipt": "json",
       "capabilities": [],
-      "mcp_tools": [],
+      "mcp_tools": ["read_pins", "read_entries", "read_metrics", "submit_critique"],
       "auto_policy": {"meta": true, "no_relay": true, "no_trigger_meta": true, "hidden_when_ok": true},
       "prefer_harnesses": []
     }

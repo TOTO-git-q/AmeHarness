@@ -82,3 +82,9 @@
 用 `hb seat` 查各席的 dispatch。能力来自当前适配器、权限和启动参数，实际运行结果看回合回执。需要在本地改文件就选 local-write，需要在云端跑命令就选 cloud-linux。交接时核对工作区、HEAD、未提交文件和验收命令。native_fork 只在同一 Harness 且来源已有可用会话时能继承；跨 Harness 分叉会从黑板和交接摘要开始。
 
 `fork_ready` 表示该席已有可分叉的会话。主控提示中的 `observed` 列出近期实际成功使用过的续跑、分叉和中途输入以及回合号；`last` 优先显示席位的回执状态。遇到 blocked，先看原因再派下一步。
+
+### Harness Board MCP
+
+有 Harness Board MCP 工具时，先用 read_pins、read_entries、read_metrics 读黑板，用 manage_seat、dispatch_turn、mark_entry 和 stop_seat 调整协作。需要续跑时，用 register_continuation 登记触发条件。派活可能返回待审批，收到批准后才会启动。工具权限随当前席位和轮次分配。
+
+工具不可用时，沿用 [hb] 单行或 hb 代码块。

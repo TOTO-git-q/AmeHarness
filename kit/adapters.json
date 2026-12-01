@@ -15,6 +15,8 @@
   },
   "_doc": "One entry per harness. exe: candidate argv prefixes (first that resolves wins; %VAR%/~ expanded). new/resume/fork: arg templates (fork = first turn of a forked seat: {handle} is the source's handle; without it the fork starts fresh); a nested list is a group dropped when any scalar placeholder in it is empty; a group that uses a list variable ({add_dir} {image} {image_dir} {access_args} {extra_args}) repeats once per element; access_args/extra_args are appended at the end when the template does not place them. access.<any name>: {args:[...], vars:{...}, lock?:'shared'} (shared = no workspace write lock; default exclusive). RULE: only mark a profile lock:'shared' when the harness itself keeps it from writing workspace files (read-only tools / sandbox); a profile that can edit files must stay exclusive, otherwise two turns write the same directory at once. A coordinating profile ('coord' here: read + shell for the blackboard CLI, no file-write tools) exists only where the harness can express exactly that. file_tools: tool names (claude-stream) whose successful result counts as a file write. ctx_window: optional context size hint for the UI. handle: uuid (kernel pre-generates {new_handle}) | stream (parser reports it). A resume template that uses {new_handle} switches the lease to that handle only after a successful turn. resume_fail: regexes on stderr/error text meaning the handle is gone. resume_handle_check: the harness silently starts a new conversation on a dead handle, so a different reported handle means lost. stdin_json: wrap the prompt into one JSON line ('{prompt}' is replaced). live_input: the CLI keeps reading stdin_json lines while it works (needs stdin_json): during a turn the kernel keeps its input open, writes each plain message that arrives for the seat (kit/prompt.inject.md) and closes the input once the CLI has answered; a message that got no answer goes back to the seat queue. usage_cumulative: the CLI reports its whole conversation's running token total at the end of a turn; the kernel turns it into this turn's share. session_log: where the CLI keeps its own record of a conversation ({glob} with {handle}) and the key paths in it for the latest context size (ctx), the context window (window) and a compaction record (compacted: key path -> value); read after each turn so rotation (lease_policy) sees the real context and the CLI's own compactions. resume_partial: the CLI's own record of a turn that was stopped or timed out (after it did something) can be resumed and holds what that turn did, so the lease moves on to it instead of staying where it was before the turn.models/efforts: optional hint lists (prefer model_discovery over static lists). model_discovery: {kind:'json-file'|'cli-tsv'|'cli-lines'|'cli-json', paths?, items_path?, exclude?, fields?, args?, skip_regex?} discovers models dynamically from local CLI caches or commands. HUB/adapters.json overrides/extends entries by name (shallow merge; null removes a key).",
   "claude": {
+    "capabilities": {"mcp": true, "mcp_transport": "stdio", "quota": "stream", "browser": false},
+    "mcp": {"format": "json", "args": [["--mcp-config", "{mcp_config}"]]},
     "dispatch": {"access":{"read":["local-read"],"coord":["local-read","local-shell"],"write":["local-read","local-write","local-shell"],"full":["local-read","local-write","local-shell"]}},
     "exe": [
       ["%APPDATA%/npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe"],
@@ -23,15 +25,15 @@
     ],
     "new": ["-p", "--safe-mode", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
             ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
-            "{access_args}", "{extra_args}",
+            "{access_args}", "{mcp_args}", "{extra_args}",
             "--session-id", "{new_handle}"],
     "resume": ["-p", "--safe-mode", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
-               "{access_args}", "{extra_args}",
+               "{access_args}", "{mcp_args}", "{extra_args}",
                "--resume", "{handle}", "--fork-session", "--session-id", "{new_handle}"],
     "fork": ["-p", "--safe-mode", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
              ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
-             "{access_args}", "{extra_args}",
+             "{access_args}", "{mcp_args}", "{extra_args}",
              "--resume", "{handle}", "--fork-session", "--session-id", "{new_handle}"],
     "access": {
       "read": {"args": ["--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", "Read,Glob,Grep"], "lock": "shared"},
@@ -77,6 +79,12 @@
     "timeout_sec": 3600
   },
   "codex": {
+    "capabilities": {"mcp": true, "mcp_transport": "stdio", "quota": "stream", "browser": false},
+    "mcp": {"format": "toml", "args": [
+      ["-c", "mcp_servers.harness_board.command={mcp_command}"],
+      ["-c", "mcp_servers.harness_board.args={mcp_launcher}"],
+      ["-c", "mcp_servers.harness_board.env_vars=[\"HARNESS_MCP_TOKEN\",\"HARNESS_HUB_DIR\"]"]
+    ]},
     "dispatch": {"access":{"read":["local-read","sandbox-shell","image-input"],"coord":["local-read","sandbox-shell","image-input"],"write":["local-read","local-write","local-shell","image-input"],"full":["local-read","local-write","local-shell","image-input"]}},
     "exe": [
       ["node", "%APPDATA%/npm/node_modules/@openai/codex/bin/codex.js"],
@@ -86,11 +94,11 @@
     "new": ["exec", ["-m", "{model}"], ["-c", "model_reasoning_effort={effort}"],
             "-c", "approval_policy=never", "--ignore-user-config", "-c", "windows.sandbox=unelevated",
             "-s", "{sandbox}", "-C", "{cwd}", ["--add-dir", "{add_dir}"], ["-i", "{image}"],
-            "--skip-git-repo-check", "--json", "{access_args}", ["--output-schema", "{receipt_schema}"], "{extra_args}", "-"],
+            "--skip-git-repo-check", "--json", "{access_args}", ["--output-schema", "{receipt_schema}"], "{mcp_args}", "{extra_args}", "-"],
     "resume": ["exec", "resume", "{handle}", ["-m", "{model}"], ["-c", "model_reasoning_effort={effort}"],
                "-c", "approval_policy=never", "--ignore-user-config", "-c", "windows.sandbox=unelevated",
                "-c", "sandbox_mode={sandbox}", ["-c", "sandbox_workspace_write.writable_roots={add_dirs_json}"], ["-i", "{image}"],
-               "--skip-git-repo-check", "--json", "{access_args}", ["--output-schema", "{receipt_schema}"], "{extra_args}", "-"],
+               "--skip-git-repo-check", "--json", "{access_args}", ["--output-schema", "{receipt_schema}"], "{mcp_args}", "{extra_args}", "-"],
     "access": {
       "read": {"vars": {"sandbox": "read-only"}, "lock": "shared"},
       "coord": {"vars": {"sandbox": "read-only"}, "lock": "shared"},
@@ -134,6 +142,7 @@
     "timeout_sec": 3600
   },
   "agy": {
+    "capabilities": {"mcp": false, "mcp_transport": null, "quota": "cli", "browser": false},
     "dispatch": {"access":{"read":["local-read","media-input"],"coord":["local-read","media-input"],"write":["local-read","local-write","local-shell","media-input"],"full":["local-read","local-write","local-shell","media-input"]}},
     "exe": [
       ["%LOCALAPPDATA%/agy/bin/agy.exe"],
@@ -182,6 +191,7 @@
     "timeout_sec": 3600
   },
   "gemini-web": {
+    "capabilities": {"mcp": false, "mcp_transport": null, "quota": null, "browser": true},
     "dispatch": {"access":{"read":["local-read-tools","attachments"],"coord":["local-read-tools","attachments"]},"flags":{"--bundle":"cloud-linux"},"disable_flags":{"--no-tools":"local-read-tools"}},
     "seat_presets": {
       "web-review": {"access": "read", "receipt": "prose"},

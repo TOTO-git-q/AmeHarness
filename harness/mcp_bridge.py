@@ -798,7 +798,8 @@ def handle_http_rpc(hub_dir, turn_token, body):
 def serve_stdio(hub_dir=None, turn_token=None, *, stdin=None, stdout=None):
     """Read and write one UTF-8 JSON-RPC message per line until EOF."""
     root = config.hub(hub_dir)
-    token = turn_token if turn_token is not None else os.environ.get("HARNESS_MCP_TURN_TOKEN")
+    token = turn_token if turn_token is not None else (os.environ.get("HARNESS_MCP_TOKEN") or
+                                                       os.environ.get("HARNESS_MCP_TURN_TOKEN"))
     reader = stdin if stdin is not None else sys.stdin.buffer
     writer = stdout if stdout is not None else sys.stdout
     for line in reader:

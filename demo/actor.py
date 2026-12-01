@@ -22,6 +22,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import store
+
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + '\n')
@@ -62,19 +65,14 @@ def cli(args, note):
 
 
 def trigger_of(hub, sid, tid):
-    t = json.loads((hub / 'sessions' / sid / 'turns' / tid / 'turn.json').read_text(encoding='utf-8'))
-    frm, text = t.get('trigger_from') or 'you', ''
-    seq = t.get('trigger')
+    turn = store.get_turn(hub, sid, tid)
+    frm = turn.get('trigger_from') or 'you'
+    seq = turn.get('trigger_seq')
     if seq:
-        for line in (hub / 'sessions' / sid / 'log.jsonl').read_text(encoding='utf-8').splitlines():
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            if e.get('seq') == seq:
-                text, frm = e.get('text') or '', e.get('from') or frm
-                break
-    return frm, text
+        rows = store.get_log(hub, sid, after=seq - 1, limit=1)
+        if rows and rows[0]['seq'] == seq:
+            return rows[0]['from'], rows[0]['text']
+    return frm, ''
 
 
 def pick(calls, used, frm, text):

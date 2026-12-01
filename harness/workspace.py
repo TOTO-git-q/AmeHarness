@@ -244,7 +244,7 @@ def _scan_paths(roots, patterns, hub_key):
                 dirs[:] = [name for name in dirs
                            if not _under_key(_lexical_key(_ordinary_path(os.path.join(current, name))), hub_key)]
             for name in names:
-                if _ignored(name, False, patterns):
+                if name == ".git" or _ignored(name, False, patterns):
                     continue
                 path = Path(current) / name
                 resolved = _realpath(path)
@@ -256,7 +256,7 @@ def _scan_paths(roots, patterns, hub_key):
 
 def _manifest(db, sid):
     rows = store._select_all(db, "SELECT * FROM file_manifest WHERE session_id=? ORDER BY path", sid)
-    head = db.execute("SELECT COALESCE(MAX(n),0) FROM steps WHERE session_id=?", (sid,)).fetchone()[0]
+    head = db.execute("SELECT COALESCE(MAX(n),-1) FROM steps WHERE session_id=?", (sid,)).fetchone()[0]
     return {_lexical_key(row["path"]): row for row in rows}, head
 
 
@@ -269,7 +269,7 @@ def _absolute_paths(paths, cwd):
 
 
 def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_id=None, own=None, evidence=None,
-          adapter_wrote=False, exclusive_scope=False, watch=(), exact=()):
+          adapter_wrote=False, exclusive_scope=False, watch=(), exact=(), force=False):
     """Hash outside SQLite and publish changes only against the scanned manifest generation."""
     hub_dir = config.hub(hub_dir)
     directory = config.session_dir(hub_dir, session_id)
@@ -280,6 +280,8 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
             raise BoardError("session not found", 404)
         old, head = _manifest(db, session_id)
         turns = dict(db.execute("SELECT id, seat_id FROM turns WHERE session_id=?", (session_id,)))
+        worktrees = [row[0] for row in db.execute(
+            "SELECT worktree_dir FROM seats WHERE session_id=? AND worktree_dir IS NOT NULL", (session_id,))]
     if turn_id:
         config.path_component(turn_id)
         if turn_id in turns and seat_id is not None and turns[turn_id] != seat_id:
@@ -303,7 +305,9 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
     hub_key = ws_key(hub_dir)
     roots = _absolute_paths(session["roots"] if session["roots"] is not None else [cwd], cwd)
     roots += [*owned, *_absolute_paths(watch, cwd), *_absolute_paths(exact, cwd)]
-    roots = [r for r in roots if not _under_key(ws_key(r), hub_key)]
+    worktree_base = ws_key(directory / "worktrees")
+    managed = [Path(path) for path in worktrees if _under_key(ws_key(path), worktree_base)]
+    roots = [r for r in roots if not _under_key(ws_key(r), hub_key)] + managed
     found, blocked = _scan_paths(dict.fromkeys(roots), pattern, hub_key)
     private_found, private_blocked = _scan_paths((p[0] for p in private.values()),
                                                 tuple(p for p in pattern if p.rstrip("/") != "out"), hub_key)
@@ -344,7 +348,7 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
             if missing_file:
                 changes.append((key, row["path"], "D", 0, None, None))
 
-    if not versions and not changes:
+    if not versions and not changes and not force:
         return None
     evidence = evidence or {}
     groups = defaultdict(list)
@@ -361,6 +365,8 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
         groups[source].append({"path": path, "change": change, "sha": digest, "size": size, "stored": bool(sha),
                                "provenance": source[0], "turn_id": source[1], "seat_id": source[2],
                                "observed_turn": source[3]})
+    if force and not groups:
+        groups["unknown", None, None, turn_id] = []
 
     stamp = now_iso()
     steps = []

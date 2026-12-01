@@ -65,7 +65,13 @@ def merge_defaults(base, overrides):
 
 
 def load_defaults(hub_dir=None) -> dict:
-    return merge_defaults(read_json(KIT / "defaults.json"), read_json(hub(hub_dir) / "defaults.json", {}) or {})
+    defaults = read_json(KIT / "defaults.json")
+    overrides = read_json(hub(hub_dir) / "defaults.json", {}) or {}
+    auto = overrides.get("auto")
+    # Existing hub-level auto settings can omit the new confirmation opt-in.
+    if isinstance(auto, dict) and "confirm_dispatch" not in auto and defaults.get("auto", {}).get("confirm_dispatch") is False:
+        defaults["auto"].pop("confirm_dispatch")
+    return merge_defaults(defaults, overrides)
 
 
 def dflt(section, key=None, fallback=None, *, hub_dir=None):

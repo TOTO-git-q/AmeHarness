@@ -226,7 +226,7 @@ def discover_models(name: str, ad: dict, refresh: bool = False) -> list:
 def adapters_public(refresh: bool = False, *, hub_dir=None) -> dict:
     """What a UI may know about each harness: enough to label seats and offer (never enforce) input hints."""
     fields = ('vendor', 'label', 'parser', 'handle', 'cache_ttl_sec', 'models', 'model_catalog', 'efforts',
-              'ctx_window', 'default_access', 'access_meta', 'dispatch', 'seat_presets')
+              'ctx_window', 'default_access', 'access_meta', 'dispatch', 'seat_presets', 'capabilities')
     out = {}
     for k, v in load_adapters(hub_dir).items():
         entry = {**{f: v.get(f) for f in fields if v.get(f) is not None}, 'access': sorted((v.get('access') or {}))}

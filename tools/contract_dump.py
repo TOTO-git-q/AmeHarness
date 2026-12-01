@@ -14,13 +14,17 @@ import board  # noqa: E402
 
 
 def cli_lines():
-    choices = board.build_parser()._subparsers._group_actions[0].choices
-    for name, parser in sorted(choices.items()):
-        options = []
+    def walk(parser, prefix=""):
         for action in parser._actions:
-            option = max(action.option_strings, key=len) if action.option_strings else action.dest
-            options.append(option + (' (required)' if action.required else ''))
-        yield f'{name}: {" ".join(sorted(options))}'
+            if isinstance(action, argparse._SubParsersAction):
+                for name, child in sorted(action.choices.items()):
+                    command = f"{prefix} {name}".strip()
+                    options = [max(item.option_strings, key=len) if item.option_strings else item.dest
+                               for item in child._actions if not isinstance(item, argparse._SubParsersAction)]
+                    yield f'{command}: {" ".join(sorted(options))}'
+                    yield from walk(child, command)
+
+    yield from walk(board.build_parser())
 
 
 def key_paths(obj, depth):
@@ -40,7 +44,7 @@ def kit_lines():
 
 
 def render():
-    kernel = '\n'.join(p.read_text(encoding='utf-8') for p in [ROOT / 'board.py', *(ROOT / 'kernel' / f'{n}.py' for n in board.KERNEL_PARTS)])
+    sources = '\n'.join(p.read_text(encoding='utf-8') for p in [ROOT / 'board.py', *sorted((ROOT / 'harness').glob('*.py'))])
     server = (ROOT / 'hub_server.py').read_text(encoding='utf-8')
     drivers = [path.read_text(encoding='utf-8') for path in (ROOT / 'drivers').glob('*.py')]
     http = re.findall(r'''['"](/api/[^'"\s]*)['"]''', server)
@@ -48,10 +52,10 @@ def render():
     sections = (
         ('CLI', cli_lines()),
         ('HTTP', http),
-        ('ENV', re.findall(r'HARNESS_[A-Z_]+', '\n'.join([kernel, server, *drivers]))),
+        ('ENV', re.findall(r'HARNESS_[A-Z_]+', '\n'.join([sources, server, *drivers]))),
         ('KIT', kit_lines()),
-        ('ENTRY KINDS', re.findall(r"'kind':\s*'([a-z_]+)'", kernel)),
-        ('SESSION FILES', re.findall(r"/ '([\w.-]+\.(?:json|jsonl|md|patch|log|txt|lock))'", kernel)),
+        ('ENTRY KINDS', re.findall(r"'kind':\s*'([a-z_]+)'", sources)),
+        ('SESSION FILES', re.findall(r"/ '([\w.-]+\.(?:json|jsonl|md|patch|log|txt|lock))'", sources)),
     )
     return '\n\n'.join('\n'.join([f'## {title}', '', *(f'- {line}' for line in sorted(set(lines)))])
                        for title, lines in sections) + '\n'
