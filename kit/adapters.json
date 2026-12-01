@@ -60,10 +60,10 @@
     "model_discovery": {
       "kind": "json-file",
       "paths": [
-        "~/.claude/cache/model-catalog/*-cc.json",
-        "~/.claude/cache/model-catalog/*-ccd.json"
+        "~/.claude/cache/model-catalog/*.json"
       ],
       "items_path": "catalog.config.models",
+      "aliases_path": "catalog.config.provider_alias_targets",
       "fields": {
         "id": "id",
         "label": "name",
@@ -111,6 +111,12 @@
                "-c", "approval_policy=never", "--ignore-user-config", "-c", "windows.sandbox=unelevated",
                "-c", "sandbox_mode={sandbox}", ["-c", "sandbox_workspace_write.writable_roots={add_dirs_json}"], ["-i", "{image}"],
                "--skip-git-repo-check", "--json", "{access_args}", ["--output-schema", "{receipt_schema}"], "{mcp_args}", "{extra_args}", "-"],
+    "fork": ["exec", "fork", "{handle}", ["-m", "{model}"], ["-c", "model_reasoning_effort={effort}"],
+             "-c", "approval_policy=never", "--ignore-user-config", "-c", "windows.sandbox=unelevated",
+             "-s", "{sandbox}", "-C", "{cwd}", ["--add-dir", "{add_dir}"], ["-i", "{image}"],
+             "--skip-git-repo-check", "--json", "{access_args}", ["--output-schema", "{receipt_schema}"], "{mcp_args}", "{extra_args}", "-"],
+    "_parent_flags_doc": "These options take values and belong to exec, so argv preparation places them before fork.",
+    "parent_flags": {"fork": ["-s", "-C", "--add-dir"]},
     "access": {
       "read": {"vars": {"sandbox": "read-only"}, "lock": "shared"},
       "coord": {"vars": {"sandbox": "read-only"}, "lock": "shared"},
@@ -150,7 +156,7 @@
       "full": {"label": "完全放权", "desc": "danger-full-access 无沙盒限制"}
     },
     "ctx_window": 400000,
-    "cache_ttl_sec": 300,
+    "cache_ttl_sec": 3600,
     "timeout_sec": 3600
   },
   "agy": {
@@ -204,7 +210,7 @@
     },
     "efforts": [],
     "ctx_window": 1000000,
-    "cache_ttl_sec": 300,
+    "cache_ttl_sec": null,
     "timeout_sec": 3600
   },
   "gemini-web": {
@@ -289,6 +295,7 @@
     "resume_handle_check": true,
     "resume_fail": ["打不开原来的对话"],
     "parser": "agy-stream",
+    "result_usage_cumulative": false,
     "clear_env": [],
     "models": [
       "auto",

@@ -432,6 +432,194 @@ def test_other_streams_emit_file_and_quota_events():
     assert codex.feed({"type": "event_msg", "payload": {"rate_limits": {"primary": {"used_percent": 30}}}})[0][0] == "quota"
 
 
+def test_agy_usage_separates_unique_steps_from_cumulative_result():
+    parser = adapters.make_parser(adapters.load_adapters()["agy"])
+
+    def step(index, state, **usage):
+        return parser.feed({"event": "step_update", "step_update": {
+            "step_index": index, "state": state, "step_type": "agent_response", "usage": usage}})
+
+    assert step(8, "ACTIVE", input_tokens=800) == []
+    assert step(8, "DONE", input_tokens=100, output_tokens=6)[0][2]["scope"] == "call"
+    assert step(8, "DONE", input_tokens=100, output_tokens=6) == []
+    step(9, "SUCCESS", input_tokens=30, cache_read_tokens=85, thinking_tokens=4)
+    result = {"event": "result", "result": {"status": "SUCCESS", "response": "done", "usage": {
+        "input_tokens": 900, "cache_read_tokens": 600, "output_tokens": 20}}}
+    assert parser.feed(result) == [
+        ("final", "done", {}),
+        ("usage", "", {"input": 900, "cache_read": 600, "cache_write": 0, "output": 20,
+                       "scope": "session", "thinking": 0, "cumulative": True}),
+        ("usage", "", {"input": 130, "cache_read": 85, "cache_write": 0, "output": 6,
+                       "scope": "turn", "thinking": 4}),
+    ]
+    del result["result"]["usage"]
+    assert parser.feed(result)[-1][2]["input"] == 130
+
+
+def test_result_only_usage_distinguishes_agy_from_gemini_web():
+    ads = adapters.load_adapters()
+    result = {"event": "result", "result": {"status": "SUCCESS", "response": "answer", "usage": {"input_tokens": 42}}}
+    agy = adapters.make_parser(ads["agy"]).feed(result)
+    assert [(data["scope"], data["cumulative"]) for event, _, data in agy if event == "usage"] == [
+        ("session", True), ("turn", True)]
+    web = adapters.make_parser(ads["gemini-web"])
+    assert web.feed(result) == [
+        ("final", "answer", {}),
+        ("usage", "", {"input": 42, "cache_read": 0, "cache_write": 0, "output": 0, "scope": "turn", "thinking": 0}),
+    ]
+    del result["result"]["usage"]
+    assert web.feed(result) == [("final", "answer", {})]
+
+
+def test_claude_subagent_lifecycle():
+    parser = adapters.MessageStream()
+
+    def events(row):
+        return [data for name, _, data in parser.feed(row) if name == "subagent"]
+
+    def tool(name, id_):
+        return {"type": "tool_use", "name": name, "id": id_, "input": {"description": "Read tests"}}
+
+    assert events({"type": "assistant", "uuid": "start", "message": {"content": [tool("Agent", "a")]}}) == [
+        {"task_id": "a", "event_id": "start", "status": "start", "summary": "Read tests", "parent_tool_use_id": None}]
+    assert events({"type": "assistant", "uuid": "progress", "parent_tool_use_id": "a", "summary": "Found tests"}) == [
+        {"task_id": "a", "event_id": "progress", "status": "progress", "summary": "Found tests",
+         "parent_tool_use_id": "a"}]
+    parser.feed({"type": "assistant", "message": {"content": [tool("Task", "b")]}})
+    finished = events({"type": "user", "uuid": "end", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "a", "content": "Reviewed"},
+        {"type": "tool_result", "tool_use_id": "b", "is_error": True},
+        {"type": "tool_result", "tool_use_id": "other"},
+    ]}})
+    assert [(data["task_id"], data["status"]) for data in finished] == [("a", "completed"), ("b", "failed")]
+    assert finished[0]["summary"] == "Reviewed"
+
+
+def test_live_plan_updates_from_all_three_streams():
+    todo = {"content": "Read tests", "status": "in_progress"}
+    create = {"subject": "Run tests", "description": "Run the foundation suite"}
+    update = {"taskId": "1", "status": "completed"}
+    tools = [("TodoWrite", {"todos": [todo]}), ("TaskCreate", create), ("TaskUpdate", update)]
+    content = [{"type": "tool_use", "id": str(i), "name": name, "input": data}
+               for i, (name, data) in enumerate(tools)]
+    events = adapters.MessageStream().feed({"type": "assistant", "message": {"content": content}})
+    assert [data for event, _, data in events if event == "plan_update"] == [
+        {"steps": [todo], "tool": "TodoWrite"}, {"steps": [create], "tool": "TaskCreate"},
+        {"steps": [update], "tool": "TaskUpdate"}]
+
+    plan = [{"step": "Run tests", "status": "pending"}]
+    args = {"plan": plan, "explanation": "Changes are ready"}
+    codex = adapters.ThreadJsonl()
+    events = codex.feed({"type": "item.completed", "item": {
+        "type": "mcp_tool_call", "tool": "update_plan", "arguments": json.dumps(args)}})
+    assert events == [("plan_update", "", {"steps": plan, "explanation": args["explanation"]}),
+                      ("tool_end", "mcp_tool_call", {"tool": "mcp_tool_call", "id": None})]
+    items = [{"text": "Run tests", "completed": True}]
+    assert codex.feed({"type": "item.updated", "item": {"type": "todo_list", "items": items}}) == [
+        ("plan_update", "", {"steps": items, "explanation": None})]
+
+    agy = adapters.StepStream()
+    events = agy.feed({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE",
+        "step_type": "tool_call", "tool_call": {"name": "update_steps", "arguments": {"Steps": plan}}}})
+    assert events[-1] == ("plan_update", "", {"steps": plan})
+    assert agy.feed({"event": "update_steps", "update_steps": {"steps": []}}) == [
+        ("plan_update", "", {"steps": []})]
+
+
+def test_live_compact_and_rate_limit_backoff_preserve_quota():
+    claude = adapters.MessageStream()
+    metadata = {"trigger": "auto", "pre_tokens": 100_000}
+    assert claude.feed({"type": "system", "subtype": "compact_boundary", "compact_metadata": metadata}) == [
+        ("compact", "", metadata)]
+    for info in ({"status": "rejected", "resetsAt": 1796292000}, {"status": "waiting"}, {"resetsAt": 1796292000}):
+        assert claude.feed({"type": "rate_limit_event", "rate_limit_info": info}) == [
+            ("quota", "", {"format": "claude", "value": info}),
+            ("rate_limit_backoff", "", {"resets_at": info.get("resetsAt"), "status": info.get("status"), "info": info})]
+    assert [event for event, _, _ in claude.feed({"type": "rate_limit_event", "rate_limit_info": {
+        "status": "allowed_warning", "resetsAt": 1796292000, "overageStatus": "rejected"}})] == ["quota"]
+
+    codex = adapters.ThreadJsonl()
+    assert codex.feed({"type": "compacted"}) == [("compact", "", {})]
+    assert codex.feed({"type": "event_msg", "payload": {"type": "context_compacted"}}) == [("compact", "", {})]
+
+
+def test_codex_session_log_prefers_unique_response_records_and_reads_window(tmp_path):
+    ad = adapters.load_adapters()["codex"]
+    ad["session_log"] = {**ad["session_log"], "glob": [str(tmp_path / "rollout-*-{handle}.jsonl")]}
+
+    def record(t, response_id, input_tokens, cached):
+        return {"type": "token_usage_record", "timestamp": f"2026-12-01T00:00:{t:02}Z", "payload": {
+            "response_id": response_id, "usage": {"input_tokens": input_tokens, "cached_input_tokens": cached}}}
+
+    def count(t, input_tokens, cached):
+        return {"type": "event_msg", "timestamp": f"2026-12-01T00:00:{t:02}Z", "payload": {
+            "type": "token_count", "info": {"model_context_window": 500000,
+                "last_token_usage": {"input_tokens": input_tokens, "cached_input_tokens": cached}}}}
+
+    def write_log(handle, *rows):
+        (tmp_path / f"rollout-date-{handle}.jsonl").write_text(
+            "\n".join(map(json.dumps, rows)) + '\n{"partial":', encoding="utf-8")
+
+    write_log("modern", record(1, "r1", 100, 25), count(2, 100, 25),
+              {"type": "event_msg", "payload": {"type": "context_compacted"}},
+              record(3, "r2", 60, 30), count(4, 60, 30), record(5, "r1", 100, 25))
+    assert adapters.read_session_log(ad, "modern") == {
+        "ctx": 60, "window": 500000, "compacted": True, "last_call_ts": "2026-12-01T00:00:03Z",
+        "first_call_hit_ratio": .25}
+    write_log("legacy", count(1, 10, 0), count(2, 90, 20), {"type": "compacted"})
+    assert adapters.read_session_log(ad, "legacy") == {
+        "ctx": 90, "window": 500000, "compacted": True, "last_call_ts": "2026-12-01T00:00:02Z",
+        "first_call_hit_ratio": 0}
+    write_log("unknown-ratio", record(1, "r1", 100, None), record(2, "r2", 200, 100))
+    assert adapters.read_session_log(ad, "unknown-ratio")["first_call_hit_ratio"] is None
+    assert adapters.read_session_log(ad, "missing") == {
+        "ctx": None, "window": None, "compacted": False, "last_call_ts": None, "first_call_hit_ratio": None}
+
+
+def test_effective_context_window_prefers_observed_then_local_catalog(tmp_path, monkeypatch):
+    ads = adapters.load_adapters()
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(adapters, "_MODEL_DISCOVER_CACHE", {})
+    codex = tmp_path / ".codex" / "models_cache.json"
+    codex.parent.mkdir()
+    codex.write_text(json.dumps({"models": [{"slug": "sol", "context_window": 500000}]}), encoding="utf-8")
+    claude = tmp_path / ".claude" / "cache" / "model-catalog" / "catalog.json"
+    claude.parent.mkdir(parents=True)
+    claude.write_text(json.dumps({"catalog": {"config": {
+        "models": [{"id": "claude-model", "runtime": {"max_input_tokens": 1000000}}],
+        "provider_alias_targets": {"opus": {"default": "claude-model"}},
+    }}}), encoding="utf-8")
+    assert adapters.effective_ctx_window(ads["codex"], "sol", 123456) == 123456
+    assert adapters.effective_ctx_window(ads["codex"], "sol", True) == 500000
+    assert adapters.effective_ctx_window(ads["claude"], "claude-model") == 1000000
+    assert adapters.effective_ctx_window(ads["claude"], "opus", 0) == 1000000
+    assert adapters.effective_ctx_window(ads["codex"], "unknown") == 400000
+    assert adapters.effective_ctx_window({"model_catalog": [{"id": "local", "ctx_window": 8000}]}, "local") == 8000
+    assert adapters.effective_ctx_window({"ctx_window": -1}, observed=1.5) is None
+
+
+def test_adapter_fork_uses_source_handle_and_calibrated_cache_ttls(tmp_path, monkeypatch):
+    ads = adapters.load_adapters(tmp_path)
+    assert ads["codex"]["cache_ttl_sec"] == 3600
+    assert ads["agy"]["cache_ttl_sec"] is None
+    codex = ads["codex"]
+    assert codex["fork"][:3] == ["exec", "fork", "{handle}"]
+    assert codex["handle"] == "stream" and "{new_handle}" not in json.dumps(codex["fork"])
+    assert not adapters.resume_switches_handle(codex)
+    monkeypatch.setattr(adapters, "cli_probe", lambda *_args, **_kw: {
+        "argv": ["codex"], "optional_unavailable": {"fork": {}}, "signals": []})
+    command = adapters.prepare_cli_argv(tmp_path, "codex", "fork", {
+        "handle": "source-handle", "new_handle": "unused", "model": "sol", "effort": None, "cwd": "project",
+        "add_dir": ["scratch", "out"], "image": [], "receipt_schema": "receipt.json",
+        "mcp_args": [], "extra_args": [],
+    }, access="write", adapter=codex)["argv"]
+    assert command == [
+        "codex", "exec", "-s", "workspace-write", "-C", "project", "--add-dir", "scratch", "--add-dir", "out",
+        "fork", "source-handle", "-m", "sol", "-c", "approval_policy=never", "--ignore-user-config",
+        "-c", "windows.sandbox=unelevated", "--skip-git-repo-check", "--json", "--output-schema", "receipt.json", "-"]
+
+
 def test_cli_probe_tracks_script_subcommands_and_fails_closed(foundation, tmp_path):
     hub, _, _ = foundation
     script = tmp_path / "local_cli.py"
