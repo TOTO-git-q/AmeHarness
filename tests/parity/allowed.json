@@ -1,0 +1,21 @@
+{
+  "settlement": true,
+  "scratch": true,
+  "queue_ownership": {
+    "scenario": "queue-behind-hold",
+    "intended_replies": ["第一", "第二"],
+    "legacy_prelaunch_race": ["第二", "fake reply"]
+  },
+  "unclosed": {
+    "kind": "msg",
+    "from": "黑板",
+    "to": [
+      "lead",
+      "you"
+    ],
+    "text": "```hb 块没有收尾（缺最后一行 ```），里面的命令都没执行：```hb\nseat x --harness fake-codex",
+    "seq": 3,
+    "refs": [],
+    "data": {}
+  }
+}

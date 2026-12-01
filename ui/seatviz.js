@@ -10,9 +10,11 @@ export const CELLS = 8;
 /** 0..1 context load: ctx_tokens against the seat's lease_policy cap, the window the CLI itself reported, or the
  *  adapter's ctx_window; else a log scale. */
 export function loadFrac(seat, adapters) {
-  const ctx = Number(seat?.metrics?.ctx_tokens || 0);
+  const raw = seat?.metrics?.ctx_tokens;
   const cap = capOf(seat, adapters);
-  if (!ctx) return { frac: 0, ctx, cap, scale: cap ? 'cap' : 'none' };
+  if (raw == null) return { frac: 0, ctx: null, cap, scale: 'unknown' };
+  const ctx = Number(raw);
+  if (!Number.isFinite(ctx) || ctx <= 0) return { frac: 0, ctx: 0, cap, scale: cap ? 'cap' : 'none' };
   if (cap > 0) return { frac: clamp(ctx / cap, 0, 1), ctx, cap, scale: 'cap' };
   return { frac: clamp(Math.log10(Math.max(ctx, 1000) / 1000) / 3, 0.04, 1), ctx, cap: null, scale: 'log' };
 }
@@ -21,6 +23,7 @@ export function capOf(seat, adapters) { return Number(seat?.lease_policy?.max_ct
 /** Cache temperature: bucket 0 (hot) .. 4 (cold), 'none' without a lease; `warm` = 1..0 share of the TTL left. */
 export function cacheTemp(seat, adapters) {
   if (!seat || seat.cache === 'none' || !(seat.lease && seat.lease.handle)) return { bucket: 'none', warm: 0 };
+  if (seat.cache === 'unknown') return { bucket: 'unknown', idle: seat.idle_sec, ttl: null, warm: 0 };
   const ttl = Number(adapters?.[seat.harness]?.cache_ttl_sec || 0);
   const idle = seat.idle_sec;
   if (seat.cache === 'cold') return { bucket: 4, idle, ttl, warm: 0 };
@@ -29,7 +32,7 @@ export function cacheTemp(seat, adapters) {
   return { bucket: clamp(Math.floor((idle / ttl) * 4), 0, 3), idle, ttl, warm, left: Math.max(0, ttl - idle) };
 }
 const TEMP_VARS = ['--ngo-pink', '--ngo-rose', '--ngo-orchid', '--ngo-graph-track', '--ngo-ice'];
-export const tempVar = (b) => (b === 'none' ? '--ngo-body' : TEMP_VARS[b]);
+export const tempVar = (b) => (b === 'none' || b === 'unknown' ? '--ngo-body' : TEMP_VARS[b]);
 
 export function avatar(id, label, { size = 32, running = false, cls = '' } = {}) {
   return h(`div.av${running ? '.bounce' : ''}${cls ? '.' + cls : ''}`, { style: { '--seat': seatColor(id), width: size + 'px', height: size + 'px', 'font-size': (size >= 32 ? 16 : 12) + 'px' } }, glyph(label || id));
@@ -43,10 +46,9 @@ export function cells(frac, n = CELLS) {
 /** Cache warmth: a flame while the cache is warm (paler in its last half before cooling), a snowflake once it is
  *  about to go or has gone cold, nothing when the seat holds no lease. The exact time left is in the hover bubble. */
 export function thermo(temp, big = false) {
-  if (temp.bucket === 'none') return null;
+  if (temp.bucket === 'none' || temp.bucket === 'unknown') return null;
   const name = temp.bucket >= 3 ? 'snowflake' : 'flame';
-  // drawn on a 32px grid; at half size the snowflake breaks up, so it is shown at its own size (2x where big)
-  return h(`span.cache-ico.b${temp.bucket}`, icon(name, big ? 64 : 32));
+  return h(`span.cache-ico.b${temp.bucket}`, icon(name, big ? 64 : 16));
 }
 export const swatch = thermo;
 
@@ -63,9 +65,10 @@ export function toolCells(tools, { max = 24, ahead = 0, tipFor = null } = {}) {
   const cells = [];
   for (let i = 0; i < list.length; i += per) {
     const group = list.slice(i, i + per);
-    const sq = h(`i${running >= i && running < i + per ? '.run' : '.done'}`);
+    const hasSub = group.some((x) => x.subagent);
+    const sq = h(`i${running >= i && running < i + per ? '.run' : '.done'}${hasSub ? '.sub' : ''}`);
     tip(sq, () => (group.length === 1 && tipFor ? tipFor(group[0])
-      : kv([['调用', `${i + 1}–${i + group.length}`], ['工具', [...new Set(group.map((x) => x.name).filter(Boolean))].join(' · ') || '—']])));
+      : kv([['调用', `${i + 1}–${i + group.length}`], ['工具', [...new Set(group.map((x) => (x.subagent ? '子任务·' : '') + (x.name || ''))).filter(Boolean)].join(' · ') || '—']])));
     cells.push(sq);
   }
   for (let k = Math.max(0, Math.min(ahead, max - cells.length)); k > 0; k--) cells.push(h('i'));
@@ -85,9 +88,10 @@ export function meters(seat, adapters) {
   const el = h('span.meters', cells(L.frac), thermo(T));
   tip(el, () => {
     const m = seat.metrics || {};
+    const ctxText = L.ctx == null ? '统计中' : fmtNum(L.ctx);
     return kv([
-      ['上下文', fmtNum(L.ctx) + (L.cap ? ` / ${fmtNum(L.cap)}` : L.scale === 'log' ? '（对数刻度）' : '')],
-      ['缓存', `${seat.cache || '—'}${T.ttl ? ` · 距变冷 ${fmtDur(T.left ?? 0)} / ${fmtDur(T.ttl)}` : ''}`],
+      ['上下文', ctxText + (L.cap ? ` / ${fmtNum(L.cap)}` : L.scale === 'log' ? '（对数刻度）' : '')],
+      ['缓存', `${seat.cache === 'unknown' ? '未知' : (seat.cache || '—')}${T.ttl && T.left != null ? ` · 距变冷 ${fmtDur(T.left)} / ${fmtDur(T.ttl)}` : ''}`],
       ['命中', seat.cache_hit != null ? (seat.cache_hit * 100).toFixed(1) + '%' : '—'],
       ['input / cache_read / cache_write / output', [m.input, m.cache_read, m.cache_write, m.output].map(fmtNum).join(' / ')],
       ['last_active', fmtTime(m.last_active)],

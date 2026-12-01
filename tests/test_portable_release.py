@@ -1,3 +1,7 @@
+import os
+
+import pytest
+
 import board as B
 
 
@@ -24,6 +28,7 @@ def test_hub_switch_uses_env_pointer(tmp_path, monkeypatch):
     assert not (program / 'hub_location.json').exists()
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='PATHEXT lookup of .exe is Windows-only')
 def test_adapters_public_resolves_cli_availability(tmp_path, monkeypatch):
     fake_exe = tmp_path / 'fake-harness.exe'
     fake_exe.touch(mode=0o755)

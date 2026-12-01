@@ -168,7 +168,62 @@ export class Api {
   clearQueue(id) { return this._s('DELETE', `/seats/${encodeURIComponent(id)}/queue`); }
   snapshot(label) { return this._s('POST', '/steps', label ? { label } : {}); }
   restore(n, paths) { return this._s('POST', `/steps/${n}/restore`, paths ? { paths } : {}); }
-  action({ method = 'POST', path, body }) { return this._s(String(method).toUpperCase(), path.startsWith('/') ? path : '/' + path, body); }
+  action(act) {
+    if (!act || typeof act !== 'object' || !act.path) throw new ApiError('无效的操作载荷', 400, act);
+    const { method = 'POST', path, body } = act;
+    return this._s(String(method).toUpperCase(), path.startsWith('/') ? path : '/' + path, body);
+  }
+  async quotas(refresh = false) {
+    const r = await this._opt('quota', 'GET', `/api/quota${refresh ? '?refresh=1' : ''}`);
+    return r ? list(r, 'quotas') : null;
+  }
+  async approvals(status = 'pending') {
+    const q = status ? `?status=${encodeURIComponent(status)}` : '';
+    const r = await this._s('GET', `/approvals${q}`, undefined, { quiet404: true });
+    return r ? list(r, 'approvals') : [];
+  }
+  decideApproval(id, decision) { return this._s('POST', `/approvals/${encodeURIComponent(id)}/decide`, { decision }); }
+  async projects() {
+    const r = await this._s('GET', '/projects', undefined, { quiet404: true });
+    return r ? list(r, 'projects') : [];
+  }
+  project(pid) { return this._s('GET', `/projects/${encodeURIComponent(pid)}`).then((r) => r.project || r); }
+  createProject(body) { return this._s('POST', '/projects', body); }
+  pauseProject(pid) { return this._s('POST', `/projects/${encodeURIComponent(pid)}/pause`, {}); }
+  resumeProject(pid) { return this._s('POST', `/projects/${encodeURIComponent(pid)}/resume`, {}); }
+  runProjectGate(pid, body) { return this._s('POST', `/projects/${encodeURIComponent(pid)}/gate/run`, body); }
+  closeProject(pid, force = false) { return this._s('POST', `/projects/${encodeURIComponent(pid)}/close`, { force: !!force }); }
+  async projectContinuations(pid, status = null) {
+    const q = status ? `?status=${encodeURIComponent(status)}` : '';
+    const r = await this._s('GET', `/projects/${encodeURIComponent(pid)}/continuations${q}`);
+    return list(r, 'continuations');
+  }
+  cancelContinuation(cid) { return this._s('POST', `/continuations/${encodeURIComponent(cid)}/cancel`, {}); }
+  heartbeat(once = false) {
+    return once ? this._s('POST', '/heartbeat/once', {})
+      : this._s('GET', '/heartbeat', undefined, { quiet404: true }).then((r) => (r && typeof r === 'object' && 'heartbeat' in r ? r.heartbeat : r));
+  }
+  runMeta(role) { return this._s('POST', `/meta/${encodeURIComponent(role)}`, {}); }
+  async subtasks() {
+    const r = await this._s('GET', '/subtasks', undefined, { quiet404: true });
+    return r ? list(r, 'subtasks') : [];
+  }
+  async subtaskEvents(afterSeq = 0) {
+    const r = await this._s('GET', `/subtasks/events?after_hub_seq=${encodeURIComponent(afterSeq)}`, undefined, { quiet404: true });
+    return r ? list(r, 'events') : [];
+  }
+  async subtaskConflicts() {
+    const r = await this._s('GET', '/subtasks/conflicts', undefined, { quiet404: true });
+    return r ? list(r, 'conflicts') : [];
+  }
+  browserStatus() { return this._req('GET', '/api/browser/status', undefined, { quiet404: true }); }
+  browserStart() { return this._req('POST', '/api/browser/start', {}); }
+  browserStop(instance_id) { return this._req('POST', '/api/browser/stop', { instance_id }); }
+  browserFrame(binding_id) { return this._req('GET', `/api/browser/frame?binding_id=${encodeURIComponent(binding_id)}`); }
+  browserInput(binding_id, kind, params = {}, human = true) { return this._req('POST', '/api/browser/input', { binding_id, kind, human, params }); }
+  browserTakeoverBegin(binding_id) { return this._req('POST', '/api/browser/takeover/begin', { binding_id }); }
+  browserTakeoverEnd(binding_id) { return this._req('POST', '/api/browser/takeover/end', { binding_id }); }
+  browserTakeoverAbandon(instance_id, reason = 'operator_abandoned') { return this._req('POST', '/api/browser/takeover/abandon', { instance_id, reason }); }
   /** §8.6 upload raw bytes → {path,url,sha,size}; null when the kernel has no upload endpoint. */
   async upload(name, bytes, type = 'application/octet-stream') {
     if (this.caps.uploads === false) return null;
@@ -189,12 +244,26 @@ export class Api {
     if (!this.hub) return null;
     return this.fsUrl(`${this.hub}/sessions/${this.sid}/turns/${tid}/${name}`, 'live');
   }
-  async turnFile(tid, name) {
+  async _fetchTurnFile(tid, name) {
     const u = this.turnFileUrl(tid, name);
     if (!u) return null;
     const r = await fetch(u, { cache: 'no-store' }).catch(() => null);
     if (!r || !r.ok) return null;
     return r.text();
+  }
+  async turnFile(tid, name) {
+    const text = await this._fetchTurnFile(tid, name);
+    if (text != null) return text;
+    if (name === 'diff.patch') return this._fetchTurnFile(tid, 'candidate.patch');
+    return null;
+  }
+  async turnPatch(tid) {
+    const cand = await this._fetchTurnFile(tid, 'candidate.patch');
+    if (cand != null && cand.trim()) return { text: cand, kind: 'candidate', name: 'candidate.patch' };
+    const diff = await this._fetchTurnFile(tid, 'diff.patch');
+    if (diff != null) return { text: diff, kind: 'diff', name: 'diff.patch' };
+    if (cand != null) return { text: cand, kind: 'candidate', name: 'candidate.patch' };
+    return null;
   }
 
   /* ------------------------------------------------------------ SSE */
@@ -220,7 +289,7 @@ export class Api {
       this._retry = 0; this._status(true);
       this._emit(type, data, ev.lastEventId ? Number(ev.lastEventId) : null);
     };
-    for (const t of ['entry', 'turn', 'step', 'seats', 'lenses', 'session', 'topology', 'ping']) es.addEventListener(t, handle(t));
+    for (const t of ['entry', 'turn', 'step', 'seats', 'lenses', 'session', 'topology', 'approval', 'subtask', 'project', 'browser', 'ping']) es.addEventListener(t, handle(t));
     es.onopen = () => { this._retry = 0; this._status(true); };
     es.onerror = () => {
       // We own reconnection so the resume point is always our own `after=<seq>`.
@@ -253,7 +322,7 @@ export function normTopology(t) {
   };
 }
 
-const LIVE = new Set(['running', 'queued']);
+const LIVE = new Set(['queued', 'starting', 'running', 'settling', 'waiting_workspace']);
 export function reduceTopology(st, steps = []) {
   const sess = st.session || {};
   const seats = st.seats || [];
@@ -271,11 +340,11 @@ export function reduceTopology(st, steps = []) {
     const leases = (s.past_leases || []).map((l) => ({ ...l, current: false }));
     if (s.lease && s.lease.handle) leases.push({ ...s.lease, current: true });
     const queue = (s.queue || []).map((q) => (typeof q === 'object' ? q.seq : q));
-    const status = rt && rt.status === 'running' ? 'running' : rt && rt.status === 'queued' ? 'queued' : s.running ? 'running' : queue.length ? 'queued' : 'idle';
+    const status = rt ? (rt.status === 'queued' ? 'queued' : 'running') : s.running ? 'running' : queue.length ? 'queued' : 'idle';
     return {
       id: s.id, label: s.label || s.id, parent_seat: parent, created_by: s.created_by ?? null, spawned_by_seq: s.spawned_by_seq ?? null,
       forked_from: s.forked_from || null, created: s.created ?? null,
-      status, running_turn: rt ? rt.id : null, waiting_on: rt && rt.waiting_on ? rt.waiting_on : null, queue, leases,
+      status, turn_status: rt ? rt.status : null, running_turn: rt ? rt.id : null, waiting_on: rt && rt.waiting_on ? rt.waiting_on : null, queue, leases,
       open_asks: asks.filter((a) => a.from === s.id && a.state === 'open').map((a) => a.seq),
       worklog_open: work.filter((w) => w.from === s.id && w.state === 'open').map((w) => w.seq),
     };

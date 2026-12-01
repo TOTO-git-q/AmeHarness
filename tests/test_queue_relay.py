@@ -1,8 +1,11 @@
 """§8.1 queue + continuation, §8.2 callback relay, §8.3 live markers, §8.9 topology."""
 import json
 
+import pytest
+
 import board as B
 from conftest import directive, release, runners_gone, wait_for
+from test_receipt import RECEIPT, _setup as receipt_session
 
 
 def turn(sid, tid):
@@ -44,6 +47,65 @@ def test_busy_say_queues_and_one_turn_digests_all(sess):
     assert reply['text'] == 'digested'
     live = B.turn_live(sid, t1['id'])
     assert live[-1]['data'].get('next_turn') == t2['id']
+
+
+@pytest.mark.parametrize('timeout,allow_prose', [(None, False), (30, True)])
+def test_qualified_busy_request_keeps_its_deadline_receipt_and_reply_destination(
+        hub, sess, monkeypatch, timeout, allow_prose):
+    sid = receipt_session(hub, sess)
+    hold = B.start_turn(sid, 'w', text=directive(hold='qualified', reply=json.dumps(RECEIPT)), detach=True)
+    wait_for(lambda: turn(sid, hold['id']).get('pid'))
+    original_inject = B.try_inject
+    attempted = []
+
+    def record_injection(d, tid, item, entry):
+        attempted.append(item['seq'])
+        return original_inject(d, tid, item, entry)
+
+    monkeypatch.setattr(B, 'try_inject', record_injection)
+    reply = 'allowed prose' if allow_prose else json.dumps(RECEIPT)
+    special = B.start_turn(sid, 'w', text='ONLY-THIS-TURN ' + directive(reply=reply),
+                           timeout=timeout, allow_prose=allow_prose, reply_to=['lead'],
+                           delivery_id='test:special', detach=True)
+    ordinary = B.start_turn(sid, 'w', text='LATER-REQUEST ' + directive(reply=json.dumps(RECEIPT)), detach=True)
+    assert special['queued'] and ordinary['queued']
+    assert attempted == [ordinary['trigger']]
+    release('qualified')
+    t = B.wait_for_delivery(sid, 'w', special)
+    assert t['timeout_sec'] == timeout and t['receipt'] == ('prose' if allow_prose else 'json')
+    assert t['reply_to'] == ['lead']
+    assert t['drained'] == [special['trigger']] and 'LATER-REQUEST' not in prompt_of(sid, t['id'])
+    wait_for(lambda: len(all_turns(sid)) == 3 and settled(sid) and runners_gone(sid))
+    next_t = all_turns(sid)[-1]
+    assert next_t['timeout_sec'] is None and next_t['receipt'] == 'json' and next_t['reply_to'] == [B.HUMAN]
+    assert next_t['trigger'] == ordinary['trigger'] and 'LATER-REQUEST' in prompt_of(sid, next_t['id'])
+
+
+def test_wait_for_bare_request_recognizes_queue_clear(sess):
+    sid = sess['id']
+    B.add_seat(sid, {'id': 'sol', 'harness': 'fake-claude'})
+    running = B.start_turn(sid, 'sol', text=directive(hold='clear', reply='ok'), detach=True)
+    wait_for(lambda: turn(sid, running['id']).get('pid'))
+    queued = B.start_turn(sid, 'sol', delivery_id='test:bare', detach=True)
+    assert queued['queued'] and queued['trigger'] is None
+    B.clear_queue(sid, 'sol')
+    with pytest.raises(B.BoardError, match='no longer has a receiver'):
+        B.wait_for_delivery(sid, 'sol', queued)
+    release('clear')
+    wait_for(lambda: settled(sid) and runners_gone(sid))
+    assert len(all_turns(sid)) == 1
+
+
+def test_refs_only_run_posts_and_passes_the_image(sess, proj):
+    sid = sess['id']
+    B.add_seat(sid, {'id': 'sol', 'harness': 'fake-claude'})
+    picture = proj / 'reference.png'
+    picture.write_bytes(b'reference')
+    refs = [{'path': B.norm_path(picture)}]
+    t = B.start_turn(sid, 'sol', refs=refs)
+    trigger = next(e for e in B.get_log(sid) if e['seq'] == t['trigger'])
+    assert trigger['to'] == ['sol'] and trigger['text'] == '' and trigger['refs'] == refs
+    assert t['images'] == [B.norm_path(picture)]
 
 
 def test_stop_keeps_queue_manual_continue_and_clear(sess):

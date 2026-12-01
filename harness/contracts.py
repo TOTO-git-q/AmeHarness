@@ -1,0 +1,58 @@
+"""Shared identities, errors and admission rules."""
+
+from datetime import datetime, timezone
+
+HUMAN = "you"
+INFLIGHT = ("queued", "starting", "running", "settling", "waiting_workspace")
+INFLIGHT_SQL = ", ".join("?" for _ in INFLIGHT)
+
+
+class BoardError(Exception):
+    def __init__(self, message: str, status: int = 400, **extra):
+        super().__init__(message)
+        self.status = status
+        self.extra = extra
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def can_coalesce(first, second) -> bool:
+    """Check two adjacent queue items before draining them into one turn."""
+    a, b = dict(first), dict(second)
+    if any(item.get("separate") or item.get("timeout_sec") is not None
+           or item.get("allow_prose") or item.get("fresh")
+           or item.get("retry_of") for item in (a, b)):
+        return False
+    return all(a.get(key) == b.get(key)
+               for key in ("session_id", "seat_id", "project_id", "attempt_id", "model", "effort"))
+
+
+def coalescible_prefix(items):
+    """Return the first FIFO group. Leave each later delivery for a separate claim."""
+    group = []
+    for item in items:
+        if group and not can_coalesce(group[-1], item):
+            break
+        group.append(item)
+    return group
+
+
+TRANSITIONS = {
+    "pin": {"accept": (("proposed",), "active"), "unpin": (("active", "proposed"), "removed"),
+            "dismiss": (("active", "proposed"), "removed"), "veto": (("proposed",), "removed")},
+    "ask": {"resolve": (("open",), "resolved"), "done": (("open",), "resolved"),
+            "dismiss": (("open",), "resolved")},
+    "worklog": {"pin": (("open", "vetoed", "acked"), "pinned"),
+                "veto": (("open", "pinned", "acked"), "vetoed"), "ack": (("open",), "acked")},
+    "note": {"resolve": (("open",), "resolved"), "done": (("open",), "resolved"),
+             "dismiss": (("open",), "dismissed")},
+}
+PROPOSE_OPS = {"done": "done", "dismiss": "dismissed", "veto": "dismissed"}
+
+
+def admit_turn(hub_dir, session_id, seat_id, **kwargs):
+    """Use the store's shared admission transaction from a contract-level caller."""
+    from .store import admit_turn as admit
+    return admit(hub_dir, session_id, seat_id, **kwargs)

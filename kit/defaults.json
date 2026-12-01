@@ -38,19 +38,102 @@
       "seat_sep": " · "
     }
   },
-  "auto": {"relay": true, "max_hops": 8},
+  "auto": {"relay": true, "max_hops": 8, "confirm_dispatch": false},
+  "approval_policy": {
+    "mode": "effect",
+    "require_for_effects": ["external_side_effect", "destructive", "force_close"],
+    "require_for_full_access": false
+  },
+  "dispatch": {"max_concurrent_workers": null},
+  "heartbeat": {
+    "enabled": true,
+    "interval_sec": 60,
+    "auto_wake": false,
+    "quiet_hours": [22, 7],
+    "digest_hour": 7,
+    "notice_tiers": {
+      "os_tray_alert": ["auth_or_captcha_needed", "protocol_error", "approval_pending", "budget_exhausted"],
+      "in_app_toast": ["stall_warning", "rate_limit_backoff", "quota_warn", "hook_failed"],
+      "silent_badge": ["consensus_overflow", "waiting_workspace", "lease_rotated"]
+    }
+  },
+  "meta_seats": {
+    "curator": {"cooldown_sec": 7200, "max_per_day": 4, "max_quota_ratio": 0.95},
+    "critic": {"cooldown_sec": 14400, "max_per_day": 4, "max_quota_ratio": 0.95}
+  },
   "seat": {"access": "write", "scope": "addressed", "worktree": false,
            "lease_policy": {"rotate_on_compact": true, "max_ctx_ratio": 0.6}},
   "lead_mounts": ["kit/lead.md", "kit/harnesses.md"],
-  "lead_seat": {"id": "lead", "label": "Lead", "scope": "all", "lease_policy": {"rotate_on_compact": true},
+  "lead_seat": {"id": "lead", "preset": "lead", "label": "Lead", "scope": "all", "lease_policy": {"rotate_on_compact": true, "max_ctx_ratio": 0.6},
                 "access_prefer": ["coord", "read"], "effort_prefer": []},
+  "seat_presets": {
+    "_doc": "Named seat templates. Creating or patching a seat with a preset copies its atomic fields into seats.json. Explicit seat fields take precedence, and auto_policy overrides individual keys. Seats with no preset keep the regular defaults.",
+    "lead": {
+      "access": "coord",
+      "receipt": null,
+      "capabilities": [],
+      "mcp_tools": ["read_pins", "read_entries", "read_metrics", "post_entry", "mark_entry", "propose_action", "manage_seat", "dispatch_turn", "stop_seat", "submit_receipt", "register_continuation", "list_continuations", "cancel_continuation", "report_subtask_event"],
+      "auto_policy": {"meta": false, "no_relay": false, "no_trigger_meta": false, "hidden_when_ok": false}
+    },
+    "worker": {
+      "harness": "codex",
+      "access": "write",
+      "receipt": "json",
+      "capabilities": [],
+      "mcp_tools": [],
+      "auto_policy": {"meta": false, "no_relay": false, "no_trigger_meta": false, "hidden_when_ok": false}
+    },
+    "ui-worker": {
+      "harness": "claude",
+      "access": "write",
+      "receipt": "json",
+      "capabilities": [],
+      "mcp_tools": []
+    },
+    "auditor": {
+      "harness": "codex",
+      "access": "read",
+      "receipt": "json",
+      "mcp_tools": ["read_pins", "read_entries", "read_metrics"]
+    },
+    "measure": {
+      "harness": "codex",
+      "access": "read",
+      "receipt": "json",
+      "mcp_tools": ["read_pins", "read_entries"]
+    },
+    "analyst": {
+      "access": "read",
+      "receipt": "prose",
+      "capabilities": [],
+      "mcp_tools": ["read_pins", "read_entries", "read_metrics"],
+      "auto_policy": {"meta": false, "no_relay": false, "no_trigger_meta": false, "hidden_when_ok": false}
+    },
+    "curator": {
+      "access": "read",
+      "receipt": "json",
+      "capabilities": [],
+      "mcp_tools": ["read_pins", "read_entries", "read_metrics", "submit_pin_diff"],
+      "auto_policy": {"meta": true, "no_relay": true, "no_trigger_meta": true, "hidden_when_ok": true},
+      "prefer_harnesses": []
+    },
+    "critic": {
+      "access": "read",
+      "receipt": "json",
+      "capabilities": [],
+      "mcp_tools": ["read_pins", "read_entries", "read_metrics", "submit_critique"],
+      "auto_policy": {"meta": true, "no_relay": true, "no_trigger_meta": true, "hidden_when_ok": true},
+      "prefer_harnesses": []
+    }
+  },
   "turn": {"timeout_sec": 3600, "probe_debounce_sec": 0.6, "lock_poll_sec": 0.5,
            "live_text_chars": 4000, "live_tool_chars": 400, "step_label_chars": 120},
   "targets": {"page": 200},
   "words": {
     "_doc": "What the workbench calls each entry state and which marks it offers as buttons, per entry kind. states: state -> word; states sharing a word read as one to the person, and the first listed state's word needs no tag. ops: op -> button {label, tip, icon (pin | veto | check), run (the seat that wrote the entry redoes its work), reason (ask why first), on (only in these states)}; an op not listed is never a button (the lead can still use it). A button appears only where the kernel's transitions allow that op from the entry's state.",
+    "seat": {"unknown_preset": "unknown seat preset {preset}"},
     "msg": {
-      "states": {"queued": "排队中", "injected": "已送达"}
+      "states": {"queued": "排队中", "written": "已写入", "injected": "已送达", "requeued": "已退回排队"}
     },
     "worklog": {
       "states": {
@@ -128,24 +211,31 @@
         "open": "待办",
         "done": "已办",
         "dismissed": "已撤"
+      },
+      "ops": {
+        "accept": {"label": "标为已办", "icon": "check", "on": ["open"]},
+        "dismiss": {"label": "撤掉", "icon": "veto", "on": ["open"]}
       }
     }
   },
   "receipt": {
-    "_doc": "Tool receipts (ARCHITECTURE 8.20). harnesses = seats on these harnesses report with a JSON receipt only, unless they are the session lead (a seat's own `receipt`: \"json\" forces it, \"prose\" lets it write free text, read as untrusted; `hb run --allow-prose` lets one turn do that). schema = the receipt's JSON Schema, also handed to CLIs that can hold the model to it (adapter placeholder {receipt_schema}); keep it free of length limits, the kernel cuts to `limits` itself. prompt = the instruction that closes a receipt turn's prompt. raw_file = where the raw reply is kept (turn folder only). fact_lines = the filter for raw output of a turn without a valid receipt: only lines matching one of the patterns (paths, line numbers, exit codes, measured numbers). words: invalid = the one line the board gets for an unreadable receipt, refused = the answer to a receipt seat that tries to post or say.",
+    "_doc": "Tool receipts (ARCHITECTURE 8.20). Non-lead seats on these harnesses default to JSON receipts. Explicit receipt overrides tool_json_only, which overrides that default. json requires a receipt, prose and advisory allow untrusted text, and null uses ordinary output with a preset or in place of the boolean alias. Legacy null values inherit the harness default. hb run --allow-prose lets one JSON turn use untrusted prose. schema is also handed to CLIs via {receipt_schema}; the kernel applies limits after validation. prompt closes the receipt turn's prompt. raw_file keeps the reply in the turn folder. traceback_lines caps the stderr traceback for a failed turn without a receipt. fact_lines filters raw output without a valid receipt. words configures invalid and refused messages.",
     "harnesses": [
-      "codex"
+      "codex",
+      "claude",
+      "agy"
     ],
     "schema": "receipt.schema.json",
     "prompt": "prompt.receipt.md",
     "raw_file": "raw_reply.txt",
     "limits": {
       "items": 20,
-      "item_chars": 120,
-      "blocker_chars": 120,
+      "item_chars": 160,
+      "blocker_chars": 200,
       "cmd_chars": 200,
       "metric_chars": 40
     },
+    "traceback_lines": 30,
     "fact_lines": {
       "max": 12,
       "chars": 200,
@@ -174,7 +264,17 @@
     "seats": ["$lead"],
     "commands": ["seat", "fork", "run", "post", "mark", "stop", "wake"],
     "deny_flags": ["--delete", "--from"],
-    "sender": "黑板"
+    "sender": "黑板",
+    "words": {
+      "withheld": "回合{status}了，没有执行：{source}",
+      "not_lead": "没执行（只有主控可以直接派活）：{source}",
+      "failed": "没执行：{source} —— {error}",
+      "empty": "空的 [hb] 行，没执行：{source}",
+      "unclosed": "```hb 块没有收尾（缺最后一行 ```），里面的命令都没执行：{source}",
+      "double": "一行里有两个 [hb]，没执行，请分成两行：{source}",
+      "unlabeled": "这个代码块没标 hb，没执行；要派活请把开头写成 ```hb：{source}"
+    },
+    "status_words": {"failed": "失败", "stopped": "停止", "timeout": "超时"}
   },
   "wake": {
     "_doc": "Alarms a seat sets to carry on later by itself (hb wake --in 30m --text …; ARCHITECTURE 8.22). min_sec = the earliest an alarm may fire after it is set; max_pending = alarms one seat may have waiting; sweep_sec = how often the server looks for due alarms. words.fire = what the board says to the seat when its alarm goes off ({text} the alarm's text, {at} the time it was set for); words.failed = the note to the person when the turn could not start.",
@@ -185,5 +285,6 @@
       "fire": "⏰ 你定的 {at} 的闹钟到了：{text}\n接着做；做完或者需要人拍板时再告诉阿P。要继续等，再定一个闹钟。",
       "failed": "闹钟没能叫醒席位：{error}"
     }
-  }
+  },
+  "server": {"lens_scan_sec": 10}
 }

@@ -93,7 +93,6 @@ const snapless = (rec) => !!rec && rec.change !== 'D' && (rec.stored === false |
 
 /* ================================================================ stage */
 export function initStage(root, store, ui) {
-  const api = store.api;
   const P = store.params;
   const S = {
     target: null, viewStep: null, lensPick: new Map(), annotate: P.get('annotate') === '1', follow: P.get('follow') !== '0',
@@ -179,9 +178,10 @@ export function initStage(root, store, ui) {
   rail.prepend(railHead);
   for (const b of [tabTask, tabDir]) b.onclick = () => { R.view = b.dataset.view; localStorage.setItem('hb.rail.view', R.view); paintRail(); };
   qIn.addEventListener('input', () => { R.q = qIn.value.trim(); paintRail(); farSearch(); });
-  qIn.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { qIn.value = ''; R.q = ''; paintRail(); } });
+  qIn.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { ev.stopPropagation(); qIn.value = ''; R.q = ''; paintRail(); } });
 
-  function fileRow({ t, a }, { dir = true } = {}) {
+  function fileRow({ t, a, raw }, { dir = true } = {}) {
+    const provenance = a?.provenance ?? raw?.provenance;
     const lens = candidates(lensList(), t)[0];
     const turns = store.state?.turns || [];
     const liveSeat = a?.live_turn ? (turns.find((x) => x.id === a.live_turn)?.seat || store.live.get(a.live_turn)?.seat) : null;
@@ -191,6 +191,7 @@ export function initStage(root, store, ui) {
       { dataset: { key: t.key, path: t.path || t.src || '' }, style: liveSeat ? { '--seat': seatColor(liveSeat) } : {} },
       lensIcon(lens, 16), h('span.af-name', t.name), dir && parent ? h('span.af-dir', parent) : null);
     tip(row, () => kv([['path', t.path || t.src], ['lens', lens ? lens.id : '—'], ['size', fmtBytes(t.size)], a?.last_step != null ? ['last_step', a.last_step] : null,
+      provenance === 'unknown' ? ['来源', '待核'] : null,
       ...(a?.seats || []).map((x) => [store.label(x.seat), x.steps ? `${x.steps} steps · last ${x.last_step}` : '—'])]), { delay: 500 });
     row.onclick = () => open(t, { step: null });
     return row;
@@ -282,12 +283,12 @@ export function initStage(root, store, ui) {
   const farSearch = debounce(async () => {
     const q = R.q;
     if (!canBrowse || q.length < 2) { R.far = null; R.farQ = ''; return; }
-    const r = await api.targetsAll(q, 40).catch(() => null);
+    const r = await store.api.targetsAll(q, 40).catch(() => null);
     if (q !== R.q) return;
     R.far = r ? r.targets : null; R.farQ = q;
     paintRail();
   }, 200);
-  (async () => { const r = await api.targetsAll('', 1).catch(() => null); canBrowse = !!r; paintRail(); if (!S.target) load(); ui.wires(); })();
+  (async () => { const r = await store.api.targetsAll('', 1).catch(() => null); canBrowse = !!r; paintRail(); if (!S.target) load(); ui.wires(); })();
   /** Empty stage: a quiet pixel glyph with zero tutorial prose. */
   function emptyCard() {
     return h('div.stage-empty', icon('folderopen', 32));
@@ -398,9 +399,9 @@ export function initStage(root, store, ui) {
       if (role === 'prev') {
         if (v.before) { at = v.before.n; live = false; v = versionAt(at); } else { at = null; }
       }
-      url = live ? t.kernelUrl || api.fsUrl(t.path, 'live') : api.fsUrl(t.path, at);
+      url = live ? t.kernelUrl || store.api.fsUrl(t.path, 'live') : store.api.fsUrl(t.path, at);
       if (v.cur) {
-        if (v.before && v.curFile?.change !== 'A' && !snapless(v.beforeFile)) prev = { url: api.fsUrl(t.path, v.before.n), step: v.before.n };
+        if (v.before && v.curFile?.change !== 'A' && !snapless(v.beforeFile)) prev = { url: store.api.fsUrl(t.path, v.before.n), step: v.before.n };
         if (v.curFile && v.curFile.size != null) size = v.curFile.size;
         if (!live) mtime = v.cur.ts;
       }
@@ -430,7 +431,7 @@ export function initStage(root, store, ui) {
   }
   async function snapGap(t, at) {
     if (!t || t.kind !== 'file' || at == null) return false;
-    const r = await api.resolve(t.path, at).catch(() => null);
+    const r = await store.api.resolve(t.path, at).catch(() => null);
     return r && typeof r.stored === 'boolean' ? !r.stored && r.exists !== false : snapless(versionAt(at).curFile);
   }
   function sendLoads() {
@@ -583,17 +584,29 @@ export function initStage(root, store, ui) {
     S.pinTimer = setTimeout(() => { pinKey.hidden = true; pinKey.classList.remove('done'); fill(pinKey, icon('bookmark', 16), h('span', '引用')); }, 2600);
   };
 
+  let noteOutsideOff = null;
   function askNote() {
+    noteOutsideOff?.();
     const p = pointPos();
     const sel = S.sel; // this note is about that point, whatever is selected or shown by the time it is confirmed
     const inp = h('input.note-in', { spellcheck: false });
-    const done = (keep) => { notePop.hidden = true; if (keep) carry(sel, inp.value.trim()); };
+    const done = (keep) => {
+      noteOutsideOff?.(); noteOutsideOff = null;
+      notePop.hidden = true;
+      if (keep) carry(sel, inp.value.trim());
+    };
+    const onOutside = (ev) => {
+      if (notePop.hidden || notePop.contains(ev.target)) return;
+      done(false);
+    };
+    document.addEventListener('pointerdown', onOutside, true);
+    noteOutsideOff = () => document.removeEventListener('pointerdown', onOutside, true);
     inp.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); done(true); }
+      if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) { ev.preventDefault(); done(true); }
       if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); done(false); }
     });
     fill(notePop, h('span.ref-pin'), inp, h('button.ngo-btn.primary.note-ok', { onclick: () => done(true) }, icon('check', 16), h('span', '确定')));
-    inp.placeholder = '写一句批注，回车带回对话';
+    inp.placeholder = '批注…';
     notePop.hidden = false;
     notePop.style.left = clamp(p.x - 20, 8, view.clientWidth - 300) + 'px';
     notePop.style.top = clamp(p.y + 18, 8, view.clientHeight - 60) + 'px';
@@ -627,7 +640,7 @@ export function initStage(root, store, ui) {
         if (bytes && bytes.byteLength) {
           const blob = new Blob([bytes], { type: 'image/png' });
           ref._thumb = URL.createObjectURL(blob);
-          const up = await api.upload(`anchor-${Date.now()}.png`, bytes, 'image/png').catch(() => null);
+          const up = await store.api.upload(`anchor-${Date.now()}.png`, bytes, 'image/png').catch(() => null);
           if (up && up.path) ref.image = up.path;
         }
       } catch (e) { console.warn('[stage] capture', e); }
@@ -691,28 +704,40 @@ export function initStage(root, store, ui) {
       ch ? h('div.stt-chg', h('span.a', '+' + (ch.added ?? 0)), h('span.c', '~' + (ch.changed ?? 0)), h('span.r', '-' + (ch.removed ?? 0))) : null,
       h('div.stt-ts', fmtTime(s.ts)));
   }
-  function paintTimeline() {
+  function paintTimeline(autoScroll = false) {
     const steps = store.steps;
     timeline.hidden = !S.target && !steps.some((s) => !s.baseline);
     const head = headStep();
     const cur = S.viewStep ?? head?.n;
     const tch = new Set(touching(S.target).map((s) => s.n));
     const ch = S.info?.changes || null;
-    fill(tlTrack, steps.map((s) => {
+    const existing = new Map([...tlTrack.querySelectorAll('.tl-cell')].map((el) => [Number(el.dataset.n), el]));
+    const nodes = steps.map((s) => {
       const isCur = s.n === cur;
-      const c = h(`button.tl-cell${isCur ? '.cur' : ''}${s.n === head?.n ? '.head' : ''}${isCur && S.viewStep != null ? '.review' : ''}${tch.has(s.n) ? '.touch' : ''}${s.seat ? '' : '.noseat'}`,
-        { dataset: { n: s.n }, style: s.seat ? { '--seat': seatColor(s.seat) } : {} },
-        isCur && ch ? h('span.tl-chg', ch.added ? h('i.a') : null, ch.changed ? h('i.c') : null, ch.removed ? h('i.r') : null) : null);
-      tip(c, () => stepTip(s, isCur), { delay: 120 });
+      let c = existing.get(s.n);
+      if (!c) {
+        c = h('button.tl-cell', { dataset: { n: s.n } });
+        tip(c, () => stepTip(store.steps.find((x) => x.n === s.n) || s, s.n === (S.viewStep ?? headStep()?.n)), { delay: 120 });
+      }
+      c.className = `tl-cell${isCur ? ' cur' : ''}${s.n === head?.n ? ' head' : ''}${isCur && S.viewStep != null ? ' review' : ''}${tch.has(s.n) ? ' touch' : ''}${s.seat ? '' : ' noseat'}${S.hintSeat && s.seat === S.hintSeat ? ' hint' : ''}`;
+      if (s.seat) c.style.setProperty('--seat', seatColor(s.seat)); else c.style.removeProperty('--seat');
+      const wantChg = isCur && ch ? h('span.tl-chg', ch.added ? h('i.a') : null, ch.changed ? h('i.c') : null, ch.removed ? h('i.r') : null) : null;
+      const oldChg = c.querySelector('.tl-chg');
+      if (wantChg) { if (oldChg) oldChg.replaceWith(wantChg); else c.append(wantChg); }
+      else if (oldChg) oldChg.remove();
       return c;
-    }));
+    });
+    const orderChanged = nodes.length !== tlTrack.children.length || nodes.some((n, i) => tlTrack.children[i] !== n);
+    if (orderChanged) fill(tlTrack, nodes);
     liveBtn.hidden = S.viewStep == null;
     cmpBtn.setAttribute('aria-pressed', S.compare ? 'true' : 'false');
     const v = S.target ? versionAt(S.viewStep ?? head?.n) : {};
     cmpBtn.disabled = !S.target || !v.before || snapless(v.beforeFile) || S.noSnap;
     cmpBtn.hidden = cmpBtn.disabled;
-    const curEl = tlTrack.querySelector('.tl-cell.cur');
-    if (curEl) tlTrack.scrollLeft = Math.max(0, curEl.offsetLeft - tlTrack.clientWidth / 2);
+    if (autoScroll) {
+      const curEl = tlTrack.querySelector('.tl-cell.cur');
+      if (curEl) tlTrack.scrollLeft = Math.max(0, curEl.offsetLeft - tlTrack.clientWidth / 2);
+    }
   }
   // click / drag to scrub
   let scrubbing = false;
@@ -771,39 +796,50 @@ export function initStage(root, store, ui) {
     if (same && S.pendingFocus) { send(curFrame(), { type: 'stage:focus', ...S.pendingFocus }); S.pendingFocus = null; return; }
     open(raw, { step, lens: ref.lens });
   }
-  /** Hovering a decision badge: focus its anchor (and drop a numbered pin there), or review the step it maps to. */
+  /** Hovering a decision badge: focus explicit anchors (without hijacking the stage for generic steps). */
   function anchorHover(anchor, w) {
     clearTimeout(S.restoreTimer);
+    clearTimeout(S.hoverFocusTimer);
     if (!anchor) {
       S.restoreTimer = setTimeout(() => {
         const had = S.temp; S.temp = null;
         if (S.hoverSaved) { const sv = S.hoverSaved; S.hoverSaved = null; S.target = sv.target; S.viewStep = sv.viewStep; load(); }
         else if (had) pushAnnotations();
-        paintRail();
       }, 350);
       return null;
     }
-    if (!S.hoverSaved) S.hoverSaved = { target: S.target, viewStep: S.viewStep };
     if (anchor.ref) {
+      if (!S.hoverSaved) S.hoverSaved = { target: S.target, viewStep: S.viewStep };
       S.temp = { ref: anchor.ref, seq: w.seq, text: w.text, from: w.from };
       const t = normTarget(anchor.ref.path || anchor.ref.url);
-      if (!S.target || S.target.key !== t.key) { S.target = t; S.viewStep = null; S.pendingFocus = { locator: anchor.ref.locator, anchor: anchor.ref.anchor ?? null }; load(); }
-      else { pushAnnotations(); send(curFrame(), { type: 'stage:focus', locator: anchor.ref.locator, anchor: anchor.ref.anchor ?? null }); }
-      paintRail();
+      if (!S.target || S.target.key !== t.key) {
+        S.hoverFocusTimer = setTimeout(() => {
+          if (!S.temp || S.temp.seq !== w.seq) return;
+          S.target = t; S.viewStep = null;
+          S.pendingFocus = { locator: anchor.ref.locator, anchor: anchor.ref.anchor ?? null };
+          load();
+        }, 160);
+      } else {
+        pushAnnotations();
+        send(curFrame(), { type: 'stage:focus', locator: anchor.ref.locator, anchor: anchor.ref.anchor ?? null });
+      }
       return annotationsFor().findIndex((a) => a.id === `w${w.seq}`) + 1 || null;
     }
     if (anchor.step != null) {
-      const t = normTarget(anchor.path);
-      const vs = anchor.step;
-      if (!S.target || S.target.key !== t.key || S.viewStep !== vs) { S.target = t; S.viewStep = vs; load(); }
-      return null;
+      const k = anchor.path ? pathKey(anchor.path) : '';
+      for (const el of railList.querySelectorAll('[data-path]')) el.classList.toggle('hint', !!k && pathKey(el.dataset.path) === k);
+      for (const c of tlTrack.querySelectorAll('.tl-cell')) c.classList.toggle('hint', Number(c.dataset.n) === anchor.step);
     }
     return null;
   }
-  function hint(seat) { S.hintSeat = seat; paintRail(); for (const c of tlTrack.querySelectorAll('.tl-cell')) c.classList.toggle('hint', !!seat && store.steps.find((x) => x.n === Number(c.dataset.n))?.seat === seat); }
+  function hint(seat) {
+    S.hintSeat = seat;
+    for (const el of railList.querySelectorAll('.task-h, .art')) el.classList.toggle('hint', !!seat && el.dataset.seat === seat);
+    for (const c of tlTrack.querySelectorAll('.tl-cell')) c.classList.toggle('hint', !!seat && store.steps.find((x) => x.n === Number(c.dataset.n))?.seat === seat);
+  }
 
   function onNewStep(step) {
-    paintTimeline();
+    paintTimeline(true);
     if (!step) return;
     if (S.viewStep != null || S.hoverSaved) { paintBar(); return; }
     const files = (step.files || []).filter((f) => f.change !== 'D');
@@ -837,6 +873,19 @@ export function initStage(root, store, ui) {
     const want = currentLens();
     const f = S.frames[0];
     if (!want || !f || f.lensId !== want.id || f.sig !== sig(want)) load(); else paintBar();
+  });
+  store.on('session-switched', () => {
+    S.target = null; S.viewStep = null; S.compare = false; S.states.clear(); S.hoverSaved = null; S.temp = null;
+    R.far = null; R.farQ = '';
+    const recent = [...store.steps].reverse().filter((s) => !s.baseline);
+    outer: for (const s of recent) for (const f of s.files || []) {
+      if (f.change === 'D') continue;
+      const l = candidates(lensList(), normTarget(f))[0];
+      if (l && (Number(l.priority) || 0) > 0) { S.target = normTarget(f); break outer; }
+    }
+    if (!S.target && store.targets[0]) S.target = normTarget(store.targets[0]);
+    store.api.targetsAll('', 1).then((r) => { canBrowse = !!r; paintRail(); }).catch(() => {});
+    load();
   });
 
   /* ---------- initial target from deep link or the newest artefact a lens wants */

@@ -17,18 +17,28 @@ The browser is BrowserOS, driven through its MCP endpoint over plain HTTP; nothi
 - Every selector and every word it looks for is data: drivers/gemini_web.json.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import zipfile
+from contextlib import closing, nullcontext
 from pathlib import Path
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tool_proxy import ToolProxy, run_loop  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from harness import browser as hub_browser, config, store  # noqa: E402
+from harness.browser import BrowserPaused, automation_guard  # noqa: E402
+from harness.contracts import BoardError  # noqa: E402
 
 CFG = json.loads(Path(__file__).with_name('gemini_web.json').read_text(encoding='utf-8'))
 MARKERS = re.compile(r'^\[(?:END_)?UNTRUSTED_PAGE_CONTENT[^\]]*\].*$', re.M)
@@ -54,6 +64,10 @@ class NeedsPerson(Exception):
     pass
 
 
+class InputNotReady(RuntimeError):
+    pass
+
+
 def emit(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + '\n')
     sys.stdout.flush()
@@ -69,8 +83,16 @@ class Browser:
 
     def __init__(self, url):
         self.url, self.n, self.session = url, 0, None
+        self.hub_dir = os.environ.get('HARNESS_HUB_DIR') or os.environ.get('HARNESS_BOARD_HUB')
 
-    def call(self, name, args, timeout=90):
+    def call(self, name, args, timeout=90, *, before_call=None):
+        guard = automation_guard(self.hub_dir) if self.hub_dir else nullcontext()
+        with guard:
+            if before_call:
+                before_call()
+            return self._call(name, args, timeout)
+
+    def _call(self, name, args, timeout):
         self.n += 1
         args = dict(args)
         if self.session:
@@ -122,8 +144,8 @@ class Browser:
         except ValueError:
             return out
 
-    def click(self, page, x, y):
-        self.call('act', {'page': page, 'kind': 'click_at', 'x': x, 'y': y, 'diff': 'none'})
+    def click(self, page, x, y, *, before_click=None):
+        self.call('act', {'page': page, 'kind': 'click_at', 'x': x, 'y': y, 'diff': 'none'}, before_call=before_click)
 
     def pump(self, page):
         """One tiny screenshot: makes a background tab render a frame (see the module note)."""
@@ -132,8 +154,116 @@ class Browser:
             self.call('screenshot', {'page': page, 'format': 'jpeg', 'quality': int(p.get('quality', 10)),
                                      'size': {'width': int(p.get('width', 160)), 'height': int(p.get('height', 120))}},
                       timeout=15)
-        except RuntimeError:
+        except (BrowserPaused, RuntimeError):
             pass
+
+
+class HubSubmission:
+    """Identify the MCP tab in CDP and journal each send for the current Hub job."""
+
+    def __init__(self, browser, prompt, conversation):
+        self.browser = browser
+        self.binding = None
+        self.ordinal = 0
+        self.manager = None
+        self.instances = []
+        session, seat = os.getenv('HARNESS_SESSION'), os.getenv('HARNESS_SEAT')
+        explicit = bool(session and seat)
+        self.session = session or os.getenv('HARNESS_BOARD_SESSION')
+        self.seat = seat or os.getenv('HARNESS_BOARD_SEAT')
+        if not (browser.hub_dir and self.session and self.seat):
+            return
+        self.manager = hub_browser.BrowserManager(browser.hub_dir)
+        root = self.manager.hub_dir
+        self.job = (os.getenv('HARNESS_JOB_ID') or os.getenv('HARNESS_TURN_ID') or os.getenv('HARNESS_TURN')
+                    or os.getenv('HARNESS_BOARD_TURN')
+                    or hashlib.sha256(json.dumps([conversation, prompt]).encode('utf-8')).hexdigest())
+        cdp_port = os.getenv('HB_BROWSEROS_CDP_PORT')
+        with closing(store.connect(root)) as db:
+            hub_browser._require_automation(db)
+            prior = db.execute(
+                'SELECT 1 FROM browser_bindings WHERE session_id=? AND seat_id=? AND job_id=? AND message_ordinal>0',
+                (self.session, self.seat, self.job),
+            ).fetchone()
+            self.instances = [dict(row) for row in db.execute(
+                "SELECT * FROM browser_instances WHERE hub_id=? AND status='running' AND cdp_port IS NOT NULL",
+                (self.manager.hub_id,),
+            )]
+        if prior:
+            raise NeedsPerson('Hub 已记录此任务的发送，请先核对原标签页')
+        if cdp_port:
+            try:
+                port = hub_browser._port(int(cdp_port))
+            except (ValueError, BoardError) as ex:
+                raise BoardError('invalid HB_BROWSEROS_CDP_PORT') from ex
+            if not any(instance['cdp_port'] == port for instance in self.instances):
+                self.instances.append(self.manager.register_external(port, instance_id=f'gemini-web-cdp-{port}'))
+        if not self.instances and explicit:
+            raise NeedsPerson('Hub 找不到用于绑定 Gemini 标签页的 BrowserOS CDP 端口')
+
+    def bind(self, page, conversation):
+        if not self.instances:
+            return
+        # MCP page numbers are not CDP target IDs. A per-page marker verifies
+        # identity even if several seats have the same Gemini URL open.
+        marker = J(f'data-hb-target-{uuid4().hex}')
+        url = self.browser.js(page, f'document.documentElement.setAttribute({marker}, "1"); return location.href;')
+        try:
+            with automation_guard(self.manager.hub_dir):
+                for instance in self.instances:
+                    port = instance['cdp_port']
+                    try:
+                        targets = hub_browser._cdp_json(port, '/json/list')
+                    except hub_browser._CDP_ERRORS:
+                        continue
+                    for target in targets:
+                        if (target.get('type') != 'page' or target.get('url') != url
+                                or not target.get('webSocketDebuggerUrl')):
+                            continue
+                        try:
+                            with closing(hub_browser._CDP(target['webSocketDebuggerUrl'], port)) as cdp:
+                                found = cdp.call('Runtime.evaluate', returnByValue=True,
+                                                 expression=f'document.documentElement?.hasAttribute({marker})')
+                        except hub_browser._CDP_ERRORS:
+                            continue
+                        if found.get('result', {}).get('value') is True:
+                            self.binding = hub_browser.bind_target(
+                                self.manager.hub_dir, instance_id=instance['id'], session_id=self.session,
+                                seat_id=self.seat, target_id=target['id'], url=url,
+                                conversation_id=conversation,
+                            )
+                            return
+            raise NeedsPerson('Hub 无法验证 Gemini 标签页的 CDP 目标')
+        finally:
+            try:
+                self.browser.js(page, f'document.documentElement.removeAttribute({marker}); return true;')
+            except (BrowserPaused, Unavailable, RuntimeError):
+                pass
+
+    def start(self):
+        if self.binding:
+            self.ordinal += 1
+            row = self.manager.record_submission(self.binding['id'], self.job, self.ordinal,
+                                                 submission_state='sending')
+            if not row['should_send']:
+                raise NeedsPerson('Hub 已记录此任务的发送，请先核对原标签页')
+
+    def acknowledge(self, observed):
+        if self.binding:
+            self.refresh(observed)
+            self.manager.confirm_submission(self.binding['id'], self.job, self.ordinal)
+
+    def refresh(self, observed):
+        if self.binding:
+            conversation, url = tab_conversation(observed), observed['url']
+            if self.binding['conversation_id'] not in (None, conversation):
+                raise NeedsPerson('Gemini 标签页的对话已变化')
+            if (url, conversation) != (self.binding['page_url'], self.binding['conversation_id']):
+                self.binding = hub_browser.bind_target(
+                    self.manager.hub_dir, instance_id=self.binding['instance_id'], session_id=self.session,
+                    seat_id=self.seat, target_id=self.binding['cdp_target_id'], url=url,
+                    conversation_id=conversation,
+                )
 
 
 J = json.dumps
@@ -166,15 +296,16 @@ const labelled = (rx) => [...document.querySelectorAll('button')].find(b => new 
 const editor = document.querySelector(C.editor);
 const textEl = last && last.querySelector(C.response_text);
 const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], snack-bar-container, .mat-mdc-snack-bar-container')].map(d => d.innerText).join('\\n');
-const pageText = editor ? dialogs : document.body.innerText;
+const pageText = editor ? dialogs : document.body?.innerText;
 const hit = (words, text) => (words || []).find(w => low(text).includes(low(w))) || null;
 // the line that says it, so the person reads when it comes back ("Tasks will be available again on Dec 1 at 5:26 AM")
 const said = (words, text) => { const w = hit(words, text); if (!w) return null;
-  const lines = String(text || '').split('\\n').map(x => x.trim()).filter(Boolean);
+  const lines = String(text || '').split('\n').map(x => x.trim()).filter(Boolean);
   const i = lines.findIndex(x => low(x).includes(low(w)));
   return lines.slice(i, i + 2).join(' ').slice(0, 200) || w; };
-const m = location.pathname.match(new RegExp(C.conversation_rx));
-return {host: location.host, convo: m ? m[1] : null, editor: !!editor,
+const m = location.pathname.match(new RegExp('^(?:' + C.conversation_rx + ')$'));
+return {host: location.host, url: location.href, convo: m ? m[1] : null, editor: !!editor,
+        loaded: document.readyState === 'complete',
         blocked: C.signin_hosts.includes(location.host) ? 'sign-in' : hit(C.blocked, pageText),
         // a quota notice is a dialog, or a short reply that already stopped; a reply that only talks about limits
         // ("已达到上限" while reviewing this driver) is not one (cloud review, 2026-12-01)
@@ -186,9 +317,9 @@ return {host: location.host, convo: m ? m[1] : null, editor: !!editor,
         stop: !!labelled(C.stop_label_rx), animating: !!(last && last.querySelector(C.animating)),
         task_end: !!(last && C.task_end && last.querySelector(C.task_end)),
         footer: last ? last.querySelectorAll('button').length : 0,
-        text: textEl ? textEl.innerText : '',
-        thinking: last && C.thinking && last.querySelector(C.thinking) ? last.querySelector(C.thinking).innerText : '',
-        links: [...document.querySelectorAll('a[href*="/app/"]')].slice(0, 30).map(a => a.getAttribute('href'))};
+        text_length: textEl ? textEl.innerText.length : 0,
+        text: textEl ? textEl.innerText.slice(0, 16000) : '',
+        thinking: last && C.thinking && last.querySelector(C.thinking) ? last.querySelector(C.thinking).innerText : ''};
 '''
 
 
@@ -196,9 +327,55 @@ def state(b, page, seen=None):
     s = b.js(page, STATE_JS % {'cfg': J(CFG), 'seen': J(seen)})
     if not isinstance(s, dict):
         raise RuntimeError(f'page state unreadable: {str(s)[:200]}')
-    if s.get('blocked'):
-        raise NeedsPerson(f'Gemini 网页要人来处理（{s["blocked"]}），标签页留着，处理好再重试')
     return s
+
+
+def tab_problem(event, s, reason, binding_id):
+    diagnostic = {'event': event, 'url': s.get('url'), 'reason': reason}
+    if binding_id is not None:
+        diagnostic['binding_id'] = binding_id
+    emit(diagnostic)
+
+
+def tab_conversation(s):
+    """Conversation ID derived by STATE_JS from the requested tab's own URL."""
+    if s.get('host') != urllib.parse.urlsplit(CFG['url']).netloc:
+        raise NeedsPerson('Gemini 标签页已离开预期网站')
+    conversation = s.get('convo')
+    if isinstance(conversation, str):
+        path = urllib.parse.urlsplit(CFG['conversation_url'].format(id=conversation)).path
+        match = re.fullmatch(CFG['conversation_rx'], path)
+        if match and match[1] == conversation:
+            return conversation
+    return None
+
+
+def check_tab(s, expected, *, binding_id=None, readiness=False, allow_new=True):
+    """Validate the current page before trusting its editor, receipt, or reply."""
+    host, url = s.get('host'), s.get('url')
+    blocked = s.get('blocked') or ('sign-in' if host in CFG['signin_hosts'] else None)
+    if blocked:
+        tab_problem('auth_or_captcha_needed', s, blocked, binding_id)
+        raise NeedsPerson(f'Gemini 网页要人来处理（{blocked}），标签页留着，处理好再重试')
+    if readiness and not host and url in (None, '', 'about:blank'):
+        return None  # BrowserOS can expose the initial blank document before navigation.
+    home = urllib.parse.urlsplit(CFG['url'])
+    if host != home.netloc:
+        tab_problem('tab_navigated', s, 'unexpected_host', binding_id)
+        raise NeedsPerson('Gemini 标签页已离开预期网站')
+    actual = tab_conversation(s)
+    if url and actual is None and urllib.parse.urlsplit(url).path.rstrip('/') != home.path.rstrip('/'):
+        tab_problem('tab_navigated', s, 'unexpected_path', binding_id)
+        raise NeedsPerson('Gemini 标签页已离开预期页面')
+    if readiness and expected and actual is None:
+        if s.get('editor') or s.get('loaded'):
+            tab_problem('tab_navigated', s, 'conversation_not_found', binding_id)
+            raise BoardError(f'打不开原来的对话 {expected}', 404)
+        return None  # The conversation URL can arrive before the editor is ready.
+    if (expected is not None and actual != expected) or (expected is None and actual and not allow_new):
+        tab_problem('tab_navigated', s, 'conversation_changed', binding_id)
+        raise NeedsPerson('Gemini 标签页的对话已变化')
+    return actual
 
 
 def rect(b, page, code):
@@ -209,17 +386,28 @@ def rect(b, page, code):
     return r if isinstance(r, dict) else None
 
 
-def wait_ready(b, page):
-    end = time.time() + float(CFG.get('ready_timeout_sec', 45))
-    while time.time() < end:
-        b.pump(page)
-        s = state(b, page)
-        if s['editor']:
-            return s
-        if s.get('limit'):  # the box is grey because the allowance is used up: say so now, not after the timeout
-            raise RuntimeError(f'Gemini 网页额度用完了：{s["limit"]}')
-        time.sleep(1)
-    raise RuntimeError('Gemini 网页没有打开输入框（超时）')
+def wait_ready(b, page, conversation=None):
+    timeout = float(CFG.get('ready_timeout_sec', 45))
+    verified = False
+    for _ in range(2):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            b.pump(page)
+            try:
+                s = state(b, page)
+            except RuntimeError:
+                s = {}
+            if s:
+                actual = check_tab(s, conversation, readiness=True, allow_new=False)
+                verified |= bool(conversation and actual == conversation)
+                if s.get('editor') and (not conversation or actual == conversation):
+                    return s
+                if s.get('limit'):  # the box is grey because the allowance is used up: say so now, not after the timeout
+                    raise RuntimeError(f'Gemini 网页额度用完了：{s["limit"]}')
+            time.sleep(1)
+        if not verified:
+            break
+    raise InputNotReady('Gemini 网页输入框暂未就绪（超时）')
 
 
 def choose(b, page, word, verify=True):
@@ -378,37 +566,62 @@ return {shown: names.filter(n => text.includes(n) || text.includes(n.replace(/\\
 '''
 
 
-def make_bundle(root, cfg=CFG):
+MANIFEST = '_hb_workspace.json'
+
+
+def bundle_git(root, *args):
+    try:
+        return subprocess.run(['git', '--no-optional-locks', '-C', str(root), *args],
+                              capture_output=True, timeout=60, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def make_bundle(root, cfg=CFG, out_dir=None):
     """The seat's workspace as one zip for the web app's cloud machine (it runs code there, without network, 2026-11-30):
     the files git knows about (tracked and untracked-not-ignored; every file when it is not a repository), minus data
     tables and keys (attach.deny_ext), the skip globs and oversized files, plus the local copy of the packages listed
     in bundle.vendor under _hb_vendor/ (pytest is not installed there and cannot be). -> (path, files, MB, skipped)."""
     import fnmatch
     import importlib.util
-    import subprocess
-    import zipfile
     bc = cfg.get('bundle') or {}
     deny = {str(x).lower() for x in (cfg.get('attach') or {}).get('deny_ext') or []}
     skip_globs = bc.get('skip_globs') or []
     max_file = float(bc.get('skip_file_mb', 3)) * 2 ** 20
-    root = Path(root)
-    try:
-        listed = subprocess.run(['git', '-C', str(root), 'ls-files', '-co', '--exclude-standard', '-z'],
-                                capture_output=True, timeout=60, check=True).stdout.decode('utf-8', 'replace').split('\0')
-    except (OSError, subprocess.SubprocessError):
+    root = Path(root).resolve()
+    raw = bundle_git(root, 'ls-files', '-co', '--exclude-standard', '-z', '--', '.')
+    if raw is None:
+        if any((parent / '.git').exists() for parent in (root, *root.parents)):
+            raise RuntimeError('无法读取 Git 文件清单，已停止打包')
         listed = [str(p.relative_to(root)).replace(os.sep, '/') for p in root.rglob('*')
                   if p.is_file() and not ({'.git', 'node_modules', '__pycache__', '.venv'} & set(p.parts))]
-    out_dir = Path(tempfile.mkdtemp(prefix='hb-bundle-'))
-    zp = out_dir / str(bc.get('name') or 'workspace.zip')
+    else:
+        listed = raw.decode('utf-8', 'strict').split('\0')
+    head = bundle_git(root, 'rev-parse', '--verify', 'HEAD') if raw is not None else None
+    dirty = bundle_git(root, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', '--', '.') if raw is not None else None
+    changes = {}
+    for entry in (dirty or b'').split(b'\0'):
+        if entry:
+            code = entry[:2].decode('ascii').strip()
+            changes[code] = changes.get(code, 0) + 1
+    zp = Path(out_dir or tempfile.mkdtemp(prefix='hb-bundle-')) / str(bc.get('name') or 'workspace.zip')
     n, skipped = 0, 0
     with zipfile.ZipFile(zp, 'w', zipfile.ZIP_DEFLATED) as z:
-        for rel in filter(None, listed):
+        for rel in sorted(set(filter(None, listed))):
             p = root / rel
-            if (not p.is_file() or os.path.splitext(rel)[1].lower() in deny
+            if rel.casefold() == MANIFEST.casefold():
+                raise RuntimeError(f'工作区文件与打包清单重名：{rel}')
+            if (not p.is_file() or p.is_symlink() or not p.resolve().is_relative_to(root) or os.path.splitext(rel)[1].lower() in deny
                     or any(fnmatch.fnmatch(rel, g) for g in skip_globs) or p.stat().st_size > max_file):
                 skipped += 1
                 continue
-            z.write(p, rel)
+            if rel in (bc.get('executable') or []):
+                info = zipfile.ZipInfo(rel, date_time=time.localtime(p.stat().st_mtime)[:6])
+                info.external_attr = 0o100755 << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                z.writestr(info, p.read_bytes())
+            else:
+                z.write(p, rel)
             n += 1
         for name in bc.get('vendor') or []:
             spec = importlib.util.find_spec(name)
@@ -421,10 +634,35 @@ def make_bundle(root, cfg=CFG):
                         z.write(f, '_hb_vendor/' + name + '/' + str(f.relative_to(src.parent)).replace(os.sep, '/'))
             else:
                 z.write(src, '_hb_vendor/' + src.name)
+        manifest = {'workspace': root.name, 'head': head.decode('ascii').strip() if head else None,
+                    'changes': changes if dirty is not None else None, 'included': n, 'skipped': skipped}
+        z.writestr(MANIFEST, json.dumps(manifest, ensure_ascii=False))
     mb = zp.stat().st_size / 2 ** 20
     if mb > float(bc.get('max_mb', 25)):
         raise RuntimeError(f'工作区打包后 {mb:.1f} MB，超过 {bc.get("max_mb", 25)} MB，没有上传')
     return zp, n, mb, skipped
+
+
+def verified_bundle_reply(text, digest):
+    marker = 'HB-BUNDLE-SHA256 ' + digest
+    body = text.strip()
+    before, _, tail = body.rpartition('\n')
+    footer_matches = tail.strip() == marker and bool(before.strip())
+    if footer_matches:
+        body = before.rstrip()
+    fenced = re.fullmatch(r'```(?:json)?\s*\n(.*)\n```', body.strip(), re.S)
+    try:
+        receipt = json.loads(fenced.group(1) if fenced else body)
+    except ValueError:
+        receipt = None
+    if isinstance(receipt, dict) and isinstance(receipt.get('completed'), list):
+        if marker in receipt['completed'] or footer_matches:
+            if marker not in receipt['completed']:
+                receipt['completed'].append(marker)
+            return json.dumps(receipt, ensure_ascii=False)
+    elif footer_matches:
+        return body + '\n' + marker
+    raise RuntimeError('云端回执缺少本轮附件的正确 SHA-256，验收未通过')
 
 
 def attach(b, page, files):
@@ -469,13 +707,13 @@ def attach(b, page, files):
     sys.stderr.write('[gemini-web] 附件没有在规定时间内传完，照常发送\n')  # a stuck upload must not fail the turn
 
 
-def send(b, page, prompt, before):
+def send(b, page, prompt, before, *, before_click=None, binding_id=None):
     # Pasted, not typed: in this editor a typed line break is Enter, and Enter sends — the first paragraph alone
     # would go out (seen 2026-11-30). A paste keeps every line; the editor turns markdown lists into its own lists.
     want = len(CONTENT_RX.sub('', prompt))
     got = 0
     for attempt in range(3):  # the input box can be gone for a moment (a Task reply still settling, 2026-12-01 t-50)
-        wait_ready(b, page)
+        wait_ready(b, page, before.get('convo'))
         filled = b.js(page, f'const ed = document.querySelector({J(CFG["editor"])}); if (!ed) return null; ed.focus();'
                             'document.execCommand("selectAll", false, null); document.execCommand("delete", false, null);'
                             f'const dt = new DataTransfer(); dt.setData("text/plain", {J(prompt)});'
@@ -494,13 +732,14 @@ def send(b, page, prompt, before):
                         f'.test(x.getAttribute("aria-label") || ""));')
     if not btn:
         raise RuntimeError('找不到发送按钮')
-    b.click(page, btn['x'], btn['y'])
+    b.click(page, btn['x'], btn['y'], before_click=before_click)
     for _ in range(15):
         time.sleep(1)
         b.pump(page)
         s = state(b, page)
+        check_tab(s, before.get('convo'), binding_id=binding_id)
         if s['queries'] > before['queries'] or set(s.get('ids') or []) - set(before.get('ids') or []):
-            return
+            return s
     raise RuntimeError('点了发送，但网页没有收到这条消息')
 
 
@@ -532,8 +771,49 @@ def tidy(md, cfg=CFG, commands=None):
     return '\n'.join(out).strip()
 
 
+def full_dom_reply(b, page):
+    # Size each result below the transport cap even after JSON escaping.
+    # Keep the snapshot in the DOM so separate evaluate calls see the same text.
+    parts, offset = [], 0
+    while True:
+        result = b.js(page, r'''
+const el = document.querySelector('[data-hb-read="1"]');
+if (!el) return null;
+const offset = %d;
+if (offset === 0) {
+  const raw = el.innerText;
+  let end = 0, text = '';
+  for (const pre of el.querySelectorAll('pre')) {
+    const body = pre.innerText;
+    const start = body.trim() ? raw.indexOf(body, end) : -1;
+    if (start < 0) continue;
+    const code = pre.querySelector('code');
+    const language = (code?.className || '').match(/(?:^|\s)language-([\w-]+)/)?.[1] || '';
+    text += raw.slice(end, start) + '\n```' + language + '\n' + body.trimEnd() + '\n```\n';
+    end = start + body.length;
+  }
+  el.setAttribute('data-hb-full', text + raw.slice(end));
+}
+const text = el.getAttribute('data-hb-full');
+if (text === null) return null;
+const chunk = text.slice(offset, offset + 512);
+const done = offset + 512 >= text.length;
+if (done) el.removeAttribute('data-hb-full');
+return {chunk, done};
+''' % offset)
+        if not isinstance(result, dict) or not isinstance(result.get('chunk'), str):
+            return None
+        parts.append(result['chunk'])
+        if result.get('done'):
+            # Join a surrogate pair if it straddled two JS UTF-16 chunks.
+            return ''.join(parts).encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'replace')
+        if not result['chunk']:
+            raise RuntimeError('Gemini 网页的回答无法完整读出')
+        offset += 512
+
+
 def final_markdown(b, page, seen=None):
-    b.js(page, PICK_JS % {'cfg': J(CFG), 'seen': J(seen)} +
+    length = b.js(page, PICK_JS % {'cfg': J(CFG), 'seen': J(seen)} +
                'document.querySelectorAll("[data-hb-read]").forEach(e => e.removeAttribute("data-hb-read"));'
                'const el = last && last.querySelector(C.response_text);'
                'if (!el) return false;'
@@ -546,16 +826,25 @@ def final_markdown(b, page, seen=None):
                'for (const n of hits) { const f = document.createDocumentFragment();'
                ' n.nodeValue.split("\\n").forEach((p, i) => { if (i) f.append(document.createElement("br")); f.append(p); });'
                ' n.replaceWith(f); }'
-               'el.setAttribute("data-hb-read", "1"); return true;')
+               'el.setAttribute("data-hb-read", "1"); return {length: el.innerText.length};')
+    long_reply = isinstance(length, dict) and length.get('length', 0) > 5000
+    if long_reply:
+        full = full_dom_reply(b, page)
+        if full is not None:
+            return tidy(full)
     raw = b.call('read', {'page': page, 'format': 'markdown', 'selector': '[data-hb-read="1"]'})
-    # BrowserOS cuts a read at 5000 characters and keeps the whole text in a local file it names (2026-11-30: a
-    # 5077-character reply lost the end of its ```hb block, and the dispatch in it silently never ran)
     cut = TRUNCATED_RX.search(raw)
+    if not long_reply and (cut or len(MARKERS.sub('', raw).strip()) >= 5000):
+        full = full_dom_reply(b, page)
+        if full is not None:
+            return tidy(full)
     if cut:
         full = Path(cut.group(2).strip())
         if not full.is_file():
             raise RuntimeError(f'回答只读到前一部分（共 {cut.group(1)} 字），全文文件找不到：{full}')
         raw = full.read_text(encoding='utf-8', errors='replace')
+    elif long_reply and len(MARKERS.sub('', raw).strip()) <= 5000:
+        raise RuntimeError('Gemini 网页的回答无法完整读出')
     md = MARKERS.sub('', TRUNCATED_RX.sub('', raw)).strip()
     return tidy(md)
 
@@ -563,10 +852,11 @@ def final_markdown(b, page, seen=None):
 TRUNCATED_RX = re.compile(r'Content truncated at \d+ chars\. Full content \((\d+) chars\) saved to: *(\S[^\r\n]*)')
 
 
-def answer(b, page, before, handle):
+def answer(b, page, before, handle, *, stream_text=True, binding_id=None, acknowledged_conversation=None):
     poll, need = float(CFG.get('poll_sec', 2)), int(CFG.get('stable_polls', 2))
     end = time.time() + float(CFG.get('answer_timeout_sec', 1800))
     shown, last_len, stable = '', -1, 0
+    handle_deadline = None
     labels = {str(x).strip().lower() for x in CFG.get('code_labels') or []}
     th = CFG.get('thinking_steps') or {}
     skip = re.compile(th['skip_rx'], re.I) if th.get('skip_rx') else None
@@ -575,14 +865,15 @@ def answer(b, page, before, handle):
         time.sleep(poll)
         b.pump(page)
         s = state(b, page, before.get('ids'))
+        conversation = check_tab(s, handle['id'] or acknowledged_conversation, binding_id=binding_id)
         if os.environ.get('HB_GEMINI_DEBUG'):
             sys.stderr.write('[gemini-web] state ' + J({k: s.get(k) for k in ('responses', 'queries', 'stop', 'animating',
                                                                            'footer', 'convo')}) + f' len={len(s.get("text") or "")}\n')
         if s.get('limit'):
             raise RuntimeError(f'Gemini 网页额度用完了（{s["limit"]}）')
-        if s['convo'] and not handle['sent']:
-            emit({'event': 'init', 'conversation_id': s['convo']})
-            handle.update(sent=True, id=s['convo'])
+        if conversation and not handle['sent']:
+            emit({'event': 'init', 'conversation_id': conversation})
+            handle.update(sent=True, id=conversation)
         if not s.get('fresh') if before.get('ids') is not None else s['responses'] <= before['responses']:
             continue
         # Task mode thinks for tens of seconds before it writes: its step titles go to the live feed as they appear,
@@ -597,23 +888,23 @@ def answer(b, page, before, handle):
                                                                   'state': st}})
         # the page's text has a code block's language on a line of its own ("Code snippet"): not part of the answer
         text = '\n'.join(x for x in (s['text'] or '').split('\n') if x.strip().lower() not in labels)
-        if text.startswith(shown) and len(text) > len(shown):
+        if stream_text and text.startswith(shown) and len(text) > len(shown):
             emit({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'ACTIVE',
                                                           'text_delta': text[len(shown):]}})
             shown = text
         # Chat: the reply stops animating and grows its row of buttons. Task: the first paragraph keeps its animating
         # class and there are no buttons; the reply ends with a status line (done, or waiting for the person) instead.
         done = not s['stop'] and (s.get('task_end') or (not s['animating'] and s['footer'] > 0))
-        stable = stable + 1 if done and len(text) == last_len else 0
-        last_len = len(text)
+        text_len = s.get('text_length', len(text))
+        stable = stable + 1 if done and text_len == last_len else 0
+        last_len = text_len
         if done and stable >= need - 1:
-            if not handle['sent']:  # the address only changes on paint; the history list has it already
-                fresh = [h for h in s['links'] if h not in before['links']]
-                m = re.search(CFG['conversation_rx'], fresh[0]) if fresh else None
-                if m:
-                    emit({'event': 'init', 'conversation_id': m.group(1)})
-                    handle.update(sent=True, id=m.group(1))
-            return
+            if handle['sent']:
+                return
+            # A freshly completed reply can paint before the tab updates its URL.
+            handle_deadline = handle_deadline or min(end, time.time() + 4 * poll)
+            if time.time() + poll >= handle_deadline:
+                return
     raise RuntimeError('等 Gemini 网页回答超时')
 
 
@@ -650,30 +941,37 @@ def main():
     ap.add_argument('--no-tools', dest='tools', action='store_false')
     ap.add_argument('--bundle', action='store_true',
                     help="send the workspace as a zip for the web app's cloud machine (tests, scripts; data tables never)")
+    ap.add_argument('--expect-workspace', help='require this checkout directory name before uploading a bundle')
     a = ap.parse_args()
+    if a.expect_workspace and (not a.bundle or Path.cwd().name != a.expect_workspace):
+        fail(f'工作区不匹配：期望 {a.expect_workspace}，当前 {Path.cwd().name}')
     prompt = sys.stdin.buffer.read().decode('utf-8', 'replace').strip()
     if not prompt:
         fail('没有收到要发的内容')
     files, skipped = collect_files(prompt, a.file, [os.getcwd(), *a.root])
     b = Browser(os.environ.get('HB_BROWSEROS_MCP') or CFG['mcp'])
     try:
+        submission = HubSubmission(b, prompt, a.conversation)
         b.call('tabs', {'action': 'list'})
+        url = CFG['conversation_url'].format(id=a.conversation) if a.conversation else CFG['url']
+        page = int(re.search(r'\d+', b.call('tabs', {'action': 'new', 'url': url, 'background': True})).group())
+    except (BrowserPaused, NeedsPerson) as ex:
+        fail(str(ex), 4)
     except Unavailable:
         fail('连不上 BrowserOS（要先打开 BrowserOS 浏览器）', 2)
-    url = CFG['conversation_url'].format(id=a.conversation) if a.conversation else CFG['url']
-    page = int(re.search(r'\d+', b.call('tabs', {'action': 'new', 'url': url, 'background': True})).group())
+    except (BoardError, RuntimeError) as ex:
+        fail(str(ex))
     keep = False
     try:
-        before = wait_ready(b, page)
-        if a.conversation and before['convo'] != a.conversation:
-            fail(f'打不开原来的对话 {a.conversation}', 3)
+        before = wait_ready(b, page, a.conversation)
+        initial_conversation = tab_conversation(before)
+        submission.bind(page, initial_conversation)
         if not a.conversation:  # the switch is only on a new chat; a conversation keeps the mode it started in
             work_mode(b, page, a.mode or (CFG.get('work_mode') or {}).get('default'))
         notes = [choose(b, page, (CFG.get('models') or {}).get(a.model or '', a.model if a.model and a.model != 'auto' else None)),
                  choose(b, page, (CFG.get('efforts') or {}).get(a.effort or '', None), verify=False)]
         for i, note in enumerate(n for n in notes if n):  # shown in the live feed instead of failing the turn
             emit({'event': 'step_update', 'step_update': {'step_index': 5 + i, 'step_type': note, 'state': 'DONE'}})
-        before = state(b, page)
         handle = {'sent': False, 'id': a.conversation}
         if a.conversation:
             emit({'event': 'init', 'conversation_id': a.conversation})
@@ -689,14 +987,23 @@ def main():
         if a.bundle:  # the workspace goes up as a zip; the note in front of the message says how to use it
             bc = CFG.get('bundle') or {}
             emit({'event': 'step_update', 'step_update': {'step_index': 2, 'step_type': '打包工作区', 'state': 'ACTIVE'}})
-            zp, n, mb, left_out = make_bundle(os.getcwd())
-            attach(b, page, [str(zp)])
+            with tempfile.TemporaryDirectory(prefix='hb-cloud-') as out_dir:
+                zp, n, mb, left_out = make_bundle(os.getcwd(), out_dir=out_dir)
+                digest = hashlib.sha256(zp.read_bytes()).hexdigest()
+                with zipfile.ZipFile(zp) as archive:
+                    identity = json.loads(archive.read(MANIFEST))
+                attach(b, page, [str(zp)])
             label = str(bc.get('label') or '{files}').format(files=n, mb=f'{mb:.1f}', skipped=left_out)
+            label += ' ' + json.dumps(identity, ensure_ascii=False, separators=(',', ':')) + ' SHA-256 ' + digest
             emit({'event': 'step_update', 'step_update': {'step_index': 2, 'step_type': label, 'state': 'DONE'}})
-            prompt = str(bc.get('note') or '').format(name=zp.name, files=n) + prompt
+            prompt = (str(bc.get('note') or '').format(name=zp.name, files=n)
+                      + f'读取包内 {MANIFEST} 核对工作区与 HEAD。对本轮附件 {zp.name} 原文件计算 SHA-256。'
+                      + '给出命令和退出码。将 HB-BUNDLE-SHA256 加空格和完整小写摘要作为一条凭据：'
+                      + 'JSON 回执写入 completed 数组，普通答复写在最后单独一行。\n\n' + prompt)
         long_dir = []
 
         def ask(message):
+            nonlocal keep
             # the page's input box takes about 137 000 characters (2026-11-30: 13 whole files in one round of the
             # read-only tools came to 204 845 and the paste fell short): a longer message goes as an attached file,
             # with a short note in the box. The file lives in a temp folder, never in the project.
@@ -710,9 +1017,29 @@ def main():
                 message = str(CFG.get('long_message') or '{name}').format(
                     name=p.name, chars=len(message), head=message[:int(CFG.get('long_message_head', 1500))])
             pre = state(b, page)
-            send(b, page, message, pre)
-            answer(b, page, pre, handle)
-            return final_markdown(b, page, pre.get('ids'))
+            binding_id = submission.binding['id'] if submission.binding else None
+            expected = handle['id']
+            check_tab(pre, expected, binding_id=binding_id, allow_new=False)
+
+            def record_intent():
+                nonlocal keep
+                submission.refresh(pre)
+                submission.start()
+                keep = True
+
+            ack = send(b, page, message, pre, before_click=record_intent, binding_id=binding_id)
+            submission.acknowledge(ack)
+            # The kernel can recover a reply from streamed text if the driver exits early.
+            # Only a bundle reply whose digest matched may reach that channel.
+            answer(b, page, pre, handle, stream_text=not a.bundle, binding_id=binding_id,
+                   acknowledged_conversation=tab_conversation(ack))
+            if submission.binding:
+                observed = state(b, page)
+                check_tab(observed, handle['id'], binding_id=binding_id)
+                submission.refresh(observed)
+            reply = final_markdown(b, page, pre.get('ids'))
+            keep = not handle['sent']
+            return reply
 
         cfg_tools = CFG.get('tools') or {}
         use_tools = cfg_tools.get('enabled', True) if a.tools is None else a.tools
@@ -724,12 +1051,27 @@ def main():
             text = ask(prompt)
         if not text:
             fail('Gemini 网页的回答读出来是空的')
+        if a.bundle:
+            text = verified_bundle_reply(text, digest)
+            emit({'event': 'step_update', 'step_update': {'step_index': 3, 'step_type': 'SHA-256 ' + digest, 'state': 'DONE'}})
+        if keep:
+            sys.stderr.write('[gemini-web] 对话地址尚未确认，保留原标签页\n')
         emit({'event': 'result', 'result': {'status': 'SUCCESS', 'response': text}})
-    except NeedsPerson as ex:
+    except (NeedsPerson, InputNotReady) as ex:
+        keep = True
+        if not submission.binding:
+            try:
+                submission.bind(page, None)
+            except (BrowserPaused, BoardError, NeedsPerson, Unavailable, RuntimeError):
+                pass
+        fail(str(ex), 4 if isinstance(ex, NeedsPerson) else 1)
+    except BrowserPaused as ex:
         keep = True
         fail(str(ex), 4)
     except Unavailable:
         fail('BrowserOS 中途断开了', 2)
+    except BoardError as ex:
+        fail(str(ex), 3 if ex.status == 404 else 1)
     except RuntimeError as ex:
         fail(str(ex))
     finally:

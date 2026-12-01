@@ -129,6 +129,54 @@ def test_git_dir_diff_patch(hub, tmp_path):
     assert B.resolve(sid, P(repo / 'a.py'), n)['prev']['step'] == 0
 
 
+def test_same_size_and_mtime_write_keeps_exact_versions_and_patch(hub, tmp_path):
+    import sys
+
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    path = repo / 'metadata.txt'
+    path.write_bytes(b'old')
+    git(repo, 'init', '-q')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'init')
+    sid = B.create_session('content evidence', str(repo))['id']
+    code = """
+import json, os, sys
+from pathlib import Path
+sys.stdin.read()
+path = Path(sys.argv[1])
+before = path.stat()
+path.write_bytes(b'new')
+os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+print(json.dumps({'type': 'item.completed', 'item': {'type': 'file_change', 'status': 'completed',
+      'changes': [{'path': path.name, 'kind': 'update'}]}}))
+bad = path.with_name('failed.txt')
+bad.write_bytes(b'unverified')
+print(json.dumps({'type': 'item.completed', 'item': {'type': 'file_change', 'status': 'failed',
+      'changes': [{'path': bad.name, 'kind': 'add'}]}}))
+print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'done'}}))
+"""
+    adapters = B.read_json(hub / 'adapters.json')
+    adapters['mtime-tool'] = {'exe': [[sys.executable, '-c', code]], 'new': [str(path)],
+                             'parser': 'codex-jsonl'}
+    B.write_json_atomic(hub / 'adapters.json', adapters)
+    B.add_seat(sid, {'id': 'worker', 'harness': 'mtime-tool'})
+    before = path.stat()
+    turn = B.start_turn(sid, 'worker', text='keep metadata')
+    after = path.stat()
+    assert (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns)
+    assert B.turn_files(B.sdir(sid), turn['id'], turn['cwd']) == [{'path': path.name, 'change': 'M'}]
+    assert B.Path(B.fs_locate(sid, 0, path)).read_bytes() == b'old'
+    assert B.Path(B.fs_locate(sid, turn['steps'][-1], path)).read_bytes() == b'new'
+    patch = (B.tdir_of(sid, turn['id']) / 'diff.patch').read_text(encoding='utf-8')
+    assert '-old' in patch and '+new' in patch and 'failed.txt' not in patch
+    source = next(s for s in B.load_steps(B.sdir(sid)) if s.get('observed_turn') == turn['id'])
+    assert source['provenance'] == 'unknown' and source['files'][0]['path'] == P(path.with_name('failed.txt'))
+    path.write_bytes(b'hmm')
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert B.resolve(sid, path)['version_step'] is None
+
+
 def test_turn_artifacts_are_targets(sess):
     sid = sess['id']
     B.add_seat(sid, {'id': 'sol', 'harness': 'fake-text'})

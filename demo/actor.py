@@ -22,6 +22,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from harness import store
+
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + '\n')
@@ -62,19 +65,14 @@ def cli(args, note):
 
 
 def trigger_of(hub, sid, tid):
-    t = json.loads((hub / 'sessions' / sid / 'turns' / tid / 'turn.json').read_text(encoding='utf-8'))
-    frm, text = t.get('trigger_from') or 'you', ''
-    seq = t.get('trigger')
+    turn = store.get_turn(hub, sid, tid)
+    frm = turn.get('trigger_from') or 'you'
+    seq = turn.get('trigger_seq')
     if seq:
-        for line in (hub / 'sessions' / sid / 'log.jsonl').read_text(encoding='utf-8').splitlines():
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            if e.get('seq') == seq:
-                text, frm = e.get('text') or '', e.get('from') or frm
-                break
-    return frm, text
+        rows = store.get_log(hub, sid, after=seq - 1, limit=1)
+        if rows and rows[0]['seq'] == seq:
+            return rows[0]['from'], rows[0]['text']
+    return frm, ''
 
 
 def pick(calls, used, frm, text):
@@ -120,12 +118,17 @@ def main():
             f.write(f'{seat} {tid} {s}\n')
         notes.append(s)
 
+    def stopped():
+        return bool(tid and store.get_turn(hub, sid, tid)['stop_requested'])
+
     handle = arg(argv, '--session-id') or arg(argv, '--resume') or 'demo'
     emit({'type': 'system', 'subtype': 'init', 'session_id': handle})
     if call.get('think'):
         emit({'type': 'assistant', 'message': {'content': [{'type': 'thinking', 'thinking': call['think']}]}})
         time.sleep(min(pace, 0.6))
     for k, act in enumerate(call.get('acts') or []):
+        if stopped():
+            return 0
         tu = f'tu{k}'
         tool = act.get('tool') or 'Bash'
         inp = {'command': act.get('say', '')} if tool == 'Bash' else {'file_path': act.get('say', '')}
@@ -147,12 +150,18 @@ def main():
         emit({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': tu}]}})
         time.sleep(act.get('sleep', pace))  # longer than the kernel's probe debounce, so every act becomes its own step
     for chunk in call.get('text') or []:
+        if stopped():
+            return 0
         emit({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': chunk}]}})
         time.sleep(min(pace, 0.5))
     if call.get('hold'):
-        end = time.time() + float(call['hold'])
-        while time.time() < end and not (hub / 'sessions' / sid / 'turns' / tid / 'stop').exists():
+        end = time.monotonic() + float(call['hold'])
+        while time.monotonic() < end:
+            if stopped():
+                return 0
             time.sleep(0.3)
+    if stopped():
+        return 0
     u = call.get('usage') or {'input': 900, 'cache_read': 0, 'cache_write': 5200, 'output': 420}
     cu = {'input_tokens': u.get('input', 0), 'cache_read_input_tokens': u.get('cache_read', 0),
           'cache_creation_input_tokens': u.get('cache_write', 0), 'output_tokens': u.get('output', 0)}

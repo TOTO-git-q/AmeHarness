@@ -3,7 +3,7 @@
   "additionalProperties": false,
   "required": ["status", "completed", "artifacts", "metrics", "commands", "blocker"],
   "properties": {
-    "status": {"type": "string", "enum": ["done", "blocked", "failed"]},
+    "status": {"type": "string", "enum": ["done", "in_progress", "blocked", "failed"]},
     "completed": {"type": "array", "items": {"type": "string"}},
     "artifacts": {"type": "array", "items": {"type": "string"}},
     "metrics": {
@@ -12,7 +12,7 @@
         "type": "object",
         "additionalProperties": false,
         "required": ["name", "value"],
-        "properties": {"name": {"type": "string"}, "value": {"type": ["number", "string"]}}
+        "properties": {"name": {"type": "string"}, "value": {"type": "number"}}
       }
     },
     "commands": {

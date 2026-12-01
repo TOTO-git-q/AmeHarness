@@ -117,6 +117,33 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export function debounce(fn, ms) { let t = null; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
 export function rafThrottle(fn) { let q = false; return (...a) => { if (q) return; q = true; requestAnimationFrame(() => { q = false; fn(...a); }); }; }
 
+/** CommonMark opening code fence: up to 3 leading spaces, 3+ identical ` or ~; backtick info strings cannot contain `. */
+export function openFence(line) {
+  const m = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(String(line ?? ''));
+  if (!m) return null;
+  const indent = m[1].length;
+  const char = m[2][0];
+  const len = m[2].length;
+  const info = m[3].trim();
+  if (char === '`' && info.includes('`')) return null;
+  const lang = info ? info.split(/\s+/)[0] : '';
+  return { indent, char, len, info, lang };
+}
+/** CommonMark closing code fence: up to 3 leading spaces, same char, length >= opening fence, trailing whitespace only. */
+export function isCloseFence(line, fence) {
+  if (!fence) return false;
+  const m = /^( {0,3})(`{3,}|~{3,})\s*$/.exec(String(line ?? ''));
+  return !!(m && m[2][0] === fence.char && m[2].length >= fence.len);
+}
+/** Strip at most `indent` leading spaces from a line (CommonMark fence / container indentation rule). */
+export function stripFenceIndent(line, indent) {
+  const s = String(line ?? '');
+  if (!indent || indent <= 0) return s;
+  let n = 0;
+  while (n < indent && s[n] === ' ') n++;
+  return n ? s.slice(n) : s;
+}
+
 /** Split a seat's reply into what is shown and the marker lines the kernel turned into entries of their own:
  *  {body, markers:[{tag,text}]}. It mirrors the kernel's extraction exactly — only the marker `names` the kernel
  *  itself is configured with (state.markers) count, case-insensitively; lines inside fenced or indented code are
@@ -127,20 +154,34 @@ export function splitMarkers(text, names = []) {
   const list = [...new Set((names || []).map((n) => String(n).toLowerCase()).filter(Boolean))].sort((a, b) => b.length - a.length);
   if (!list.length) return { body: src.trim(), markers: [] };
   const rx = new RegExp('^\\s{0,3}(?:[-*+>]\\s+)?\\[(' + list.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')\\]\\s*(.*)$', 'i');
+  const isCodeIndent = (l) => /^(?: {4}|\t)/.test(l);
+  const lines = src.split(/\r?\n/);
   const body = [], markers = [];
   let fence = null;
-  for (const line of src.split(/\r?\n/)) {
-    const f = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
-    if (f) {
-      if (fence === null) fence = f[1]; else if (f[1][0] === fence[0] && f[1].length >= fence.length) fence = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (fence === null) {
+      const f = openFence(line);
+      if (f) { fence = f; body.push(line); continue; }
+    } else {
+      if (isCloseFence(line, fence)) fence = null;
       body.push(line);
       continue;
     }
-    if (fence !== null || /^(?: {4}|\t)/.test(line)) { body.push(line); continue; }
+    if (isCodeIndent(line)) { body.push(line); continue; }
     const m = rx.exec(line);
-    if (m && m[2].trim()) markers.push({ tag: m[1], text: m[2].trim() }); else body.push(line);
+    if (m && m[2].trim()) { markers.push({ tag: m[1], text: m[2].trim() }); continue; }
+    if (line === '' && body.length && body[body.length - 1] === '') {
+      let prev = body.length - 1;
+      while (prev >= 0 && body[prev] === '') prev--;
+      let next = i + 1;
+      while (next < lines.length && lines[next] === '') next++;
+      if (!(prev >= 0 && isCodeIndent(body[prev]) && next < lines.length && isCodeIndent(lines[next]))) continue;
+    }
+    body.push(line);
   }
-  return { body: body.join('\n').replace(/\n{3,}/g, '\n\n').trim(), markers };
+  const joined = body.join('\n');
+  return { body: fence ? joined.replace(/^\s+/, '') : joined.trim(), markers };
 }
 
 /* ---------------------------------------------------------------- tiny event bus */

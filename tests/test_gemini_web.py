@@ -3,6 +3,8 @@
 The person (2026-11-30): 我朋友说可以开个mcp终端去薅网页版的gemini，因为额度是分开的 … 整合到这个harness里. The real
 page is driven through BrowserOS's MCP endpoint; here a small HTTP server plays that endpoint and a page that answers,
 so the driver's whole flow, its refusals and a full Harness turn run offline."""
+import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -41,6 +43,7 @@ class FakePage:
         self.typed = ''
         self.clicks = 0
         self.uploads = []
+        self.chunks = {}
         self.loaded = None  # the conversation whose own page was opened (its address carries the id from the start)
         self.menu_open = False
         self.model_label, self.pending = 'Auto', None  # what the mode button shows; the entry under the pointer
@@ -127,7 +130,18 @@ class FakePage:
             if 'WANT_MEDIA' in code:  # an upload: remember what went into which input
                 files = json.loads(code.split('F = ', 1)[1].split(', WANT_MEDIA', 1)[0])
                 self.uploads.append([f['name'] for f in files])
+                for item in files:
+                    if item['name'] == 'workspace.zip':
+                        data = item.get('b64') or self.chunks[item['ref']]
+                        digest = hashlib.sha256(base64.b64decode(data)).hexdigest()
+                        self.answers = [v.replace('{zip_hash}', digest) for v in self.answers]
                 return WRAP.format('"ok"')
+            if 'window.__hbUp[' in code:
+                import re
+                key, op, value = re.search(r'window\.__hbUp\[(".*?")\] (\+?=) ("[^"]*");', code).groups()
+                key, value = json.loads(key), json.loads(value)
+                self.chunks[key] = self.chunks.get(key, '') + value if op == '+=' else value
+                return WRAP.format('true')
             if 'names.filter' in code:
                 names = json.loads(code.split('names = ', 1)[1].split(';', 1)[0])
                 return WRAP.format(json.dumps({'shown': len(names), 'busy': False, 'menu': False}))
@@ -424,7 +438,9 @@ def test_the_workspace_goes_to_the_cloud_machine_as_a_zip_without_data_tables(tm
     names = zipfile.ZipFile(zp).namelist()
     assert 'app.py' in names and 'rows.csv' not in names and 'shots/a.png' not in names
     assert any(x.startswith('_hb_vendor/pytest/') for x in names)  # pytest goes along: the cloud machine has no network
-    page = FakePage(answer='10 passed')
+    with zipfile.ZipFile(zp) as archive:
+        assert json.loads(archive.read(G.MANIFEST))['workspace'] == tmp_path.name
+    page = FakePage(answer='10 passed\nHB-BUNDLE-SHA256 {zip_hash}')
     srv, url = serve(page)
     try:
         rc, out = run_driver(url, '跑一下测试', '--bundle', '--no-tools', cwd=str(tmp_path))
@@ -432,6 +448,39 @@ def test_the_workspace_goes_to_the_cloud_machine_as_a_zip_without_data_tables(tm
         srv.shutdown()
     assert rc == 0 and page.uploads == [['workspace.zip']]
     assert page.messages[0].startswith('【云端工作区】') and page.messages[0].endswith('跑一下测试')
+    assert out[-1]['result']['response'].endswith(page.answers[0])
+
+
+def test_stale_bundle_is_rejected_and_schema_receipt_survives_verification():
+    import pytest
+    digest = '1' * 64
+    with pytest.raises(RuntimeError, match='SHA-256'):
+        G.verified_bundle_reply('passed\nHB-BUNDLE-SHA256 ' + '2' * 64, digest)
+    receipt = G.verified_bundle_reply('{"completed":[]}\nHB-BUNDLE-SHA256 ' + digest, digest)
+    assert json.loads(receipt)['completed'] == ['HB-BUNDLE-SHA256 ' + digest]
+    assert G.verified_bundle_reply(receipt, digest) == receipt
+
+
+def test_expected_checkout_is_checked_before_opening_the_browser(tmp_path):
+    rc, events = run_driver('http://127.0.0.1:1', 'check', '--bundle', '--expect-workspace', 'other', cwd=tmp_path)
+    assert rc and '工作区不匹配' in events[-1]['result']['error']
+
+
+def test_wrong_bundle_never_publishes_a_success_receipt(sess, monkeypatch):
+    rec = {'status': 'done', 'completed': ['HB-BUNDLE-SHA256 ' + '0' * 64], 'artifacts': [],
+           'metrics': [], 'commands': [], 'blocker': ''}
+    page = FakePage(answer=json.dumps(rec), read_prefix='')
+    server, url = serve(page)
+    monkeypatch.setenv('HB_BROWSEROS_MCP', url)
+    sid = sess['id']
+    try:
+        B.add_seat(sid, {'id': 'linux', 'harness': 'gemini-web', 'preset': 'web-linux'})
+        turn = B.start_turn(sid, 'linux', text='verify the sample')
+        assert turn['status'] == 'failed'
+        reply = next(e for e in B.get_log(sid, 0) if e['seq'] == turn['reply_seq'])
+        assert reply['data']['receipt']['status'] == 'no_receipt'
+    finally:
+        server.shutdown()
 
 
 def test_a_long_reply_is_read_whole_from_the_file_browseros_keeps(tmp_path):

@@ -158,6 +158,180 @@ async function run(c) {
     const gone = await c.waitFor(`(async () => { const r = await fetch('/api/sessions'); const j = await r.json(); return j.sessions.some((x) => x.title === ${JSON.stringify(name)}) ? null : true; })()`, 10000);
     c.check('6 destroyed', gone);
   } else c.check('6 destroy dialog', false, 'no second session');
+  /* 7 ------------------------------------------------------------------ markdown fences & inline code */
+  const mdCases = {
+    rawA: '```python\ndef hi():\n    return "ok"\n\n\ndef bye():\n    return "done"\n```',
+    srcA: '````markdown\n```python\ndef hi():\n    return "ok"\n\n\ndef bye():\n    return "done"\n```\n````',
+    rawB: 'a = 1\n\n- x\n# y\n[pin] z',
+    srcB: '- 示例：\n  ```python\n  a = 1\n\n  - x\n  # y\n  [pin] z\n  ```\n- 下一条',
+    rawC: 'const x = 1;\n\n# y',
+    srcC: '> 引用说明\n> ```js\n> const x = 1;\n>\n> # y\n> ```',
+    srcD: '示范：\n````markdown\n```\n[pin] 这是示例\n```\n````',
+    srcE: '用 ``a`b`` 和 `` `c` `` 表示反引号',
+  };
+  const mdRes = await c.js(`(async () => {
+    const D = ${JSON.stringify(mdCases)};
+    const { renderMarkdown } = await import('/ui/md.js');
+    const { splitMarkers } = await import('/ui/util.js');
+    const s = window.__HB.store;
+
+    const shownA = s.shown(D.srcA, s.root || 'lead');
+    const elA = renderMarkdown(shownA);
+    const codesA = elA.querySelectorAll('.md-code');
+    const langA = elA.querySelector('.md-lang')?.textContent;
+    const textA = elA.querySelector('.md-pre code')?.textContent;
+    let copiedA = null;
+    const clip = navigator.clipboard;
+    const origWrite = clip && clip.writeText;
+    if (clip) clip.writeText = async (t) => { copiedA = t; };
+    try {
+      elA.querySelector('.md-copy')?.click();
+      await new Promise((r) => setTimeout(r, 20));
+    } finally {
+      if (clip && origWrite) clip.writeText = origWrite;
+    }
+    const a = codesA.length === 1 && langA === 'markdown' && textA === D.rawA && copiedA === D.rawA;
+
+    const elB = renderMarkdown(D.srcB);
+    const b = elB.querySelectorAll('ul.md-list').length === 1
+      && elB.querySelectorAll('ul.md-list > li').length === 2
+      && elB.querySelectorAll('ul.md-list > li .md-code').length === 1
+      && elB.querySelector('ul.md-list > li .md-pre code')?.textContent === D.rawB;
+
+    const elC = renderMarkdown(D.srcC);
+    const cOk = elC.querySelectorAll('blockquote.md-quote').length === 1
+      && elC.querySelectorAll('blockquote.md-quote .md-code').length === 1
+      && elC.querySelector('blockquote.md-quote .md-lang')?.textContent === 'js'
+      && elC.querySelector('blockquote.md-quote .md-pre code')?.textContent === D.rawC;
+
+    const spD = splitMarkers(D.srcD, ['pin', 'worklog', 'ask', 'propose']);
+    const shownD = s.shown(D.srcD, s.root || 'lead');
+    const d = spD.markers.length === 0 && spD.body.includes('[pin] 这是示例') && shownD.includes('[pin] 这是示例');
+
+    const elE = renderMarkdown(D.srcE);
+    const icsE = [...elE.querySelectorAll('code.md-ic')].map((x) => x.textContent);
+    const e = icsE.length === 2 && icsE[0] === 'a\x60b' && icsE[1] === '\x60c\x60';
+
+    return { a, b, c: cOk, d, e, detail: { langA, textA, copiedA, icsE, markersD: spD.markers.length } };
+  })()`);
+  c.check('7a markdown 4-backtick fence wrapping 3-backtick python & copy', mdRes && mdRes.a, mdRes?.detail);
+  c.check('7b markdown code block inside list item preserves blank/- x/# y/[pin] z', mdRes && mdRes.b);
+  c.check('7c markdown code block inside blockquote', mdRes && mdRes.c);
+  c.check('7d markdown 4-backtick fence wrapping [pin] stays body text', mdRes && mdRes.d, mdRes?.detail);
+  c.check('7e markdown double-backtick inline code', mdRes && mdRes.e, mdRes?.detail);
+
+  /* 8 ------------------------------------------------------------------ Wave C2 regressions */
+  const c2Res = await c.js(`(async () => {
+    const s = window.__HB.store;
+    const stopBtn = document.querySelector('.comp-stop-btn');
+    const sendBtn = document.querySelector('.send-btn');
+    const aSplit = !!(stopBtn && sendBtn && stopBtn !== sendBtn && !sendBtn.classList.contains('stop'));
+    const bCursors = !document.body.classList.contains('ngo-cursors');
+
+    const inp = document.querySelector('.comp-input');
+    const prevVal = inp ? inp.value : '';
+    let cIme = false;
+    if (inp) {
+      inp.value = 'ime-draft-stay';
+      const evComp = new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true });
+      inp.dispatchEvent(evComp);
+      const ev229 = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, which: 229, bubbles: true, cancelable: true });
+      Object.defineProperty(ev229, 'keyCode', { get: () => 229 });
+      inp.dispatchEvent(ev229);
+      await new Promise((r) => setTimeout(r, 60));
+      cIme = inp.value === 'ime-draft-stay';
+      inp.value = prevVal;
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    const beforeTask = document.querySelector('.task-h[data-seat]') || document.querySelector('.tl-cell[data-n]');
+    const targetSeat = beforeTask?.dataset?.seat || s.root;
+    window.__HB.ui.stage.hint(targetSeat);
+    const afterTask = document.querySelector('.task-h[data-seat]') || document.querySelector('.tl-cell[data-n]');
+    const hintedOn = !!beforeTask && (!beforeTask.dataset.seat || beforeTask.dataset.seat !== targetSeat || afterTask.classList.contains('hint'));
+    window.__HB.ui.stage.hint(null);
+    const hintedOff = !!afterTask && !afterTask.classList.contains('hint');
+    const dHint = !!(beforeTask && beforeTask === afterTask && hintedOn && hintedOff);
+
+    const origSid = s.sid;
+    window.__HB_NO_RELOAD = 1;
+    const tmp = await s.api.createSession({ title: 'selftest-switch', cwd: s.session.cwd });
+    const switchedTo = await s.switchSession(tmp.id);
+    const atTmp = s.sid === tmp.id && window.__HB_NO_RELOAD === 1;
+    const switchedBack = await s.switchSession(origSid);
+    const atOrig = s.sid === origSid && window.__HB_NO_RELOAD === 1;
+    await s.api.archive(tmp.id, true);
+    await s.api.destroy(tmp.id);
+    const eSwitch = !!(switchedTo && atTmp && switchedBack && atOrig);
+
+    return { aSplit, bCursors, cIme, dHint, eSwitch, tmp: tmp.id };
+  })()`);
+  c.check('8a split composer stop button separate from send button', c2Res && c2Res.aSplit);
+  c.check('8b native cursors (no ngo-cursors class)', c2Res && c2Res.bCursors);
+  c.check('8c IME composing Enter guard keeps draft intact', c2Res && c2Res.cIme);
+  c.check('8d in-place stage.hint preserves .art DOM identity', c2Res && c2Res.dHint);
+  c.check('8e zero-reload switchSession switches and returns cleanly', c2Res && c2Res.eSwitch, c2Res?.tmp);
+
+  /* 9 ------------------------------------------------------------------ Wave E2 UX & slot arbitration */
+  const e2Res = await c.js(`(async () => {
+    const s = window.__HB.store;
+    const { cacheTemp, thermo } = await import('/ui/seatviz.js');
+    const apprBtn = document.querySelector('.tb-approvals');
+    const aBtnVis = !!(apprBtn && !apprBtn.hidden);
+    if (apprBtn) apprBtn.click();
+    await new Promise((r) => setTimeout(r, 80));
+    const ovWin = !!document.querySelector('.hb-win[data-win="approvals"]');
+    if (ovWin) window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await new Promise((r) => setTimeout(r, 60));
+
+    const testSeat = s.topology.seats.find((x) => x.id !== s.root)?.id || s.root;
+    const L = s.liveFor('t-selftest-slot', testSeat);
+    s.applyLive(L, { i: 1, ev: 'rate_limit_backoff', data: { retry_after_sec: 12 } });
+    const r50 = s.seatSlotStatus(testSeat)?.rank;
+    s.applyLive(L, { i: 2, ev: 'stall_warning', text: 'stalled', data: {} });
+    const r40 = s.seatSlotStatus(testSeat)?.rank;
+    s.applyLive(L, { i: 3, ev: 'waiting_workspace', data: {} });
+    const r30 = s.seatSlotStatus(testSeat)?.rank;
+    s.applyLive(L, { i: 4, ev: 'protocol_error', text: 'bad frame', data: {} });
+    const r20 = s.seatSlotStatus(testSeat)?.rank;
+    s.applyLive(L, { i: 5, ev: 'auth_or_captcha_needed', text: 'captcha', data: {} });
+    s.emit('live', L, null);
+    await new Promise((r) => setTimeout(r, 40));
+    const r10 = s.seatSlotStatus(testSeat)?.rank;
+    const nSubTxt = document.querySelector('.node[data-seat="' + testSeat + '"] .n-sub')?.textContent || '';
+    s.live.delete('t-selftest-slot');
+    s.emit('live', L, null);
+
+    const Linj = s.liveFor('t-selftest-inj', testSeat);
+    s.applyLive(Linj, { i: 1, ev: 'inject_written', data: { seq: 999991 } });
+    const dWritten = s.deliveryState(999991);
+    s.applyLive(Linj, { i: 2, ev: 'inject_acked', data: { seq: 999991 } });
+    const dInjected = s.deliveryState(999991);
+    const origSeats = s.state.seats;
+    const seatObj = origSeats.find((x) => x.id === testSeat);
+    if (seatObj) seatObj.queue = [...(seatObj.queue || []), { seq: 999992 }];
+    s.applyLive(Linj, { i: 3, ev: 'inject_requeued', data: { seq: 999992 } });
+    const dRequeued = s.deliveryState(999992);
+    if (seatObj) seatObj.queue = (seatObj.queue || []).filter((x) => x.seq !== 999992);
+    s.live.delete('t-selftest-inj');
+
+    const ct = cacheTemp({ harness: 'codex', cache: 'unknown', lease: { handle: 'h-x' } }, s.adapters);
+    const th = thermo(ct);
+
+    return {
+      a: aBtnVis && ovWin,
+      b: r50 === 50 && r40 === 40 && r30 === 30 && r20 === 20 && r10 === 10 && (!document.querySelector('.node[data-seat="' + testSeat + '"]') || nSubTxt.includes('待验证')),
+      c: dWritten === 'written' && dInjected === 'injected' && dRequeued === 'requeued',
+      d: ct.bucket === 'unknown' && th === null,
+    };
+  })()`);
+  const shellJson = JSON.parse(fs.readFileSync(path.join(__dirname, 'shell.json'), 'utf8'));
+  c.check('9a topbar approvals/overview always reachable when pending == 0', e2Res && e2Res.a);
+  c.check('9b seatSlotStatus 4-layer priority arbitration and topo .n-sub slot', e2Res && e2Res.b);
+  c.check('9c deliveryState handles written / injected / requeued 3-state transitions', e2Res && e2Res.c);
+  c.check('9d unknown cache TTL avoids cold snowflake rendering', e2Res && e2Res.d);
+  c.check('9e app/shell.json contains no tutorial hidden copy', !('hidden' in (shellJson.words || {})));
+
   c.check('elapsed', true, Math.round((Date.now() - t0) / 1000) + 's');
   return c.done();
 }

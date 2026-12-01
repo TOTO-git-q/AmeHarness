@@ -46,6 +46,48 @@ def test_archive_refuses_writes_unarchive_restores(sess):
     assert B.post_entry(sid, {'text': 'back'})['text'] == 'back'
 
 
+def test_explicit_recovery_honors_stop_marker_and_preserves_queue(sess, monkeypatch):
+    sid = sess['id']
+    B.add_seat(sid, {'id': 'w', 'harness': 'fake-agy', 'access': 'read'})
+    monkeypatch.setattr(B, 'spawn_runner', lambda *_: None)
+    turn = B.start_turn(sid, 'w', text='first', detach=True)
+    queued = B.start_turn(sid, 'w', text='leave this queued', detach=True)
+    tid = turn['id']
+    (B.tdir_of(sid, tid) / 'stop').touch()
+    assert B.get_state(sid)['inflight_turns'] == [tid]
+    assert B.get_turn(sid, tid)['status'] == 'running'
+    assert B.recover(sid) == [tid]
+    assert B.recover(sid) == []
+    assert B.get_turn(sid, tid)['status'] == 'stopped'
+    assert [item['seq'] for item in B.get_seat(sid, 'w')['queue']] == [queued['trigger']]
+    assert len(B.list_turns(B.sdir(sid))) == 1
+    assert sum(ev['ev'] == 'end' for ev in B.turn_live(sid, tid)) == 1
+
+
+def test_state_preserves_explicit_legacy_reclaim_without_reclaiming_by_default(sess, monkeypatch):
+    sid = sess['id']
+    calls = []
+    monkeypatch.setattr(B, 'recover', lambda sid, throttle=0: calls.append((sid, throttle)))
+    assert B.get_state(sid) == B.get_state(sid, reclaim=False)
+    assert calls == []
+    B.get_state(sid, reclaim=True)
+    assert calls == [(sid, 3)]
+
+
+def test_empty_process_success_does_not_advance_delivery_or_lease(sess):
+    sid = sess['id']
+    B.add_seat(sid, {'id': 'w', 'harness': 'fake-claude', 'access': 'read'})
+    first = B.start_turn(sid, 'w', text=directive(reply='received'))
+    prior = B.get_seat(sid, 'w')['lease']['cursor']
+    empty = B.start_turn(sid, 'w', text='unanswered ' + directive(reply=''))
+    assert first['status'] == empty['status'] == 'done'
+    assert B.turn_delivery_status(empty) == 'no_reply'
+    assert B.get_seat(sid, 'w')['lease']['cursor'] == prior
+    assert next(e for e in B.get_log(sid) if e['seq'] == empty['reply_seq'])['data']['delivery_status'] == 'no_reply'
+    last = B.start_turn(sid, 'w', text=directive(reply='replied'))
+    assert 'unanswered' in prompt_of(sid, last['id'])
+
+
 def test_delete_kills_exact_pids_and_leaves_tombstone(sess, hub):
     sid = sess['id']
     B.add_seat(sid, {'id': 'sol', 'harness': 'fake-claude'})

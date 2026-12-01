@@ -1,0 +1,46 @@
+[
+ {"name": "plain-reply", "steps": [
+  {"op": "seat", "id": "a", "harness": "fake-claude", "access": "read"},
+  {"op": "run", "seat": "a", "text": "你好", "fake": {"reply": "收到"}}]},
+ {"name": "resume-same-seat", "steps": [
+  {"op": "seat", "id": "a", "harness": "fake-claude", "access": "read"},
+  {"op": "run", "seat": "a", "text": "第一句", "fake": {"reply": "一"}},
+  {"op": "run", "seat": "a", "text": "第二句", "fake": {"reply": "二"}}]},
+ {"name": "codex-usage", "steps": [
+  {"op": "seat", "id": "x", "harness": "fake-codex", "access": "read"},
+  {"op": "run", "seat": "x", "text": "算一下", "fake": {"reply": "codex 回复", "usage": {"input": 10, "cache_read": 0, "cache_write": 0, "output": 5}}}]},
+ {"name": "agy-chunks", "steps": [
+  {"op": "seat", "id": "g", "harness": "fake-agy", "access": "read"},
+  {"op": "run", "seat": "g", "text": "分段说", "fake": {"chunks": ["甲", "乙", "丙"]}}]},
+ {"name": "failed-turn", "steps": [
+  {"op": "seat", "id": "a", "harness": "fake-claude", "access": "read"},
+  {"op": "run", "seat": "a", "text": "会失败", "fake": {"reply": "坏了", "exit": 1}}]},
+ {"name": "write-seat-file", "steps": [
+  {"op": "seat", "id": "w", "harness": "fake-codex", "access": "write"},
+  {"op": "run", "seat": "w", "text": "改文件", "fake": {"reply": "改好了", "write": {"path": "<PROJ>/a.txt", "content": "alpha v2"}}}]},
+ {"name": "artifact", "steps": [
+  {"op": "seat", "id": "r", "harness": "fake-claude", "access": "read"},
+  {"op": "run", "seat": "r", "text": "出个产物", "fake": {"reply": "放好了", "artifact": {"name": "note.md", "content": "产物"}}}]},
+ {"name": "queue-behind-hold", "steps": [
+  {"op": "seat", "id": "a", "harness": "fake-claude", "access": "read"},
+  {"op": "run", "seat": "a", "detach": true, "text": "第一件", "fake": {"reply": "第一", "hold": "h1"}},
+  {"op": "run", "seat": "a", "detach": true, "text": "第二件", "fake": {"reply": "第二"}},
+  {"op": "release", "name": "h1"},
+  {"op": "wait_idle"}]},
+ {"name": "lead-acts", "steps": [
+  {"op": "seat", "id": "lead", "harness": "fake-agy", "access": "read", "scope": "all"},
+  {"op": "lead", "id": "lead"},
+  {"op": "run", "seat": "lead", "text": "派个人", "fake": {"reply": "[hb] seat sol --harness fake-codex --label \"Sol\"\n[hb] post --to you --text 派好了\n已派。"}}]},
+ {"name": "unclosed-hb-block", "steps": [
+  {"op": "seat", "id": "lead", "harness": "fake-agy", "access": "read", "scope": "all"},
+  {"op": "lead", "id": "lead"},
+  {"op": "run", "seat": "lead", "text": "派个人", "fake": {"reply": "```hb\nseat x --harness fake-codex\n"}}]},
+ {"name": "lead-wake", "steps": [
+  {"op": "seat", "id": "lead", "harness": "fake-agy", "access": "read", "scope": "all"},
+  {"op": "lead", "id": "lead"},
+  {"op": "run", "seat": "lead", "text": "定个闹钟", "fake": {"reply": "[hb] wake --in 30m --text 回来看\n定好了。"}}]},
+ {"name": "say-to-seat", "steps": [
+  {"op": "seat", "id": "a", "harness": "fake-claude", "access": "read"},
+  {"op": "say", "to": ["a"], "text": "看一下", "fake": {"reply": "看了"}},
+  {"op": "wait_idle"}]}
+]

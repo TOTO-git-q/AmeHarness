@@ -1,5 +1,7 @@
 # harness-board
 
+> 后续工作从[Harness v2 最终施工 SSOT](SSOT.md)取项、派单与签收。
+
 多 Harness 协作黑板 + 插件化实时舞台。一个 Meta-Harness：顶层会话（对话、Pins、Worklog、产物快照史）归它所有，
 `claude` / `codex` / `agy` 的原生会话只是挂在席位名下、可生可灭的租约句柄。契约见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 

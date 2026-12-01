@@ -777,6 +777,20 @@ SHELL_LINES = {
 }
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='native Windows shell forwarding')
+def test_powershell_multiline_preserves_recipient_and_json(sess, tmp_path):
+    env = _shell_env(sess['id'])
+    (tmp_path / 'details.json').write_text('{"quoted":"a b"}', encoding='utf-8')
+    script = """$msg = "first`n  second"
+hb post --text $msg --to reviewer --data '@details.json'
+exit $LASTEXITCODE"""
+    result = subprocess.run(['powershell', '-NoProfile', '-Command', script],
+                            capture_output=True, cwd=tmp_path, env=env, timeout=30)
+    assert result.returncode == 0, result.stderr
+    entry = json.loads(result.stdout)['entry']
+    assert (entry['text'], entry['to'], entry['data']) == ('first\n  second', ['reviewer'], {'quoted': 'a b'})
+
+
 def _find_shell(shell: str):
     if shell == 'bash' and os.name == 'nt':
         git_exe = shutil.which('git')
@@ -834,6 +848,9 @@ def test_split_markers_matches_kernel_extraction_when_node_is_around(tmp_path):
     node = shutil.which('node')
     if not node:
         pytest.skip('no node')
+    version = subprocess.check_output([node, '--version'], text=True, timeout=60).strip()
+    if int(version.lstrip('v').split('.', 1)[0]) < 20:
+        pytest.skip('node < 20 cannot import ESM without "type": "module"')
     text = ('[INFO] started the job\nplain line\n[worklog] chose 3 digits\n```\n[worklog] inside a fence\n```\n'
             '    [ask] indented code\n- [ask] really a question?\n[pin]\n[Worklog] caps count too')
     names = ['worklog', 'ask', 'pin', 'propose']

@@ -72,7 +72,10 @@ def test_git_supplies_the_pre_change_version(hub, tmp_path):
     assert not blob_files(sid)
     B.add_seat(sid, {'id': 'sol', 'harness': 'fake-text'})
     t = B.start_turn(sid, 'sol', text=directive(reply='ok', write={'path': P(repo / 'model.bin'), 'content': 'new'}))
-    assert 'files_changed:1' in t['signals']
+    assert not any(signal.startswith('files_changed:') for signal in t['signals'])
+    assert not (B.tdir_of(sid, t['id']) / 'diff.patch').exists()
+    source = B.load_steps(B.sdir(sid))[-1]
+    assert source['provenance'] == 'unknown' and source['turn'] is None and source['observed_turn'] == t['id']
     r = B.resolve(sid, P(repo / 'model.bin'), 'live')
     assert r['prev']['step'] == 0 and open(B.fs_locate(sid, 0, P(repo / 'model.bin')), 'rb').read() == old
 
@@ -128,6 +131,18 @@ def test_single_writer_many_readers_and_cancel(sess):
     wait_for(lambda: not list((B.hub() / 'locks').glob('*.json')), timeout=20)
 
 
+def test_filesystem_root_lock_is_released_after_inline_turn(sess, monkeypatch):
+    sid = sess['id']
+    # Use the POSIX root identity with a small project, so this test can also run on Windows.
+    root_key = B._nkey('/')
+    monkeypatch.setattr(B, '_workspace_key', lambda cwd: root_key)
+    B.add_seat(sid, {'id': 'writer', 'harness': 'fake-claude'})
+    for reply in ('first turn', 'second turn'):
+        turn = B.start_turn(sid, 'writer', text=directive(reply=reply))
+        assert turn['status'] == 'done'
+        assert not B._ws_file(root_key).exists()
+
+
 def test_lock_spans_sessions(hub, proj):
     a = B.create_session('a', str(proj))['id']
     b = B.create_session('b', str(proj))['id']
@@ -140,6 +155,59 @@ def test_lock_spans_sessions(hub, proj):
     assert B.get_turn(b, tb['id'])['waiting_on']['session'] == a
     release('a')
     wait_for(lambda: B.get_turn(b, tb['id'])['status'] == 'done', timeout=40)
+
+
+def test_nested_added_dirs_serialize_writers_and_keep_external_changes_anonymous(hub, tmp_path):
+    left, right, shared = (tmp_path / p for p in ('left', 'right', 'shared'))
+    for root in (left, right, shared / 'nested'):
+        root.mkdir(parents=True)
+    sid = B.create_session('shared plans', str(left), roots=[str(left), str(right), str(shared)])['id']
+    B.add_seat(sid, {'id': 'first', 'harness': 'fake-claude', 'add_dirs': [str(shared)]})
+    B.add_seat(sid, {'id': 'second', 'harness': 'fake-claude', 'cwd': str(right),
+                     'add_dirs': [str(shared / 'nested')]})
+    B.add_seat(sid, {'id': 'reader', 'harness': 'fake-codex', 'cwd': str(right), 'access': 'read',
+                     'add_dirs': [str(shared)]})
+    first, second, external = [P(shared / 'nested' / n) for n in ('first.txt', 'second.txt', 'external.txt')]
+    t1 = _start(sid, 'first', hold='first-add', write={'path': first, 'content': 'one'})
+    wait_for(lambda: os.path.isfile(first))
+    t2 = _start(sid, 'second', write={'path': second, 'content': 'two'})
+    wait_for(lambda: B.get_turn(sid, t2['id'])['status'] == 'queued')
+    waiting = B.get_turn(sid, t2['id'])['waiting_on']
+    assert waiting['turn'] == t1['id'] and waiting['cwd'] == P(shared / 'nested')
+    B.Path(external).write_text('outside process')
+    t3 = B.start_turn(sid, 'reader', text=directive(artifact={'name': 'report.md', 'content': 'report'}))
+    assert t3['status'] == 'done' and B.get_turn(sid, t1['id'])['status'] == 'running'
+    assert not os.path.isfile(second)
+    release('first-add')
+    wait_for(lambda: B.get_turn(sid, t2['id'])['status'] == 'done', timeout=40)
+    steps = B.load_steps(B.sdir(sid))
+    sources = {f['path']: s for s in steps for f in s['files']}
+    assert sources[first]['turn'] == t1['id'] and sources[second]['turn'] == t2['id']
+    assert sources[external]['provenance'] == 'unknown' and sources[external]['turn'] is None
+    assert sources[external]['observed_turn'] == t1['id']
+    report = P(B.tdir_of(sid, t3['id']) / 'out' / 'report.md')
+    assert sources[report]['turn'] == t3['id']
+    targets = {item['path']: item for item in B.targets(sid)['targets']}
+    topology = {item['path']: item for item in B.topology(sid)['artifacts']}
+    assert targets[external]['provenance'] == topology[external]['provenance'] == 'unknown'
+    assert topology[external]['turn'] is None and topology[external]['seats'] == []
+
+
+def test_added_directory_does_not_expand_session_file_access(sess, tmp_path):
+    sid = sess['id']
+    external = tmp_path / 'external'
+    external.mkdir()
+    path = P(external / 'written.txt')
+    B.add_seat(sid, {'id': 'worker', 'harness': 'fake-claude', 'add_dirs': [str(external)]})
+    turn = B.start_turn(sid, 'worker', text=directive(write={'path': path, 'content': 'work'}))
+    assert B.turn_files(B.sdir(sid), turn['id'], turn['cwd']) == [{'path': path, 'change': 'A'}]
+    assert path not in {item['path'] for item in B.targets(sid)['targets']}
+    try:
+        B.fs_locate(sid, 'live', path)
+    except B.BoardError as exc:
+        assert exc.status == 403
+    else:
+        raise AssertionError('the workspace grant widened session file access')
 
 
 def test_worktree_seat(hub, tmp_path):

@@ -7,7 +7,7 @@
 import { h, fill, seatColor, icon, tsMs } from './util.js';
 import { avatar, meters, typing, envelopes, seatTip, kv, asksForYou } from './seatviz.js';
 import { modelDisplay } from './modelpicker.js';
-import { tip, hideTip } from './tip.js';
+import { tip } from './tip.js';
 import { toast } from './toast.js';
 import { findWin, onWinChange, seatNickname, toggleWindow } from './windows.js';
 import { opsFor, opKey } from './words.js';
@@ -37,7 +37,7 @@ export function initTopo(root, store, ui) {
   const tree = h('div.topo-tree');
   const scroll = h('div.topo-scroll', tree);
   root.append(head, scroll);
-  const S = { order: [], hover: null, selected: null, popped: new Set(), firstPaint: true, expanded: new Set() };
+  const S = { order: [], hover: null, selected: null, popped: new Set(), poppedPins: new Set(), firstPaint: true, expanded: new Set() };
   ui.topo = { scroll, tree, gutter: GUTTER, get order() { return S.order; }, select, get selected() { return S.selected; }, get hover() { return S.hover; }, markActive: () => markActive(), paint: () => paint() };
 
   /* ---------------------------------------------------------------- layout order (DFS) */
@@ -91,13 +91,18 @@ export function initTopo(root, store, ui) {
       running ? typing() : null);
     if (t.waiting_on) tip(glyphs, () => kv(Object.entries(t.waiting_on).map(([k, v]) => [k, String(v)]), 'waiting_on'));
     else if ((t.queue || []).length) tip(glyphs, () => kv((t.queue || []).map((q, i) => [`#${i + 1}`, 'seq ' + q]), 'queue'));
-    const c = h(`div.node${running ? '.running' : ''}${t.status === 'queued' ? '.queued' : ''}${S.selected === item.id ? '.selected' : ''}`,
+    const slot = store.seatSlotStatus?.(item.id) || null;
+    const sub = slot
+      ? h(`div.n-sub.slot-${slot.tone}`, slot.text)
+      : h('div.n-sub', modelDisplay(store.adapters, s.harness, s.model, s.effort));
+    if (slot) tip(sub, () => h('div.tip-text', slot.detail || slot.text));
+    const c = h(`div.node${running ? '.running' : ''}${t.status === 'queued' ? '.queued' : ''}${slot && slot.rank <= 40 ? '.blocked' : ''}${S.selected === item.id ? '.selected' : ''}`,
       { dataset: { seat: item.id, depth: item.depth, via: item.via }, style: { '--seat': seatColor(item.id) } },
       h('div.n-av', av, asksForYou(store, item.id).length ? h('span.bang', '!') : null),
       h('div.n-body',
         h('div.n-top', nickname, s.worktree ? h('span.n-tag', '独立分支') : null, h('span.grow'), glyphs,
           seat ? meters(seat, store.adapters) : null),
-        h('div.n-sub', modelDisplay(store.adapters, s.harness, s.model, s.effort))));
+        sub));
     c.addEventListener('mouseenter', () => { S.hover = item.id; applyFocus(); ui.wires(); ui.stageHint(item.id); });
     c.addEventListener('mouseleave', () => { if (S.hover === item.id) { S.hover = null; applyFocus(); ui.wires(); ui.stageHint(S.selected); } });
     c.addEventListener('click', (e) => {
@@ -144,17 +149,23 @@ export function initTopo(root, store, ui) {
       h('span.b-bar'), h('div.b-text', w.text), refN, h('div.b-keys', keys));
     const anchor = anchorOf(w);
     if (anchor) { b.classList.add('anchored'); if (anchor.ref) b.dataset.ref = '1'; }
+    let marking = false;
     const doMark = async (op, text = '') => {
-      if (store.archived) return;
+      if (store.archived || marking) return;
+      marking = true;
+      for (const btn of b.querySelectorAll('button')) btn.disabled = true;
       try {
         await store.api.mark({ re: w.seq, op: op.op, ...(op.run ? { run: true } : {}), ...(text ? { text } : {}) });
         b.classList.add(op.icon === 'veto' ? 'vetoed-out' : 'pinned-out');
-      } catch (err) { toast(err.message, 'bad'); }
+      } catch (err) {
+        toast(err.message, 'bad');
+        for (const btn of b.querySelectorAll('button')) btn.disabled = false;
+      } finally { marking = false; }
     };
     const openReason = (op) => {
-      const inp = h('input.veto-in', { spellcheck: false, placeholder: '原因（可选）', dataset: { op: op.op } });
+      const inp = h('input.veto-in', { spellcheck: false, placeholder: '原因', dataset: { op: op.op } });
       const go = () => doMark(op, inp.value.trim());
-      inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !ev.isComposing) go(); if (ev.key === 'Escape') { ev.stopPropagation(); row.remove(); } });
+      inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) go(); if (ev.key === 'Escape') { ev.stopPropagation(); row.remove(); } });
       const row = h('div.veto-row', inp, h('button.ngo-btn.danger.veto-go', { onclick: go }, h('span.x'), op.label));
       b.append(row);
       return inp;
@@ -173,12 +184,18 @@ export function initTopo(root, store, ui) {
         inp.setSelectionRange(draft.selectionStart, draft.selectionEnd);
       }
     }
-    b.addEventListener('mouseenter', () => {
-      if (!anchor) return;
-      const n = ui.stageAnchor(anchor, w); if (n) refN.textContent = n;
-      ui.anchorLink = { seq: w.seq, path: anchor.ref ? anchor.ref.path || anchor.ref.url : anchor.path, from: w.from }; ui.wires();
-    });
-    b.addEventListener('mouseleave', () => { if (anchor) { ui.stageAnchor(null); refN.textContent = ''; ui.anchorLink = null; ui.wires(); } });
+    if (anchor) {
+      b.addEventListener('mouseenter', () => {
+        const n = ui.stageAnchor(anchor, w); if (n) refN.textContent = n;
+        ui.anchorLink = { seq: w.seq, path: anchor.ref ? anchor.ref.path || anchor.ref.url : anchor.path, from: w.from }; ui.wires();
+      });
+      b.addEventListener('mouseleave', () => { ui.stageAnchor(null); refN.textContent = ''; ui.anchorLink = null; ui.wires(); });
+      b.addEventListener('click', (ev) => {
+        if (ev.target.closest('button, input')) return;
+        if (anchor.ref) ui.openRef(anchor.ref);
+        else if (anchor.path) ui.stage?.open(anchor.path, { step: anchor.step });
+      });
+    }
     return b;
   }
   /** What a decision points at on the stage: its own refs, or the step its turn produced around that time. */
@@ -203,14 +220,19 @@ export function initTopo(root, store, ui) {
     const proposed = pins.filter((p) => p.state === 'proposed');
     fill(pinsStrip,
       proposed.map((p) => {
-        const st = h('div.sticky.proposed', { dataset: { seq: p.seq } }, h('span.st-text', p.text));
+        const freshPin = !S.firstPaint && !S.poppedPins.has(p.seq);
+        S.poppedPins.add(p.seq);
+        const st = h(`div.sticky.proposed${freshPin ? '.ngo-pop' : ''}`, { dataset: { seq: p.seq } }, h('span.st-text', p.text));
         tip(st, () => kv([['seq', p.seq], ['from', p.from], ['state', p.state], p.data?.source ? ['source', '#' + p.data.source] : null]));
-        // a click takes the first op the policy offers for a proposal (words.js); its label is the hover hint
         const first = opsFor(store, 'pin', p.state)[0];
         if (first) tip(st, () => h('div.tip-text', first.label));
+        let busy = false;
         st.onclick = async () => {
-          if (store.archived || !first) return;
-          try { await store.api.mark({ re: p.seq, op: first.op }); } catch (err) { toast(err.message, 'bad'); }
+          if (store.archived || !first || busy) return;
+          busy = true;
+          try { await store.api.mark({ re: p.seq, op: first.op }); }
+          catch (err) { toast(err.message, 'bad'); }
+          finally { busy = false; }
         };
         return st;
       }));
@@ -221,8 +243,7 @@ export function initTopo(root, store, ui) {
   function paint() {
     const order = layout();
     S.order = order;
-    hideTip();
-    // Keep the input connected through state updates so its selection and IME composition survive.
+    // Keep any active nick input or veto reason input connected so IME composition survives state refreshes.
     const editing = tree.querySelector('.nick-in')?.closest('.node-wrap');
     const keep = !store.archived && order.some((it) => it.id === editing?.dataset.seat) ? editing : null;
     const drafts = new Map();
@@ -285,7 +306,19 @@ export function initTopo(root, store, ui) {
   function select(id) { S.selected = id || null; tree.querySelectorAll('.node').forEach((n) => n.classList.toggle('selected', n.dataset.seat === id)); applyFocus(); ui.wires(); ui.stageHint(S.selected); }
   scroll.addEventListener('scroll', () => ui.wires());
   pinsStrip.addEventListener('wheel', (e) => { if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) { pinsStrip.scrollLeft += e.deltaY; e.preventDefault(); } }, { passive: false });
-  store.on('state', paint);
+  let slotSig = '';
+  const curSlotSig = () => S.order.map((it) => {
+    const slot = store.seatSlotStatus?.(it.id);
+    return it.id + ':' + (slot ? slot.kind + ':' + slot.text : '');
+  }).join('|');
+  store.on('state', () => { slotSig = curSlotSig(); paint(); });
+  store.on('live', () => { const sig = curSlotSig(); if (sig !== slotSig) { slotSig = sig; paint(); } });
+  store.on('browser', () => { const sig = curSlotSig(); if (sig !== slotSig) { slotSig = sig; paint(); } });
+  store.on('session-switched', () => {
+    S.hover = null; S.selected = null; S.popped.clear(); S.poppedPins.clear(); S.expanded.clear(); S.firstPaint = true;
+    slotSig = '';
+    paint();
+  });
   paint();
   return { paint };
 }

@@ -156,8 +156,12 @@ def test_denied_actions_fail_even_with_success_result(lead, response):
     assert 'Bash、Edit' in reply['data']['error']
 
 
-def test_harness_change_repicks_access_and_fresh_prompt_includes_note(lead):
+def test_harness_change_repicks_access_and_fresh_prompt_includes_note(lead, hub):
     sid = lead
+    adapters = B.read_json(hub / 'adapters.json')
+    adapters['fake-agy']['access']['old'] = {'lock': 'shared'}
+    adapters['agy'] = {'access': {**B.get_adapter('agy')['access'], 'custom': {'lock': 'shared'}}}
+    B.write_json_atomic(hub / 'adapters.json', adapters)
     B.add_seat(sid, {'id': 'worker', 'harness': 'fake-agy', 'access': 'old'})
     B.patch_seat(sid, 'lead', {'access': 'old'})
     lead_seat = B.patch_seat(sid, 'lead', {'harness': 'codex'})

@@ -3,9 +3,7 @@
 // Blocks: fenced code (language bar + copy key), # / ## / ### headings, - / 1. lists, > quotes, --- rules, simple
 // pipe tables, paragraphs (single line breaks kept, as in a chat). Inline: `code`, **bold**, *italic*, [text](url)
 // and bare http(s) links (opened outside, no referrer).
-import { h } from './util.js';
-
-const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*([^`\s]*)[^`]*$/;
+import { h, openFence, isCloseFence, stripFenceIndent } from './util.js';
 const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
 const RULE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const QUOTE = /^\s{0,3}>\s?(.*)$/;
@@ -28,8 +26,11 @@ export async function copyText(text) {
 }
 
 /* ---------------------------------------------------------------- inline */
+function codeSpan(s) {
+  return s.length >= 2 && s.startsWith(' ') && s.endsWith(' ') && /[^ ]/.test(s) ? s.slice(1, -1) : s;
+}
 const INLINE = [
-  { re: /`([^`\n]+)`/, make: (m) => h('code.md-ic', m[1]) },
+  { re: /(?<!`)(`+)([^\n]+?)(?<!`)\1(?!`)/, make: (m) => h('code.md-ic', codeSpan(m[2])) },
   { re: /\*\*([^*\n](?:[^\n]*?[^*\n])?)\*\*/, make: (m) => h('strong', inline(m[1])) },
   { re: /__([^_\n](?:[^\n]*?[^_\n])?)__/, make: (m) => h('strong', inline(m[1])) },
   { re: /(^|[^*\w])\*([^*\s](?:[^*\n]*?[^*\s])?)\*(?!\*)/, lead: true, make: (m) => h('em', inline(m[2])) },
@@ -98,7 +99,7 @@ function codeBlock(lang, code) {
 function listBlock(rows, ordered) {
   const el = h(ordered ? 'ol.md-list' : 'ul.md-list');
   if (ordered && rows[0].n != null && rows[0].n !== 1) el.setAttribute('start', String(rows[0].n));
-  for (const r of rows) el.append(h('li', r.body.length > 1 ? blocks(r.body.join('\n')) : inline(r.body[0] || '')));
+  for (const r of rows) el.append(h('li', r.body.length > 1 || openFence(r.body[0]) ? blocks(r.body.join('\n')) : inline(r.body[0] || '')));
   return el;
 }
 
@@ -117,18 +118,16 @@ function blocks(src) {
   const flush = () => { if (para.length) { out.push(h('p.md-p', lines(para.join('\n')))); para = []; } };
   for (let i = 0; i < L.length; i++) {
     const line = L[i];
-    const f = FENCE.exec(line);
+    const f = openFence(line);
     if (f) {
       flush();
-      const fence = f[1];
       const body = [];
       let j = i + 1;
       for (; j < L.length; j++) {
-        const c = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(L[j]);
-        if (c && c[1][0] === fence[0] && c[1].length >= fence.length) break;
-        body.push(L[j]);
+        if (isCloseFence(L[j], f)) break;
+        body.push(stripFenceIndent(L[j], f.indent));
       }
-      out.push(codeBlock(f[2], body.join('\n'))); // an unclosed fence (still streaming) runs to the end
+      out.push(codeBlock(f.lang, body.join('\n'))); // an unclosed fence (still streaming) runs to the end
       i = j;
       continue;
     }
@@ -139,7 +138,16 @@ function blocks(src) {
     if (QUOTE.test(line)) {
       flush();
       const body = [];
-      while (i < L.length && QUOTE.test(L[i])) body.push(QUOTE.exec(L[i++])[1]);
+      let qFence = null;
+      while (i < L.length) {
+        const qm = QUOTE.exec(L[i]);
+        if (!qm && !qFence) break;
+        const inner = qm ? qm[1] : L[i];
+        if (!qFence) qFence = openFence(inner);
+        else if (isCloseFence(inner, qFence)) qFence = null;
+        body.push(inner);
+        i++;
+      }
       i--;
       out.push(h('blockquote.md-quote', blocks(body.join('\n'))));
       continue;
@@ -161,9 +169,22 @@ function blocks(src) {
       const rx = ordered ? ORDERED : BULLET;
       const base = (b || o)[1].length;
       const rows = [];
+      let listFence = null;
       for (; i < L.length; i++) {
+        if (listFence) {
+          const cur = rows[rows.length - 1];
+          const stripped = stripFenceIndent(L[i], cur.indent);
+          if (isCloseFence(stripped, listFence)) listFence = null;
+          cur.body.push(stripped);
+          continue;
+        }
         const m = rx.exec(L[i]);
-        if (m && m[1].length <= base + 1) { rows.push({ n: ordered ? Number(m[2]) : null, body: [m[3]] }); continue; }
+        if (m && m[1].length <= base + 1) {
+          const indent = L[i].length - m[3].length;
+          rows.push({ n: ordered ? Number(m[2]) : null, indent, body: [m[3]] });
+          listFence = openFence(m[3]);
+          continue;
+        }
         if (!rows.length) break;
         if (!L[i].trim()) {
           // a blank line ends the list unless the next line carries on inside it (indented or another item)
@@ -171,8 +192,11 @@ function blocks(src) {
           if (nx != null && (/^\s{2,}\S/.test(nx) || rx.test(nx))) { rows[rows.length - 1].body.push(''); continue; }
           break;
         }
-        if (/^\s{2,}/.test(L[i]) || !(BULLET.test(L[i]) || ORDERED.test(L[i]) || FENCE.test(L[i]) || HEADING.test(L[i]) || QUOTE.test(L[i]))) {
-          rows[rows.length - 1].body.push(L[i].replace(/^\s{2,4}/, ''));
+        const cur = rows[rows.length - 1];
+        if (/^\s{2,}/.test(L[i]) || !(BULLET.test(L[i]) || ORDERED.test(L[i]) || openFence(L[i]) || HEADING.test(L[i]) || QUOTE.test(L[i]))) {
+          const stripped = stripFenceIndent(L[i], cur.indent);
+          listFence = openFence(stripped);
+          cur.body.push(stripped);
           continue;
         }
         break;
