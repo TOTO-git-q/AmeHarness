@@ -1,9 +1,0 @@
-{
-  "tree": "a9446d74c225d85989becdd758ab03cf9d1478f6",
-  "source_sha256": "0306ac08ac6c8382619ca184001b9e491d75ea00f9701b72ec951d7d7c38c0d8",
-  "host": "windows",
-  "command": "python tools/parity.py --old <8145c9e>",
-  "exit_code": 0,
-  "raw_sha256": "90623f007fa8ec2cce3317977dd8e7621b61567d4896ee4f79a49652b3c53c24",
-  "output": "SAME plain-reply\nSAME resume-same-seat\nSAME codex-usage\nSAME agy-chunks\nSAME failed-turn\nSAME write-seat-file\nSAME artifact\nSAME queue-behind-hold\nSAME lead-acts\nSAME unclosed-hb-block\nSAME lead-wake\nSAME say-to-seat\nPARITY 12/12 same\n"
-}
