@@ -34,6 +34,8 @@
 从回执的 `artifacts` 索引打开产物。索引里的 `candidate.patch` 是观察到的候选变化，`diff.patch` 收录回合变更及归属信息。核对回执里已核实归因的条目和未确定归因的条目。验收还要看舞台实际渲染或重跑的输出。
 
 - 没验到的部分照实告诉人「这部分没验」。
+- **P6b 分层跑测。** 施工期 `verify:` 先用 `python tools/select_tests.py --git-diff --json` 查影响范围，再用 `--pytest-args` 取定向 pytest 参数。参数为空时跳过 pytest。涉及 `store.py`、`contracts.py` 或改动超过六个文件等情况，选择器会标记 `full`，把全量套件留到最终 `close_project` / gate 运行。界面改动另核对 `electron --selftest`。
+- **P6b 反凑数。** `verify:` 必须写明实际运行的 CLI、HTTP、DB 或 Electron 入口，连同环境和通过判据。用 `python tools/select_tests.py --check-diff-padding` 检查测试变更，再由复核席查看真实入口是否执行。只验证 mock 自己设定的返回值或调用记录、跳过或削弱原有断言的测试不予验收。
 - 验证时写明命令、工作区、版本、退出码与环境。依赖真窗口、声音、网络、宿主权限的行为需在实际目标宿主验证。沙盒或 fixture 观察只覆盖它们实际运行过的入口。
 - 复核席位独立才算数：不进施工方的讨论串，拿到的是判据而不是施工方的结论，任务是「找出它在哪会坏」。和施工方盯着同一组测试变绿，等于没复核。
 - 复核花多大力气，看错了多贵、撤不撤得回，不是每件事都要。

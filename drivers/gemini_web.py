@@ -296,10 +296,11 @@ const labelled = (rx) => [...document.querySelectorAll('button')].find(b => new 
 const editor = document.querySelector(C.editor);
 const textEl = last && last.querySelector(C.response_text);
 const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], snack-bar-container, .mat-mdc-snack-bar-container')].map(d => d.innerText).join('\\n');
-const pageText = editor ? dialogs : document.body.innerText;
+const pageText = editor ? dialogs : document.body?.innerText;
 const hit = (words, text) => (words || []).find(w => low(text).includes(low(w))) || null;
 const m = location.pathname.match(new RegExp('^(?:' + C.conversation_rx + ')$'));
 return {host: location.host, url: location.href, convo: m ? m[1] : null, editor: !!editor,
+        loaded: document.readyState === 'complete',
         blocked: C.signin_hosts.includes(location.host) ? 'sign-in' : hit(C.blocked, pageText),
         // a quota notice is a dialog, or a short reply that already stopped; a reply that only talks about limits
         // ("已达到上限" while reviewing this driver) is not one (cloud review, 2026-12-01)
@@ -319,9 +320,14 @@ def state(b, page, seen=None):
     s = b.js(page, STATE_JS % {'cfg': J(CFG), 'seen': J(seen)})
     if not isinstance(s, dict):
         raise RuntimeError(f'page state unreadable: {str(s)[:200]}')
-    if s.get('blocked'):
-        raise NeedsPerson(f'Gemini 网页要人来处理（{s["blocked"]}），标签页留着，处理好再重试')
     return s
+
+
+def tab_problem(event, s, reason, binding_id):
+    diagnostic = {'event': event, 'url': s.get('url'), 'reason': reason}
+    if binding_id is not None:
+        diagnostic['binding_id'] = binding_id
+    emit(diagnostic)
 
 
 def tab_conversation(s):
@@ -337,6 +343,34 @@ def tab_conversation(s):
     return None
 
 
+def check_tab(s, expected, *, binding_id=None, readiness=False, allow_new=True):
+    """Validate the current page before trusting its editor, receipt, or reply."""
+    host, url = s.get('host'), s.get('url')
+    blocked = s.get('blocked') or ('sign-in' if host in CFG['signin_hosts'] else None)
+    if blocked:
+        tab_problem('auth_or_captcha_needed', s, blocked, binding_id)
+        raise NeedsPerson(f'Gemini 网页要人来处理（{blocked}），标签页留着，处理好再重试')
+    if readiness and not host and url in (None, '', 'about:blank'):
+        return None  # BrowserOS can expose the initial blank document before navigation.
+    home = urllib.parse.urlsplit(CFG['url'])
+    if host != home.netloc:
+        tab_problem('tab_navigated', s, 'unexpected_host', binding_id)
+        raise NeedsPerson('Gemini 标签页已离开预期网站')
+    actual = tab_conversation(s)
+    if url and actual is None and urllib.parse.urlsplit(url).path.rstrip('/') != home.path.rstrip('/'):
+        tab_problem('tab_navigated', s, 'unexpected_path', binding_id)
+        raise NeedsPerson('Gemini 标签页已离开预期页面')
+    if readiness and expected and actual is None:
+        if s.get('editor') or s.get('loaded'):
+            tab_problem('tab_navigated', s, 'conversation_not_found', binding_id)
+            raise BoardError(f'打不开原来的对话 {expected}', 404)
+        return None  # The conversation URL can arrive before the editor is ready.
+    if (expected is not None and actual != expected) or (expected is None and actual and not allow_new):
+        tab_problem('tab_navigated', s, 'conversation_changed', binding_id)
+        raise NeedsPerson('Gemini 标签页的对话已变化')
+    return actual
+
+
 def rect(b, page, code):
     """Centre of the element the code finds (CSS pixels of the viewport), or None."""
     r = b.js(page, 'const el = (() => { %s })(); if (!el) return null; el.scrollIntoView({block: "nearest"}); '
@@ -347,28 +381,22 @@ def rect(b, page, code):
 
 def wait_ready(b, page, conversation=None):
     timeout = float(CFG.get('ready_timeout_sec', 45))
-    host = urllib.parse.urlsplit(CFG['url']).netloc
     verified = False
     for _ in range(2):
         deadline = time.monotonic() + timeout
-        s = {}
         while time.monotonic() < deadline:
             b.pump(page)
             try:
                 s = state(b, page)
             except RuntimeError:
                 s = {}
-            if s.get('host') == host:
-                actual = tab_conversation(s)
+            if s:
+                actual = check_tab(s, conversation, readiness=True, allow_new=False)
                 verified |= bool(conversation and actual == conversation)
-                if s['editor'] and (not conversation or actual == conversation):
+                if s.get('editor') and (not conversation or actual == conversation):
                     return s
-                if conversation and actual and actual != conversation:
-                    raise NeedsPerson('Gemini 标签页的对话已变化')
             time.sleep(1)
         if not verified:
-            if conversation and s.get('host') == host and s.get('editor'):
-                raise BoardError(f'打不开原来的对话 {conversation}', 404)
             break
     raise InputNotReady('Gemini 网页输入框暂未就绪（超时）')
 
@@ -651,7 +679,7 @@ def attach(b, page, files):
     sys.stderr.write('[gemini-web] 附件没有在规定时间内传完，照常发送\n')  # a stuck upload must not fail the turn
 
 
-def send(b, page, prompt, before, *, before_click=None):
+def send(b, page, prompt, before, *, before_click=None, binding_id=None):
     # Pasted, not typed: in this editor a typed line break is Enter, and Enter sends — the first paragraph alone
     # would go out (seen 2026-11-30). A paste keeps every line; the editor turns markdown lists into its own lists.
     filled = b.js(page, f'const ed = document.querySelector({J(CFG["editor"])}); ed.focus();'
@@ -674,6 +702,7 @@ def send(b, page, prompt, before, *, before_click=None):
         time.sleep(1)
         b.pump(page)
         s = state(b, page)
+        check_tab(s, before.get('convo'), binding_id=binding_id)
         if s['queries'] > before['queries'] or set(s.get('ids') or []) - set(before.get('ids') or []):
             return s
     raise RuntimeError('点了发送，但网页没有收到这条消息')
@@ -788,7 +817,7 @@ def final_markdown(b, page, seen=None):
 TRUNCATED_RX = re.compile(r'Content truncated at \d+ chars\. Full content \((\d+) chars\) saved to: *(\S[^\r\n]*)')
 
 
-def answer(b, page, before, handle, *, stream_text=True):
+def answer(b, page, before, handle, *, stream_text=True, binding_id=None, acknowledged_conversation=None):
     poll, need = float(CFG.get('poll_sec', 2)), int(CFG.get('stable_polls', 2))
     end = time.time() + float(CFG.get('answer_timeout_sec', 1800))
     shown, last_len, stable = '', -1, 0
@@ -801,14 +830,12 @@ def answer(b, page, before, handle, *, stream_text=True):
         time.sleep(poll)
         b.pump(page)
         s = state(b, page, before.get('ids'))
+        conversation = check_tab(s, handle['id'] or acknowledged_conversation, binding_id=binding_id)
         if os.environ.get('HB_GEMINI_DEBUG'):
             sys.stderr.write('[gemini-web] state ' + J({k: s.get(k) for k in ('responses', 'queries', 'stop', 'animating',
                                                                            'footer', 'convo')}) + f' len={len(s.get("text") or "")}\n')
         if s.get('limit'):
             raise RuntimeError(f'Gemini 网页额度用完了（{s["limit"]}）')
-        conversation = tab_conversation(s)
-        if conversation and handle['id'] not in (None, conversation):
-            raise NeedsPerson('Gemini 标签页的对话已变化')
         if conversation and not handle['sent']:
             emit({'event': 'init', 'conversation_id': conversation})
             handle.update(sent=True, id=conversation)
@@ -903,8 +930,6 @@ def main():
     try:
         before = wait_ready(b, page, a.conversation)
         initial_conversation = tab_conversation(before)
-        if not a.conversation and initial_conversation:
-            raise NeedsPerson('Gemini 新标签页已绑定到其他对话')
         submission.bind(page, initial_conversation)
         if not a.conversation:  # the switch is only on a new chat; a conversation keeps the mode it started in
             work_mode(b, page, a.mode or (CFG.get('work_mode') or {}).get('default'))
@@ -955,6 +980,9 @@ def main():
                 message = str(CFG.get('long_message') or '{name}').format(
                     name=p.name, chars=len(message), head=message[:int(CFG.get('long_message_head', 1500))])
             pre = state(b, page)
+            binding_id = submission.binding['id'] if submission.binding else None
+            expected = handle['id']
+            check_tab(pre, expected, binding_id=binding_id, allow_new=False)
 
             def record_intent():
                 nonlocal keep
@@ -962,13 +990,16 @@ def main():
                 submission.start()
                 keep = True
 
-            ack = send(b, page, message, pre, before_click=record_intent)
+            ack = send(b, page, message, pre, before_click=record_intent, binding_id=binding_id)
             submission.acknowledge(ack)
             # The kernel can recover a reply from streamed text if the driver exits early.
             # Only a bundle reply whose digest matched may reach that channel.
-            answer(b, page, pre, handle, stream_text=not a.bundle)
+            answer(b, page, pre, handle, stream_text=not a.bundle, binding_id=binding_id,
+                   acknowledged_conversation=tab_conversation(ack))
             if submission.binding:
-                submission.refresh(state(b, page))
+                observed = state(b, page)
+                check_tab(observed, handle['id'], binding_id=binding_id)
+                submission.refresh(observed)
             reply = final_markdown(b, page, pre.get('ids'))
             keep = not handle['sent']
             return reply

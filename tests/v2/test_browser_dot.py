@@ -617,6 +617,77 @@ def test_gemini_retries_input_readiness_on_the_same_live_conversation(monkeypatc
         gemini_web.wait_ready(Driver(), 7, "abcdef01")
 
 
+@pytest.mark.parametrize(('url', 'blocked', 'conversation', 'event', 'reason', 'exit_code'), [
+    ('https://accounts.google.com/signin', None, None, 'auth_or_captcha_needed', 'sign-in', 4),
+    (HOME, 'unusual traffic', None, 'auth_or_captcha_needed', 'unusual traffic', 4),
+    ('https://example.org/redirect', None, None, 'tab_navigated', 'unexpected_host', 4),
+    ('https://gemini.google.com/redirect', None, None, 'tab_navigated', 'unexpected_path', 4),
+    (f'{HOME}/abcdef02', None, None, 'tab_navigated', 'conversation_changed', 4),
+    (HOME, None, 'abcdef01', 'tab_navigated', 'conversation_not_found', 3),
+])
+def test_gemini_readiness_reports_the_first_blocked_or_diverted_page(
+        monkeypatch, capfd, url, blocked, conversation, event, reason, exit_code):
+    clock = DriverClock()
+    calls = []
+
+    def mcp_call(self, name, args, timeout):
+        calls.append((name, args))
+        if name == 'tabs' and args['action'] == 'new':
+            return 'opened page 7'
+        if name == 'evaluate':
+            return json.dumps({'url': url, 'host': url.split('/')[2], 'blocked': blocked, 'editor': False, 'loaded': True,
+                               'convo': 'abcdef02' if url.endswith('/abcdef02') else None})
+        return ''
+
+    monkeypatch.delenv('HARNESS_SESSION', raising=False)
+    monkeypatch.delenv('HARNESS_BOARD_SESSION', raising=False)
+    monkeypatch.setattr(gemini_web, 'time', clock)
+    monkeypatch.setattr(gemini_web.Browser, '_call', mcp_call)
+    monkeypatch.setattr(sys, 'stdin', io.TextIOWrapper(io.BytesIO(b'prompt')))
+    args = ['--conversation', conversation] if conversation else []
+    monkeypatch.setattr(sys, 'argv', ['gemini_web.py', '--no-tools', *args])
+    with pytest.raises(SystemExit) as exc:
+        gemini_web.main()
+    assert exc.value.code == exit_code
+    diagnostic, terminal = [json.loads(line) for line in capfd.readouterr().out.splitlines()]
+    assert diagnostic == {'event': event, 'url': url, 'reason': reason}
+    assert terminal['event'] == 'result' and terminal['result']['status'] == 'ERROR'
+    assert set(terminal['result']) == {'status', 'error'}
+    expected_calls = ['tabs', 'tabs', 'screenshot', 'evaluate']
+    if exit_code == 3:
+        assert calls[-1] == ('tabs', {'action': 'close', 'page': 7})
+        expected_calls.append('tabs')
+    assert [name for name, _ in calls] == expected_calls
+    assert clock.now == 0
+
+
+@pytest.mark.parametrize(('observed', 'event', 'reason'), [
+    ({'url': HOME, 'host': 'gemini.google.com', 'blocked': 'captcha'}, 'auth_or_captcha_needed', 'captcha'),
+    ({'url': HOME, 'host': 'gemini.google.com', 'convo': None}, 'tab_navigated', 'conversation_changed'),
+    ({'url': f'{HOME}/abcdef02', 'host': 'gemini.google.com', 'convo': 'abcdef02'},
+     'tab_navigated', 'conversation_changed'),
+])
+def test_gemini_answer_reports_a_bound_tab_problem_on_the_first_poll(monkeypatch, capsys, observed, event, reason):
+    clock = DriverClock()
+    monkeypatch.setattr(gemini_web, 'time', clock)
+    monkeypatch.setitem(gemini_web.CFG, 'poll_sec', 1)
+
+    class Driver:
+        def pump(self, page):
+            assert page == 7
+
+        def js(self, page, code):
+            assert page == 7 and 'const SEEN = ["old"];' in code
+            return observed
+
+    handle = {'id': 'abcdef01', 'sent': True}
+    with pytest.raises(gemini_web.NeedsPerson):
+        gemini_web.answer(Driver(), 7, {'ids': ['old']}, handle, binding_id='binding-a')
+    assert json.loads(capsys.readouterr().out) == {'event': event, 'url': observed['url'], 'reason': reason,
+                                                 'binding_id': 'binding-a'}
+    assert clock.now == 1 and handle == {'id': 'abcdef01', 'sent': True}
+
+
 def test_gemini_reads_a_long_reply_and_closing_hb_fence_from_dom_chunks():
     full = "a" * 511 + "🌟" + "b" * 6200 + "\n\nCode snippet\n```\nrun --seat worker inspect\n```"
     utf16 = full.encode("utf-16-le")
