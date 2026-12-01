@@ -1,0 +1,1102 @@
+"""Adapter configuration, stream events, CLI capabilities and quota observations."""
+
+from contextlib import closing
+import glob
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import stat as _stat
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+from . import store
+from .config import ROOT, dflt, hub, read_json
+from .contracts import BoardError, now_iso
+
+IS_WIN = os.name == "nt"
+
+
+def load_adapters(hub_dir=None) -> dict:
+    base = read_json(ROOT / 'kit' / 'adapters.json', {}) or {}
+    over = read_json(hub(hub_dir) / 'adapters.json', {}) or {}
+    out = {k: dict(v) for k, v in base.items() if not k.startswith('_') and isinstance(v, dict)}
+    for k, v in over.items():
+        if k.startswith('_') or not isinstance(v, dict):
+            continue
+        merged = {**out.get(k, {}), **v}
+        out[k] = {mk: mv for mk, mv in merged.items() if mv is not None}
+    return out
+
+
+_MODEL_DISCOVER_TTL = 60.0
+_MODEL_DISCOVER_CACHE: dict = {}
+
+
+def _dot_get(obj, path: str):
+    cur = obj
+    for part in str(path or '').split('.'):
+        if not part:
+            continue
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
+def _extract_catalog_items(raw_items, spec: dict) -> list:
+    if not isinstance(raw_items, list):
+        return []
+    exclude = spec.get('exclude') or {}
+    fields = spec.get('fields') or {}
+    id_key = fields.get('id', 'id')
+    eff_item_key = fields.get('efforts_item_key')
+    out, seen = [], set()
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            continue
+        if any((_dot_get(raw, ek) in ev if isinstance(ev, list) else _dot_get(raw, ek) == ev)
+               for ek, ev in exclude.items()):
+            continue
+        mid = _dot_get(raw, id_key)
+        if not mid:
+            continue
+        mid = str(mid).strip()
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        item: dict = {'id': mid}
+        for target_key in ('label', 'desc', 'default_effort'):
+            src_key = fields.get(target_key)
+            if src_key:
+                val = _dot_get(raw, src_key)
+                if val not in (None, ''):
+                    item[target_key] = str(val).strip()
+        if fields.get('ctx_window'):
+            ctx = _dot_get(raw, fields['ctx_window'])
+            if isinstance(ctx, (int, float)) and ctx > 0:
+                item['ctx_window'] = int(ctx)
+        if 'efforts' in fields:
+            eff_raw = _dot_get(raw, fields['efforts']) if fields['efforts'] else None
+            effs = []
+            if isinstance(eff_raw, list):
+                for x in eff_raw:
+                    v = _dot_get(x, eff_item_key) if (eff_item_key and isinstance(x, dict)) else x
+                    if v not in (None, ''):
+                        s = str(v).strip()
+                        if s and s not in effs:
+                            effs.append(s)
+            item['efforts'] = effs
+        out.append(item)
+    return out
+
+
+def _run_discover_cli(name: str, ad: dict, spec: dict) -> str:
+    argv = resolve_exe(name, ad) + [str(x) for x in (spec.get('args') or [])]
+    env = os.environ.copy()
+    for k in ad.get('clear_env') or []:
+        env.pop(k, None)
+    kw = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if IS_WIN else {}
+    res = subprocess.run(argv, capture_output=True, text=True, encoding='utf-8', errors='replace',
+                         timeout=float(spec.get('timeout_sec') or 10), env=env, **kw)
+    return res.stdout if res.returncode == 0 else ''
+
+
+def _group_by_effort_suffix(items: list, spec: dict) -> list:
+    pat = spec.get('effort_suffix_regex')
+    if not pat:
+        return items
+    eff_re = re.compile(str(pat), re.I)
+    lbl_pat = spec.get('label_suffix_regex')
+    lbl_re = re.compile(str(lbl_pat), re.I) if lbl_pat else None
+    out, groups = [], {}
+    for item in items:
+        mid = item['id']
+        m = eff_re.search(mid)
+        if not m:
+            standalone = dict(item)
+            standalone['efforts'] = []
+            out.append(standalone)
+            continue
+        tier = m.group(1).lower()
+        base_id = mid[:m.start()]
+        raw_lbl = item.get('label') or ''
+        base_lbl = lbl_re.sub('', raw_lbl).strip() if (raw_lbl and lbl_re) else (raw_lbl or base_id)
+        grp = groups.get(base_id)
+        if grp is None:
+            grp = {'id': mid, 'base_id': base_id, 'label': base_lbl, 'efforts': [],
+                   'effort_models': {}, 'default_effort': tier}
+            for k in ('desc', 'ctx_window'):
+                if item.get(k):
+                    grp[k] = item[k]
+            groups[base_id] = grp
+            out.append(grp)
+        grp['effort_models'][tier] = mid
+        if tier not in grp['efforts']:
+            grp['efforts'].append(tier)
+    rank = {tier: i for i, tier in enumerate(spec.get('tier_order') or [])}
+    for grp in groups.values():
+        grp['efforts'].sort(key=lambda tier: (rank.get(tier, len(rank)), tier))
+    return out
+
+
+def discover_models(name: str, ad: dict, refresh: bool = False) -> list:
+    spec = ad.get('model_discovery')
+    if not isinstance(spec, dict):
+        return []
+    cache_key = (name, json.dumps({'exe': ad.get('exe'), 'spec': spec}, sort_keys=True),
+                 tuple(sorted(ad.get('clear_env') or [])))
+    now = time.monotonic()
+    hit = _MODEL_DISCOVER_CACHE.get(cache_key)
+    if not refresh and hit and now - hit[0] < _MODEL_DISCOVER_TTL:
+        return [dict(m) for m in hit[1]]
+    kind = str(spec.get('kind') or '').strip()
+    items: list = []
+    try:
+        if kind == 'json-file':
+            candidates = []
+            for pat in spec.get('paths') or []:
+                expanded = os.path.expandvars(os.path.expanduser(str(pat)))
+                for match in glob.glob(expanded):
+                    p = Path(match)
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    if _stat.S_ISREG(st.st_mode):
+                        candidates.append((st.st_mtime, p))
+            candidates.sort(key=lambda candidate: candidate[0], reverse=True)
+            for _, p in candidates:
+                try:
+                    data = read_json(p)
+                    raw_items = _dot_get(data, spec['items_path']) if spec.get('items_path') else data
+                    items = _extract_catalog_items(raw_items, spec)
+                except (OSError, ValueError, BoardError):
+                    continue
+                if items:
+                    break
+        elif kind == 'cli-json':
+            raw = _run_discover_cli(name, ad, spec)
+            data = json.loads(raw) if raw.strip() else None
+            if data is not None:
+                raw_items = _dot_get(data, spec['items_path']) if spec.get('items_path') else data
+                items = _extract_catalog_items(raw_items, spec)
+        elif kind in ('cli-tsv', 'cli-lines'):
+            raw = _run_discover_cli(name, ad, spec)
+            skip_re = re.compile(spec['skip_regex']) if spec.get('skip_regex') else None
+            seen = set()
+            for line in raw.splitlines():
+                s = line.strip()
+                if not s or (skip_re and skip_re.search(s)):
+                    continue
+                if kind == 'cli-tsv' and '\t' in s:
+                    parts = line.split('\t', 2)
+                    mid = parts[0].strip()
+                    lbl = parts[1].strip() if len(parts) > 1 else ''
+                    desc = parts[2].strip() if len(parts) > 2 else ''
+                else:
+                    mid, lbl, desc = s.split()[0] if kind == 'cli-tsv' else s, '', ''
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                entry: dict = {'id': mid}
+                if lbl:
+                    entry['label'] = lbl
+                if desc:
+                    entry['desc'] = desc
+                items.append(entry)
+        if items and spec.get('effort_suffix_regex'):
+            items = _group_by_effort_suffix(items, spec)
+    except (OSError, ValueError, subprocess.SubprocessError, BoardError):
+        items = []
+    if not items:
+        cached = _MODEL_DISCOVER_CACHE.get(cache_key)
+        if cached:
+            return [dict(m) for m in cached[1]]
+    _MODEL_DISCOVER_CACHE[cache_key] = (now, items)
+    return [dict(m) for m in items]
+
+
+def adapters_public(refresh: bool = False, *, hub_dir=None) -> dict:
+    """What a UI may know about each harness: enough to label seats and offer (never enforce) input hints."""
+    fields = ('vendor', 'label', 'parser', 'handle', 'cache_ttl_sec', 'models', 'model_catalog', 'efforts',
+              'ctx_window', 'default_access', 'access_meta', 'dispatch', 'seat_presets')
+    out = {}
+    for k, v in load_adapters(hub_dir).items():
+        entry = {**{f: v.get(f) for f in fields if v.get(f) is not None}, 'access': sorted((v.get('access') or {}))}
+        # whether this machine has the CLI at all (the picker greys out the missing ones); its path stays private
+        try:
+            entry['available'] = bool(resolve_exe(k, v))
+        except BoardError:
+            entry['available'] = False
+        if isinstance(v.get('model_discovery'), dict):
+            found = discover_models(k, v, refresh=refresh)
+            if found:
+                entry['model_catalog'] = found
+                entry['models'] = [m['id'] for m in found]
+                if 'efforts' not in entry:
+                    seen_eff = []
+                    for m in found:
+                        for ef in m.get('efforts') or []:
+                            if ef not in seen_eff:
+                                seen_eff.append(ef)
+                    entry['efforts'] = seen_eff
+        out[k] = entry
+    return out
+
+
+def seat_access(ad, requested=None, *, legacy=False):
+    levels = ad.get('access') or {}
+    if requested in levels or not levels:
+        return requested
+    if requested is not None:
+        # Old seats inherited the global writer default even on read-only adapters.
+        if not (legacy and requested == 'write' and all(x.get('lock') == 'shared' for x in levels.values())):
+            raise BoardError(f'unsupported access {requested!r}; available: {", ".join(levels)}')
+    return next(k for k in (ad.get('default_access'), dflt('seat', 'access'), *levels) if k in levels)
+
+
+def access_spec(ad, seat) -> dict:
+    return (ad.get('access') or {}).get(seat_access(ad, seat.get('access'), legacy=True)) or {}
+
+
+def seat_args(ad, seat):
+    profile = (ad.get('seat_presets') or {}).get(seat.get('preset')) or {}
+    return [*(profile.get('args') or []), *(seat.get('extra_args') or [])]
+
+
+def needs_ws_lock(ad, seat) -> bool:
+    try:
+        access = seat_access(ad, seat.get('access'), legacy=True)
+        capabilities = ((ad.get('dispatch') or {}).get('access') or {}).get(access) or ()
+        return bool({'local-write', 'local-shell'}.intersection(capabilities)) or access_spec(ad, seat).get('lock') != 'shared'
+    except BoardError:
+        return True  # old invalid seats stay inspectable; starting one reports the configuration error
+
+
+def get_adapter(name, hub_dir=None) -> dict:
+    ad = load_adapters(hub_dir).get(name)
+    if not ad:
+        raise BoardError(f'no adapter for harness {name!r} (kit/adapters.json or HUB/adapters.json)')
+    return ad
+
+
+def resolve_exe(name, ad) -> list:
+    """{python} = the interpreter running this kernel, {root} = the folder it was installed in: what an adapter whose
+    "CLI" is a driver shipped with Harness (drivers/) needs, also on a machine with no Python of its own."""
+    own = {'python': sys.executable, 'root': str(ROOT)}
+    for cand in ad.get('exe') or []:
+        argv = [os.path.expandvars(os.path.expanduser(_PH.sub(lambda m: own.get(m.group(1), m.group(0)), x)))
+                for x in ([cand] if isinstance(cand, str) else cand)]
+        if not argv:
+            continue
+        first = argv[0] if os.path.isfile(argv[0]) else shutil.which(argv[0])
+        if not first:
+            continue
+        if any(('/' in x or '\\' in x) and not os.path.exists(x) for x in argv[1:]):
+            continue
+        return [first] + argv[1:]
+    raise BoardError(f'executable for harness {name!r} not found (adapter "exe")', 500)
+
+
+_PH = re.compile(r'\{(\w+)\}')
+
+
+def expand_args(tpl, vars_: dict) -> list:
+    """Template items are strings or groups (lists); a bare string is a group of one.  A group that references a
+    list-valued variable repeats once per element (an empty list drops it): that is how {add_dir} {image}
+    {image_dir} work, and why a bare "{access_args}" / "{extra_args}" splices its list.  A group whose scalar
+    placeholder is empty is dropped.  Unknown names stay literal.  access_args/extra_args not placed by the
+    template are appended at the end."""
+    def fill(s, v):
+        return _PH.sub(lambda m: str(v[m.group(1)]) if m.group(1) in v and v[m.group(1)] is not None
+                       else m.group(0), s)
+
+    out = []
+    for item in tpl or []:
+        group = [str(x) for x in (item if isinstance(item, list) else [item])]
+        names = [n for x in group for n in _PH.findall(x) if n in vars_]
+        lists = list(dict.fromkeys(n for n in names if isinstance(vars_[n], (list, tuple))))
+        scalars = [n for n in names if n not in lists]
+        if any(vars_[n] in (None, '') for n in scalars):
+            continue
+        if not lists:
+            out += [fill(x, vars_) for x in group]
+            continue
+        for i in range(min(len(vars_[n]) for n in lists)):  # several list names in one group advance together
+            v = {**vars_, **{n: vars_[n][i] for n in lists}}
+            out += [fill(x, v) for x in group]
+    for splice in ('access_args', 'extra_args'):  # not placed by the template: append
+        if not any('{' + splice + '}' in json.dumps(i) for i in tpl or []):
+            out += [str(x) for x in vars_.get(splice) or []]
+    return out
+
+
+def session_log_path(ad, handle):
+    """The CLI's own record of a conversation (adapter `session_log.glob`, `{handle}` filled in), newest match."""
+    spec = (ad or {}).get('session_log') or {}
+    if not spec or not handle:
+        return None
+    for pat in spec.get('glob') or []:
+        pat = os.path.expanduser(os.path.expandvars(str(pat).replace('{handle}', str(handle))))
+        hits = glob.glob(pat, recursive=True)
+        if hits:
+            return max(hits, key=lambda p: os.path.getmtime(p))
+    return None
+
+
+def _dig(obj, path):
+    for k in path or []:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(k)
+    return obj
+
+
+def read_session_log(ad, path, offset=0) -> dict:
+    """What that record says from byte `offset` on: the last context size and window it reports, and whether the
+    CLI compacted the conversation (`session_log.ctx` / `.window` are key paths, `.compacted` key path -> value)."""
+    spec = (ad or {}).get('session_log') or {}
+    out = {'ctx': None, 'window': None, 'compacted': False}
+    try:
+        rows = _session_log_rows(path, offset)
+    except OSError:
+        return out
+    marks = list((spec.get('compacted') or {}).items())
+    for r in rows:
+        v, w = _dig(r, spec.get('ctx')), _dig(r, spec.get('window'))
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            out['ctx'] = int(v)
+        if isinstance(w, (int, float)) and not isinstance(w, bool):
+            out['window'] = int(w)
+        if marks and all(_dig(r, k.split('.')) == val for k, val in marks):
+            out['compacted'] = True
+    return out
+
+
+def resume_switches_handle(ad) -> bool:
+    return '{new_handle}' in json.dumps(ad.get('resume') or [])
+
+
+def stdin_payload(ad, prompt: str) -> bytes:
+    wrap = ad.get('stdin_json')
+    if wrap is None:
+        return prompt.encode('utf-8')
+
+    def sub(o):
+        if isinstance(o, str):
+            return prompt if o == '{prompt}' else o
+        if isinstance(o, list):
+            return [sub(x) for x in o]
+        if isinstance(o, dict):
+            return {k: sub(v) for k, v in o.items()}
+        return o
+    return (json.dumps(sub(wrap), ensure_ascii=False) + '\n').encode('utf-8')
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# stream dialect parsers -> normalized events (ev, text, data).
+# Kernel-internal evs: handle, final, error, compact.  Public evs: thinking text tool tool_end file usage.
+# A parser is constructed with the adapter (dict) so dialect details that are policy (file_tools) stay data.
+
+
+def _u(input_=0, cache_read=0, cache_write=0, output=0, scope='turn', **extra):
+    d = {'input': int(input_ or 0), 'cache_read': int(cache_read or 0), 'cache_write': int(cache_write or 0),
+         'output': int(output or 0), 'scope': scope}
+    d.update(extra)
+    return d
+
+
+class TextParser:
+    json_lines = False
+
+    def __init__(self, ad=None):
+        self.lines = []
+
+    def feed_line(self, line):
+        self.lines.append(line)
+        return [('text', line, {'line': True})]
+
+    def finish(self):
+        return [('final', '\n'.join(self.lines).strip('\n'), {})]
+
+
+class _JsonParser:
+    json_lines = True
+
+    def feed_line(self, line):
+        if not line.strip():
+            return []
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            return [('text', line, {'raw': True})]
+        return self.feed(ev) if isinstance(ev, dict) else []
+
+    def finish(self):
+        return []
+
+
+class MessageStream(_JsonParser):
+    def __init__(self, ad=None):
+        self.tools = {}
+        self.file_tools = set((ad or {}).get('file_tools') or [])
+        self._streamed = {}   # (stream index, kind) -> text streamed so far for that block of the current message
+
+    def _take_streamed(self, kind, text):
+        """True when this block of an assistant payload was already shown as deltas. Matched by kind and text, not
+        by index: the CLI sends each finished block as its own payload numbered from 0, while the stream numbers the
+        blocks within the whole message (a thinking block first puts the text at 1), so index matching repeated the
+        whole reply in the live view."""
+        for k in [k for k in self._streamed if k[1] == kind]:
+            if self._streamed[k].strip() == (text or '').strip():
+                del self._streamed[k]
+                return True
+        return False
+
+    def feed(self, ev):
+        t, out = ev.get('type'), []
+        if t == 'system':
+            if ev.get('subtype') == 'init' and ev.get('session_id'):
+                out.append(('handle', ev['session_id'], {}))
+            elif ev.get('subtype') == 'compact_boundary':
+                out.append(('compact', '', ev.get('compact_metadata') or {}))
+        elif t == 'stream_event':
+            body = ev.get('event') or {}
+            event = body.get('type')
+            block, kind = {}, None
+            if event == 'message_start':
+                self._streamed.clear()
+            elif event == 'content_block_start':
+                block = body.get('content_block') or {}
+                kind = block.get('type')
+            elif event == 'content_block_delta':
+                delta = body.get('delta') or {}
+                if delta.get('type') in ('text_delta', 'thinking_delta'):
+                    block, kind = delta, delta['type'].removesuffix('_delta')
+            # A block stop leaves the streamed text recorded until the assistant payload for it arrives.
+            if kind in ('text', 'thinking') and block.get(kind):
+                out.append((kind, block[kind], {'delta': True}))
+                key = (body.get('index'), kind)
+                self._streamed[key] = self._streamed.get(key, '') + block[kind]
+        elif t == 'assistant':
+            msg = ev.get('message') or {}
+            for b in msg.get('content') or []:
+                bt = b.get('type')
+                if bt in ('text', 'thinking'):
+                    if not self._take_streamed(bt, b.get(bt, '')):
+                        out.append((bt, b.get(bt, ''), {}))
+                elif bt == 'tool_use':
+                    name, inp = b.get('name', ''), b.get('input') or {}
+                    target = inp.get('file_path') or inp.get('notebook_path') or ''
+                    detail = target or inp.get('command') or inp.get('pattern') or inp.get('path') or ''
+                    self.tools[b.get('id')] = (name, target)
+                    out.append(('tool', f'{name} {detail}'.strip(), {'tool': name, 'id': b.get('id')}))
+            self._streamed.clear()
+            u = msg.get('usage')
+            if isinstance(u, dict):
+                out.append(('usage', '', self._usage(u, 'call')))
+        elif t == 'user':
+            content = (ev.get('message') or {}).get('content')
+            for b in content if isinstance(content, list) else []:
+                if isinstance(b, dict) and b.get('type') == 'tool_result':
+                    name, target = self.tools.pop(b.get('tool_use_id'), ('', ''))
+                    err = bool(b.get('is_error'))
+                    out.append(('tool_end', name + (' error' if err else ' ok'),
+                                {'tool': name, 'id': b.get('tool_use_id'), 'is_error': err}))
+                    if name in self.file_tools and target and not err:
+                        out.append(('file', target, {'tool': name}))
+        elif t == 'rate_limit_event':
+            out.append(('quota', '', {'format': 'claude', 'value': ev.get('rate_limit_info') or {}}))
+        elif t == 'result':
+            self._streamed.clear()
+            if ev.get('subtype') == 'success':
+                out.append(('final', ev.get('result') or '', {}))
+            if ev.get('is_error') or ev.get('subtype') != 'success':
+                out.append(('error', str(ev.get('result') or ev.get('subtype') or 'error'), {'terminal': True}))
+            if isinstance(ev.get('usage'), dict):
+                out.append(('usage', '', self._usage(ev['usage'], 'turn', cost_usd=ev.get('total_cost_usd'))))
+            if ev.get('session_id'):
+                out.append(('handle', ev['session_id'], {}))
+        return out
+
+    @staticmethod
+    def _usage(u, scope, **extra):
+        return _u(u.get('input_tokens'), u.get('cache_read_input_tokens'), u.get('cache_creation_input_tokens'),
+                  u.get('output_tokens'), scope, **{k: v for k, v in extra.items() if v is not None})
+
+
+class ThreadJsonl(_JsonParser):
+    def __init__(self, ad=None):
+        self.last = None
+
+    def feed(self, ev):
+        t, item, out = ev.get('type', ''), ev.get('item') or {}, []
+        it = item.get('type', '')
+        limits = ev.get('rate_limits') or (ev.get('payload') or {}).get('rate_limits')
+        if isinstance(limits, dict):
+            out.append(('quota', '', {'format': 'codex', 'value': limits}))
+        if t == 'thread.started' and ev.get('thread_id'):
+            out.append(('handle', ev['thread_id'], {}))
+        elif t == 'item.started' and it not in ('agent_message', 'reasoning'):
+            out.append(('tool', item.get('command') or it, {'tool': it, 'id': item.get('id')}))
+        elif t == 'item.completed':
+            if it == 'agent_message':
+                self.last = item.get('text', '')
+                out.append(('text', self.last, {}))
+            elif it == 'reasoning':
+                out.append(('thinking', item.get('text', ''), {}))
+            elif it == 'error':
+                out.append(('error', str(item.get('message', '')), {}))
+            else:
+                data = {'tool': it, 'id': item.get('id')}
+                if 'exit_code' in item:
+                    data['exit_code'] = item.get('exit_code')
+                out.append(('tool_end', item.get('command') or it, data))
+                if it == 'file_change' and item.get('status') in (None, 'completed'):
+                    for c in item.get('changes') or []:
+                        if isinstance(c, dict) and c.get('path'):
+                            metadata = {'kind': c.get('kind')}
+                            if digest := c.get('sha256') or c.get('digest'):
+                                metadata['sha256'] = digest
+                            out.append(('file', c['path'], metadata))
+        elif t == 'turn.completed' and isinstance(ev.get('usage'), dict):
+            u = ev['usage']
+            cached, wrote = int(u.get('cached_input_tokens') or 0), int(u.get('cache_write_input_tokens') or 0)
+            # OpenAI counts cached (and cache-write) tokens inside input_tokens; split them so nothing double counts
+            out.append(('usage', '', _u(max(0, int(u.get('input_tokens') or 0) - cached - wrote), cached, wrote,
+                                        u.get('output_tokens'), 'turn',
+                                        reasoning=int(u.get('reasoning_output_tokens') or 0))))
+        elif t in ('turn.failed', 'error'):
+            err = ev.get('error')
+            message = err.get('message') if isinstance(err, dict) else err
+            out.append(('error', str(message or ev.get('message') or t), {'terminal': True}))
+        return out
+
+    def finish(self):
+        return [('final', self.last, {})] if self.last is not None else []
+
+
+class StepStream(_JsonParser):
+    def __init__(self, ad=None):
+        self.started = set()
+        self.completed = set()
+        self.file_steps = {}
+        self.file_tools = {_tool_key(name) for name in (ad or {}).get('file_tools', _STEP_FILE_TOOLS)}
+
+    def feed(self, ev):
+        name, out = ev.get('event'), []
+        body = ev.get(name) if isinstance(ev.get(name), dict) else {}
+        if name == 'init' and ev.get('conversation_id'):
+            out.append(('handle', ev['conversation_id'], {}))
+        elif name == 'step_update':
+            stype, state, idx = body.get('step_type', ''), str(body.get('state', '')).upper(), body.get('step_index')
+            if body.get('thinking_delta'):
+                out.append(('thinking', body['thinking_delta'], {}))
+            if stype == 'agent_response':
+                if body.get('text_delta'):
+                    out.append(('text', body['text_delta'], {'delta': True}))
+            elif stype and stype != 'user_input':
+                tool = _step_tool(body, stype)
+                key = (body.get('conversation_id'), idx) if idx is not None else None
+                if key is None or key not in self.started:
+                    if key is not None:
+                        self.started.add(key)
+                    out.append(('tool', tool, {'tool': tool, 'id': idx}))
+                if key is not None and key not in self.completed and (
+                        _tool_key(tool) in self.file_tools or key in self.file_steps):
+                    previous, updates = self.file_steps.get(key, (tool, []))
+                    self.file_steps[key] = (tool if _tool_key(tool) in self.file_tools else previous, updates)
+                    updates.append(body)
+                if state in _STEP_TERMINAL and (key is None or key not in self.completed):
+                    if key is not None:
+                        self.completed.add(key)
+                    tool, updates = self.file_steps.pop(key, (tool, [body]))
+                    failed = state not in ('DONE', 'SUCCESS', 'COMPLETED') or any(_failed_step(b) for b in updates)
+                    out.append(('tool_end', tool, {'tool': tool, 'id': idx, 'is_error': failed,
+                                                   'exit_code': body.get('exit_code')}))
+                    if not failed and _tool_key(tool) in self.file_tools:
+                        out.extend(_step_file_events(tool, updates))
+            if isinstance(body.get('usage'), dict):
+                out.append(('usage', '', self._usage(body['usage'], 'call')))
+        elif name == 'result':
+            denied = body.get('denied_actions')
+            if isinstance(denied, list) and denied:
+                names = '、'.join(str(item.get('display_name') or item.get('action') or '')
+                                 for item in denied if isinstance(item, dict))
+                out.append(('error', _KIT_KERNEL['step_denial_error'].format(names=names), {'terminal': True, 'signal': 'denied'}))
+                if body.get('response'):
+                    out.append(('final', body['response'], {}))
+            elif body.get('status') == 'SUCCESS':
+                out.append(('final', body.get('response') or '', {}))
+            else:
+                out.append(('error', str(body.get('error') or body.get('status') or name), {'terminal': True}))
+            if isinstance(body.get('usage'), dict):
+                out.append(('usage', '', self._usage(body['usage'], 'turn')))
+        return out
+
+    @staticmethod
+    def _usage(u, scope):
+        return _u(u.get('input_tokens'), u.get('cache_read_tokens'), 0, u.get('output_tokens'), scope,
+                  thinking=int(u.get('thinking_tokens') or 0))
+
+
+_KIT_KERNEL = read_json(ROOT / 'kit' / 'adapters.json')['_kernel']
+_STREAM_PARSERS = {parser.__name__: parser for parser in (MessageStream, ThreadJsonl, StepStream)}
+PARSERS = {'text': TextParser, **{name: _STREAM_PARSERS[parser] for name, parser in _KIT_KERNEL['stream_parsers'].items()}}
+
+
+def __getattr__(name):
+    parser = _KIT_KERNEL['parser_exports'].get(name)
+    if parser is not None:
+        return _STREAM_PARSERS[parser]
+    raise AttributeError(name)
+
+
+def make_parser(ad):
+    return PARSERS.get(ad.get('parser') or 'text', TextParser)(ad)
+
+
+def _session_log_rows(path, offset=0):
+    with open(path, "rb") as file:
+        file.seek(offset)
+        for line in file:
+            try:
+                row = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if isinstance(row, dict):
+                yield row
+
+
+def _run_cli(argv, ad, timeout, *, env_update=None):
+    env = os.environ.copy()
+    for key in ad.get("clear_env") or ():
+        env.pop(key, None)
+    env.update(env_update or {})
+    return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=timeout, env=env,
+                          creationflags=subprocess.CREATE_NO_WINDOW if IS_WIN else 0)
+
+
+def _argv_identity(argv):
+    paths = [Path(argv[0]).resolve()]
+    paths.extend(Path(arg).resolve() for arg in argv[1:] if Path(arg).is_file())
+    stats = []
+    for path in paths:
+        info = path.stat()
+        stats.append((str(path), info.st_mtime_ns, info.st_size))
+    fingerprint = hashlib.sha256(store.dumps([argv, stats]).encode()).hexdigest()
+    primary, mtime, size = stats[-1]
+    return {"argv_fingerprint": fingerprint, "exe_path": stats[0][0],
+            "script_path": primary if len(stats) > 1 else None, "mtime_ns": mtime, "size": size}
+
+
+def _help_facts(help_text):
+    flags, commands = set(), set()
+    in_commands = False
+    for line in help_text.splitlines():
+        line = line.strip()
+        if line.lower() in ("commands:", "subcommands:"):
+            in_commands = True
+            continue
+        if line.endswith(":") and not line.startswith("-"):
+            in_commands = False
+        if line.startswith("-"):
+            signature = re.split(r"\s{2,}", line, maxsplit=1)[0]
+            flags.update(re.findall(r"(?<![\w-])(?:--[\w][\w-]*|-[A-Za-z0-9])(?![\w-])", signature))
+        if in_commands and (match := re.match(r"([\w-]+)(?:\s{2,}|$)", line)):
+            commands.add(match[1])
+    return flags, commands
+
+
+def _command_path(template):
+    command = []
+    for token in template or ():
+        if not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z][\w-]*", token):
+            break
+        command.append(token)
+    return tuple(command)
+
+
+def _policy_flags(value):
+    """Accept flag names or a mapping from capability name to flag."""
+    if isinstance(value, str):
+        value = [value]
+    if isinstance(value, dict):
+        return dict(value)
+    return {flag: flag for flag in value or ()}
+
+
+_SECURITY_FLAGS = {
+    "--safe-mode", "--sandbox", "-s", "--ignore-user-config", "--permission-mode",
+    "--permission-prompts", "--tools", "--allowedTools", "--dangerously-skip-permissions",
+    "--mode", "-c", "--config",
+}
+
+
+def _mode_policy(ad, key, mode):
+    value = ad.get(key)
+    if isinstance(value, dict) and any(k in value for k in ("all", "new", "resume", "fork")):
+        return {**_policy_flags(value.get("all")), **_policy_flags(value.get(mode))}
+    return _policy_flags(value)
+
+
+def _template_flags(template):
+    for group in template or ():
+        for token in group if isinstance(group, list) else [group]:
+            if isinstance(token, str) and token.startswith("-") and token != "-":
+                yield token.split("=", 1)[0]
+
+
+def _security_flags(ad, mode, access):
+    required = _mode_policy(ad, "hard_security", mode)
+    flags = set(_template_flags(ad.get(mode)))
+    if access is not None:
+        flags.update(_template_flags(access_spec(ad, {"access": access}).get("args")))
+    return {**{flag: flag for flag in flags & _SECURITY_FLAGS}, **required}
+
+
+def cli_probe(hub_dir, harness, *, adapter=None, mode=None, access=None, refresh=False, timeout=5.0):
+    """Inspect version and help for the resolved executable, including its used subcommands."""
+    root = hub(hub_dir)
+    ad = adapter if adapter is not None else get_adapter(harness, root)
+    argv = resolve_exe(harness, ad)
+    identity = _argv_identity(argv)
+    modes = [action for action in ("new", "resume", "fork") if ad.get(action)]
+    paths = {action: _command_path(ad[action]) for action in modes}
+    wanted_paths = {" ".join(path) for path in paths.values()} | {""}
+    with closing(store.connect(root)) as db:
+        cached = store._select_one(db, "SELECT * FROM cli_caps WHERE harness=?", harness)
+    caps = None
+    if cached and not refresh and cached["argv_fingerprint"] == identity["argv_fingerprint"]:
+        recorded = cached["flags"]
+        if isinstance(recorded, dict) and wanted_paths <= recorded.keys():
+            caps = cached
+    if caps is None:
+        try:
+            version_result = _run_cli([*argv, "--version"], ad, timeout)
+            output = (version_result.stdout or version_result.stderr).strip()
+            version = output.splitlines()[0] if version_result.returncode == 0 and output else None
+        except (OSError, subprocess.SubprocessError):
+            version = None
+        help_paths = {path for cmd in paths.values() for i in range(len(cmd) + 1) for path in (cmd[:i],)} | {()}
+        flags, subcommands = {}, {}
+        for path in sorted(help_paths):
+            key = " ".join(path)
+            try:
+                result = _run_cli([*argv, *path, "--help"], ad, timeout)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if result.returncode == 0:
+                found, commands = _help_facts(result.stdout + "\n" + result.stderr)
+                flags[key] = sorted(found)
+                subcommands[key] = sorted(commands)
+        caps = {"harness": harness, **identity, "version": version, "flags": flags,
+                "subcommands": subcommands, "updated_at": now_iso()}
+        try:
+            unchanged = _argv_identity(argv) == identity
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            raise BoardError("CLI executable changed during capability probe", 409, harness=harness)
+        if wanted_paths <= flags.keys():
+            columns = {**caps, "flags_json": store.dumps(flags), "subcommands_json": store.dumps(subcommands)}
+            del columns["flags"], columns["subcommands"]
+            names = ", ".join(columns)
+            args = ", ".join("?" for _ in columns)
+            updates = ", ".join(f"{name}=excluded.{name}" for name in columns if name != "harness")
+            with store.write_transaction(root) as db:
+                db.execute(f"INSERT INTO cli_caps ({names}) VALUES ({args}) ON CONFLICT(harness) DO UPDATE SET {updates}",
+                           tuple(columns.values()))
+
+    flags = caps["flags"]
+    commands = caps["subcommands"]
+    observed = {}
+    missing = set()
+    optional = {}
+    for action in ([mode] if mode is not None else modes or ["new"]):
+        path = paths.get(action, ())
+        available = set(flags.get(" ".join(path), ()))
+        observed[action] = sorted(available)
+        missing.update(name for name, flag in _security_flags(ad, action, access).items() if flag not in available)
+        optional[action] = {name: flag for name, flag in _mode_policy(ad, "optional_flags", action).items()
+                            if flag not in available}
+    if missing:
+        raise BoardError("required CLI security flags unavailable", 409, harness=harness,
+                         missing=sorted(missing), signals=[f"cap_unavailable:{name}" for name in sorted(missing)])
+    signals = sorted({f"cap_unavailable:{name}" for flags in optional.values() for name in flags})
+    return {**caps, "argv": argv, "flags": sorted({f for flags_for_path in flags.values() for f in flags_for_path}),
+            "flags_by_command": flags, "flags_by_mode": observed, "subcommands_by_command": commands,
+            "subcommands": sorted({cmd for cmds in commands.values() for cmd in cmds}),
+            "optional_unavailable": optional, "signals": signals}
+
+
+def prepare_cli_argv(hub_dir, harness, mode, variables, *, access=None, adapter=None):
+    """Return argv and capability signals for a launch using the checked template/profile."""
+    ad = adapter if adapter is not None else get_adapter(harness, hub_dir)
+    if mode not in ("new", "resume", "fork") or not ad.get(mode):
+        raise BoardError(f"unsupported CLI mode {mode!r}")
+    access = seat_access(ad, access)
+    capabilities = cli_probe(hub_dir, harness, adapter=ad, mode=mode, access=access)
+    profile = access_spec(ad, {"access": access})
+    required = set(_security_flags(ad, mode, access).values())
+    security = required | _SECURITY_FLAGS
+    extras = list(variables.get("extra_args") or ())
+    short_security = {flag for flag in security if len(flag) == 2 and flag[0] == "-"}
+    if ("--" in extras or security & set(_template_flags(extras))
+            or any(str(token).startswith(flag) for flag in short_security for token in extras)):
+        raise BoardError("extra CLI arguments cannot override security settings", 409)
+    skip = set(capabilities["optional_unavailable"][mode].values())
+    template = ad[mode]
+    # Skip complete template groups, including the value paired with an optional flag.
+    filtered = [group for group in template if not skip.intersection(_template_flags([group]))]
+    profile_args = profile.get("args") or []
+    if skip.intersection(_template_flags(profile_args)):
+        raise BoardError("cannot remove an optional flag from an ungrouped access profile", 409)
+    settings = {**variables, **(profile.get("vars") or {}), "access_args": profile_args, "extra_args": extras}
+    # A security-relevant variable must actually expand into the final command.
+    args = expand_args(filtered, settings)
+    present = set(_template_flags(args))
+    missing = required - present
+    if missing:
+        raise BoardError("required CLI security arguments are missing", 409, missing=sorted(missing))
+    return {"argv": [*capabilities["argv"], *args], "signals": capabilities["signals"]}
+
+
+
+_STEP_FILE_TOOLS = {
+    "write_to_file", "replace_file_content", "multi_replace_file_content", "notebook_edit",
+    "edit_file", "create_file", "delete_file", "remove_file", "rename_file", "move_file", "sed_file",
+}
+_STEP_TERMINAL = {"DONE", "SUCCESS", "COMPLETED", "FAILED", "ERROR", "DENIED", "CANCELLED", "CANCELED"}
+_SHELL_TOOLS = {"bash", "powershell", "run_command", "command_execution", "shell", "terminal_command"}
+
+
+def _tool_key(value):
+    return re.sub(r"[^a-z0-9]", "", str(value).casefold())
+
+
+def _object(value):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _step_tool(body, step_type):
+    wrapper = _object(body.get("tool_call")) or _object(body.get("tool_use")) or _object(body.get(step_type))
+    return (body.get("tool_name") or wrapper.get("name") or wrapper.get("tool_name")
+            or (body.get("tool") if isinstance(body.get("tool"), str) else None) or step_type)
+
+
+def _failed_step(body):
+    for item in (body, _object(body.get("result")), _object(body.get("tool_result")),
+                 _object(body.get("output"))):
+        if (item.get("is_error") or item.get("error") or item.get("denied")
+                or item.get("denied_actions") or item.get("success") is False
+                or item.get("exit_code") not in (None, 0, "0")
+                or str(item.get("status")).upper() in {"FAILED", "FAILURE", "ERROR", "DENIED",
+                                                      "CANCELLED", "CANCELED", "REJECTED"}):
+            return True
+    return False
+
+
+def _step_file_events(tool, updates):
+    events = {}
+    containers = ("tool_call", "tool_use", "tool", "function", "input", "inputs", "args", "arguments",
+                  "parameters", "tool_input", "tool_args", "tool_arguments", "result", "tool_result",
+                  "output", "details", "payload", "file_changes", "changes", "files")
+    path_fields = {"path", "filepath", "targetfile", "targetpath", "notebookpath", "notebookfile",
+                   "absolutepath", "absolutefilepath", "file", "paths", "filepaths"}
+    kind = ("delete" if _tool_key(tool) in {"deletefile", "removefile"} else
+            "add" if _tool_key(tool) == "createfile" else "update")
+
+    def add(path, action, digest=None):
+        if isinstance(path, str) and path.strip():
+            old = events.get(path, {})
+            observed_digest = digest or (old.get("sha256") if old.get("kind") == action else None)
+            events[path] = {"tool": tool, "kind": action}
+            if observed_digest:
+                events[path]["sha256"] = observed_digest
+
+    def walk(item, depth=0):
+        if depth > 5:
+            return
+        if isinstance(item, list):
+            for child in item:
+                if isinstance(child, str):
+                    add(child, kind)
+                else:
+                    walk(child, depth + 1)
+            return
+        obj = _object(item)
+        digest = obj.get("sha256") or obj.get("digest") or obj.get("sha")
+        action = str(obj.get("kind") or obj.get("change") or kind).casefold()
+        src = obj.get("old_path") or obj.get("source_path") or obj.get("OldPath")
+        dst = obj.get("new_path") or obj.get("destination_path") or obj.get("NewPath")
+        if src and dst:
+            add(src, "delete")
+            add(dst, "add", digest)
+        for key, value in obj.items():
+            if _tool_key(key) in path_fields:
+                if isinstance(value, list):
+                    walk(value, depth + 1)
+                else:
+                    add(value, action, digest)
+            elif key in containers or _tool_key(key) == _tool_key(tool):
+                walk(value, depth + 1)
+
+    for update in updates:
+        walk(update)
+    return [("file", path, data) for path, data in events.items()]
+
+
+def is_write_event(event, adapter=None):
+    """A completed write or shell tool can justify observing candidate files."""
+    name, _, data = event
+    if name == "file":
+        return True
+    if name != "tool_end" or data.get("is_error") or data.get("exit_code") not in (None, 0, "0"):
+        return False
+    configured = (adapter or {}).get("file_tools") or ()
+    tools = {*_STEP_FILE_TOOLS, *_SHELL_TOOLS, *configured, "file_change", "write", "edit", "multi_edit"}
+    return _tool_key(data.get("tool")) in {_tool_key(tool) for tool in tools}
+
+
+def quota_status(used_ratio):
+    if (isinstance(used_ratio, bool) or not isinstance(used_ratio, (int, float))
+            or not math.isfinite(used_ratio) or used_ratio < 0):
+        return "unknown"
+    return "0" if used_ratio == 0 else "nonzero"
+
+
+def _reset_time(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return datetime.fromtimestamp(value, timezone.utc).isoformat()
+        except (ValueError, OSError, OverflowError):
+            return None
+    return value if isinstance(value, str) and value else None
+
+
+def _quota_observation(name, window):
+    ratio = window.get("used_ratio", window.get("utilization"))
+    percent = window.get("used_percent", window.get("usedPercent"))
+    if isinstance(percent, (int, float)) and not isinstance(percent, bool):
+        ratio = percent / 100
+    elif ratio is None:
+        remaining = window.get("remaining_percent", window.get("remainingPercent"))
+        if isinstance(remaining, (int, float)) and not isinstance(remaining, bool) and 0 <= remaining <= 100:
+            ratio = 1 - remaining / 100
+    state = quota_status(ratio)
+    return {"window_name": str(name), "status_state": state, "used_ratio": ratio if state != "unknown" else None,
+            "resets_at": _reset_time(window.get("resets_at", window.get("resetsAt")))}
+
+
+def quota_windows(format_name, value):
+    """Normalize Claude event, Codex rollout or AGY quota output into quota windows."""
+    if format_name == "agy" and isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            windows = []
+            for line in value.splitlines():
+                match = re.fullmatch(r"\s*[|*\- ]*(.+?)\s*(?::|\|)\s*(\d+(?:\.\d+)?)%\s*(used|remaining)"
+                                     r"\s*(?:(?:\||[,;])\s*resets?\s*(?:at\s*)?([^|]+))?\s*\|?\s*",
+                                     line, flags=re.IGNORECASE)
+                if match:
+                    name, percent, kind, resets = match.groups()
+                    windows.append(_quota_observation(name, {kind.lower() + "_percent": float(percent),
+                                                             "resets_at": resets}))
+            return windows or [_quota_observation("default", {})]
+    value = _object(value)
+    if format_name == "claude":
+        value = _object(value.get("rate_limit_info", value))
+        return [_quota_observation(value.get("rateLimitType") or value.get("rate_limit_type") or "default", value)]
+    if format_name == "codex":
+        value = _object(value.get("rate_limits", _object(value.get("payload")).get("rate_limits", value)))
+        prefix = value.get("limit_id")
+        return [_quota_observation(f"{prefix}:{key}" if prefix else key, value[key])
+                for key in ("primary", "secondary") if isinstance(value.get(key), dict)] or [
+                    _quota_observation("default", {})]
+    if format_name == "agy":
+        pools = value.get("pools") or value.get("quotas") or value.get("windows") or value
+        if isinstance(pools, list):
+            return [_quota_observation(pool.get("window_name") or pool.get("name") or str(i), pool)
+                    for i, pool in enumerate(pools) if isinstance(pool, dict)] or [_quota_observation("default", {})]
+        if isinstance(pools, dict):
+            nested = [_quota_observation(key, pool) for key, pool in pools.items() if isinstance(pool, dict)]
+            return nested or [_quota_observation(value.get("window_name") or "default", pools)]
+    return [_quota_observation("default", {})]
+
+
+def record_quota(hub_dir, harness, source, value, *, account=None, vendor=None, format_name=None,
+                 replace=False, conn=None):
+    """Upsert explicit unknown/zero/nonzero measurements for each account and CLI/web pool."""
+    format_name = format_name or source
+    if vendor is None:
+        vendor = load_adapters(hub_dir).get(harness, {}).get("vendor")
+    pools = quota_windows(format_name, value)
+    stamp = now_iso()
+    rows = []
+    with store.write_transaction(hub_dir, conn=conn) as db:
+        if replace:
+            db.execute("DELETE FROM quotas WHERE harness=? AND source=? AND account IS ?", (harness, source, account))
+        for obs in pools:
+            key = store.dumps([vendor, harness, account, source, obs["window_name"]])
+            db.execute("""INSERT INTO quotas
+                       (pool_key, vendor, harness, account, source, status_state, used_ratio, resets_at,
+                        window_name, pools_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(pool_key) DO UPDATE SET status_state=excluded.status_state,
+                       used_ratio=excluded.used_ratio, resets_at=excluded.resets_at,
+                       pools_json=excluded.pools_json, updated_at=excluded.updated_at""",
+                       (key, vendor, harness, account, source, obs["status_state"], obs["used_ratio"],
+                        obs["resets_at"], obs["window_name"], store.dumps(pools), stamp))
+            rows.append({"pool_key": key, "vendor": vendor, "harness": harness, "account": account,
+                         "source": source, **obs, "pools": pools, "updated_at": stamp})
+    return rows
+
+
+def get_quotas(hub_dir, *, harness=None, conn=None):
+    with store._read_snapshot(hub_dir, conn) as db:
+        if harness is None:
+            return store._select_all(db, "SELECT * FROM quotas ORDER BY pool_key")
+        return store._select_all(db, "SELECT * FROM quotas WHERE harness=? ORDER BY pool_key", harness)
+
+
+def record_stream_quota(hub_dir, harness, event, *, account=None, conn=None):
+    name, _, data = event
+    if name != "quota":
+        return []
+    return record_quota(hub_dir, harness, data["format"], data["value"], account=account, conn=conn)
+
+
+def collect_agy_quota(hub_dir, *, harness="agy", account=None, adapter=None, refresh=False):
+    """Refresh the local CLI quota at most every 15 minutes per account by default."""
+    root = hub(hub_dir)
+    ad = adapter if adapter is not None else get_adapter(harness, root)
+    lock = hashlib.sha256(store.dumps([harness, account]).encode()).hexdigest()
+    with store._projection_lock(root / "quota-locks" / (lock + ".lock")):
+        with closing(store.connect(root)) as db:
+            cached = store._select_one(db, "SELECT MAX(updated_at) AS ts FROM quotas "
+                                       "WHERE harness=? AND source='agy' AND account IS ?", harness, account)
+        if not refresh and cached["ts"] and datetime.now(timezone.utc) - datetime.fromisoformat(cached["ts"]) < timedelta(minutes=15):
+            return [row for row in get_quotas(root, harness=harness) if row["source"] == "agy"
+                    and row["account"] == account and row["updated_at"] == cached["ts"]]
+        try:
+            argv = resolve_exe(harness, ad)
+            result = _run_cli([*argv, "-p", "/quota"], ad, 5, env_update={"MSYS_NO_PATHCONV": "1"})
+            value = result.stdout if result.returncode == 0 else {}
+        except (BoardError, OSError, subprocess.SubprocessError):
+            value = {}
+        return record_quota(root, harness, "agy", value, account=account, vendor=ad.get("vendor"), replace=True)
+
