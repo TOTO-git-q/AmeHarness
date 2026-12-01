@@ -1,4 +1,6 @@
 import importlib.util
+import io
+import json
 from pathlib import Path
 import subprocess
 
@@ -48,3 +50,36 @@ def test_normalization_respects_path_boundaries(tmp_path):
     paths = [str(root/'board.py'), str(tmp_path/'project-v2'/'board.py'), str(p.ROOT/'tests'/'fake_harness.py')]
     norm = p.normalize(paths, tmp_path/'hub', tmp_path/'proj', root, 'session-id')
     assert norm == ['<ROOT>' + paths[0][len(str(root)):], paths[1], '<FAKE>']
+
+
+@pytest.mark.parametrize('card', ['R2b', 'R6-01'])
+def test_gate_keeps_the_complete_seat_card_id(monkeypatch, card):
+    gate = module('gate')
+    selected = []
+    def record(card_id, commit):
+        selected.append((card_id, commit))
+        return False, 'FAIL'
+    monkeypatch.setattr(gate, 'gate', record)
+    monkeypatch.setattr(gate.sys, 'argv', ['gate.py'])
+    prompt = io.TextIOWrapper(io.BytesIO(f'GATE:R1 then GATE:{card}'.encode()))
+    monkeypatch.setattr(gate.sys, 'stdin', prompt)
+    assert gate.main() == 0  # seat protocol: the returned report carries the decision
+    assert selected == [(card, True)]
+
+
+@pytest.mark.parametrize(('rc', 'outer_ok', 'suite_ok', 'expected'), [
+    (7, True, True, False), (0, False, True, False), (0, True, False, False), (0, True, True, True),
+])
+def test_desktop_gate_checks_process_and_report(monkeypatch, rc, outer_ok, suite_ok, expected):
+    gate = module('gate')
+    report = {'ok': outer_ok, 'selftest': {'ok': suite_ok, 'checks': [{'name': 'sample', 'ok': True}]}}
+    result = subprocess.CompletedProcess([], rc, json.dumps(report), '')
+    monkeypatch.setattr(gate.subprocess, 'run', lambda *args, **kwargs: result)
+    assert gate.run_selftest()[0] is expected
+
+
+def test_desktop_gate_accepts_legacy_flat_report(monkeypatch):
+    gate = module('gate')
+    result = subprocess.CompletedProcess([], 0, '{"checks":[{"name":"old","ok":true}]}', '')
+    monkeypatch.setattr(gate.subprocess, 'run', lambda *args, **kwargs: result)
+    assert gate.run_selftest() == (True, '1 checks passed')

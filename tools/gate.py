@@ -13,7 +13,7 @@ Checks, in order (all run; the report lists each):
   pytest    the full suite, with HARNESS_HUB_DIR pointed at a throwaway folder (never the live hub)
   parity    tools/parity.py, old kernel (E:/dev/harness-board) against this one, once that tool exists;
             a card with a "gate-parity: report" line gets the differences reported without blocking
-  selftest  the desktop self-check, only when ui/ or app/ changed
+  selftest  the desktop self-check, when ui/, app/ or lenses/ changed
 A pass with --commit stages exactly the changed files and commits them as "<id>: <card title>".
 """
 
@@ -114,16 +114,24 @@ def run_selftest():
         except subprocess.TimeoutExpired:
             return False, f'selftest ran past {SELFTEST_TIMEOUT // 60} minutes and was stopped'
     out = r.stdout or ''
+    if r.returncode:
+        return False, f'desktop selftest exited {r.returncode}: ' + tail(r.stderr or out)
     i = out.find('{')
     try:
         data = json.loads(out[i:out.rfind('}') + 1])
-        checks = (data.get('selftest') or data).get('checks') or []
+        result = data.get('selftest', data)  # older desktop runners returned the checks directly
+        checks = result.get('checks') or []
+        bad = [c for c in checks if c.get('ok') is not True]
+        complete = data.get('ok', True) is True
+        if 'selftest' in data:
+            complete = data.get('ok') is True and result.get('ok') is True
     except Exception:
         return False, 'selftest printed no readable result:\n' + tail(out + (r.stderr or ''))
-    bad = [c for c in checks if not c.get('ok')]
     if bad or not checks:
         return False, '\n'.join(f"{c.get('id') or c.get('name')}: {c.get('detail') or c.get('msg') or ''}"
                                 for c in bad) or 'no checks ran'
+    if not complete:
+        return False, 'desktop selftest failed: ' + tail(str(data.get('errors') or 'incomplete report'))
     return True, f'{len(checks)} checks passed'
 
 
@@ -155,7 +163,7 @@ def gate(card_id, commit):
             detail = 'differences reported, not blocking for this card:\n' + detail
             good = True
         results.append(('parity', good, detail))
-    if any(f.startswith(('ui/', 'app/')) for f in files):
+    if any(f.startswith(('ui/', 'app/', 'lenses/')) for f in files):
         results.append(('selftest', *run_selftest()))
 
     ok = all(r[1] for r in results)
@@ -180,7 +188,7 @@ def main():
     commit = '--commit' in sys.argv
     if not args:  # a Harness seat: the card is the last GATE:<id> in the prompt on stdin
         prompt = sys.stdin.buffer.read().decode('utf-8', 'replace')
-        ids = re.findall(r'GATE:([A-Za-z]+\d+[a-z]?)', prompt)
+        ids = re.findall(r'GATE:([A-Za-z]+\d+[a-z]?(?:-[A-Za-z0-9]+)*)(?![\w-])', prompt)
         if not ids:
             print('GATE: no "GATE:<card id>" in the message (for example GATE:R2)')
             return 0
