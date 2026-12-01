@@ -1,0 +1,19 @@
+{
+  "job_id": "root-lock-identity",
+  "packet_id": "8ccf864061e96eefb9bd20f58434a4af4432ec7b1be3097e263406833959e870",
+  "result": "POSIX 根目录锁的真实生命周期 — coordinator verified original logs.",
+  "limitations": [
+    "本文件由主控程序据平台原始结果生成；历史工人本人回报另存于 r6-team.json。集成测试使用受控执行器；实际厂商能力属于 P2。"
+  ],
+  "checks": {
+    "linux-tests": {
+      "environment": "linux",
+      "observed": "304 passed, 7 skipped in 243.12s (0:04:03)",
+      "outcome": "pass",
+      "command": "python -m pytest tests -q -p no:cacheprovider",
+      "exit_code": 0,
+      "file": "checks/linux-tests.json",
+      "sha256": "f1b9969be4100c2fbc01d2022fe0ebd1d0b911b03ef75d2fe37f688f5ed5a748"
+    }
+  }
+}

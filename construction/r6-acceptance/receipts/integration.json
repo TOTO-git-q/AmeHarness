@@ -1,0 +1,37 @@
+{
+  "job_id": "integration",
+  "packet_id": "07ab1050885eeb25cad8b196fd484787b27bad9685c3204133ccc315d53474f8",
+  "result": "同版本桌面、旧会话双向继续及切回旧服务 — coordinator verified original logs.",
+  "limitations": [
+    "本文件由主控程序据平台原始结果生成；历史工人本人回报另存于 r6-team.json。集成测试使用受控执行器；实际厂商能力属于 P2。"
+  ],
+  "checks": {
+    "desktop": {
+      "environment": "windows-desktop",
+      "observed": "55 named checks passed",
+      "outcome": "pass",
+      "command": "electron . -- --selftest",
+      "exit_code": 0,
+      "file": "checks/desktop.json",
+      "sha256": "dd2bdc497b51aba8d3224cfbc86d5771b7690bc75a23501e53b6f9d164db0ebc"
+    },
+    "windows-rehearsal": {
+      "environment": "windows",
+      "observed": "old → candidate → old: t-1, t-2, t-3, 3/3 complete replies",
+      "outcome": "pass",
+      "command": "python construction/r6_rehearsal.py --old <8145c9e> --new <candidate>",
+      "exit_code": 0,
+      "file": "checks/windows-rehearsal.json",
+      "sha256": "3b6853f824cec5f598e83a484efd73df1a7befc73d5e947e3dc0e13a135bc66a"
+    },
+    "linux-rehearsal": {
+      "environment": "linux",
+      "observed": "old → candidate → old: t-1, t-2, t-3, 3/3 complete replies",
+      "outcome": "pass",
+      "command": "python construction/r6_rehearsal.py --old <8145c9e> --new <candidate>",
+      "exit_code": 0,
+      "file": "checks/linux-rehearsal.json",
+      "sha256": "0f5440d1fcdd18e450cd12c5af6fefbb36d86b6fbac2893dc6e6b5a8a0d545e8"
+    }
+  }
+}

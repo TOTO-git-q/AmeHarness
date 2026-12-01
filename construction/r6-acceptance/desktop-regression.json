@@ -1,0 +1,47 @@
+{
+  "previous_candidate": "0681b13",
+  "previous_tree": "ad0c5fcf59ccf1e397b5a7a00024959f8a23df62",
+  "failed_check": "3 fork shows as a side branch",
+  "repeated_failed_runs": 2,
+  "diagnostic": {
+    "seat": "sol",
+    "tab_index": 2,
+    "fork_button_found": false,
+    "tab_labels": [
+      "轨迹",
+      "历史",
+      "操作"
+    ],
+    "visible_seats": [
+      "fable",
+      "sol"
+    ],
+    "observed_clicks": [
+      [
+        "click",
+        "DIV",
+        "n-top",
+        "Sol"
+      ]
+    ]
+  },
+  "replacement": "d458218c",
+  "completed_desktop_runs": [
+    {
+      "label": "desktop",
+      "exit_code": 0,
+      "ok": true,
+      "count": 55,
+      "failed": [],
+      "raw_sha256": "5e9b237419bda7f0f7b4004ffd4e68e93123d867020107fe4668583d15ecaed0"
+    },
+    {
+      "label": "desktop-repeat",
+      "exit_code": 0,
+      "ok": true,
+      "count": 55,
+      "failed": [],
+      "raw_sha256": "d99234475661bf731764f0c4e68a618f3bec2c2d178426dc48fb9dcd63de1c3c"
+    }
+  ]
+}

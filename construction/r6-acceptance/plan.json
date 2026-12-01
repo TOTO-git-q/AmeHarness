@@ -1,0 +1,194 @@
+{
+  "goal": "按单核实 R01–05 及 R6 同一候选的验收证据，普通进度零模型调度。",
+  "source": "SSOT.md / R6-01..03",
+  "candidate": "a9446d74c225d85989becdd758ab03cf9d1478f6 / 0306ac08ac6c8382619ca184001b9e491d75ea00f9701b72ec951d7d7c38c0d8",
+  "jobs": {
+    "foundation-lifecycle": {
+      "deliver": "结算恢复、停止、可见状态和接力",
+      "scope": "只读核对同一源码归档、检查结果及已列明的业务证据",
+      "inputs": [
+        "SSOT.md",
+        "construction/r6-01-findings.md",
+        "construction/r6-team.json",
+        "checks/windows-tests.json",
+        "checks/linux-tests.json",
+        "checks/desktop.json"
+      ],
+      "after": [],
+      "model": "gpt-6.2-sol",
+      "sandbox": "read-only",
+      "checks": {
+        "windows-tests": {
+          "environment": "windows",
+          "observe": "在指定系统运行固定候选全套测试。退出码为零，报告实际计数与环境跳过项。"
+        },
+        "linux-tests": {
+          "environment": "linux",
+          "observe": "在指定系统运行固定候选全套测试。退出码为零，报告实际计数与环境跳过项。"
+        },
+        "desktop": {
+          "environment": "windows-desktop",
+          "observe": "真实 Electron 进程以零退出，嵌套报告通过，逐项匹配冻结参考的 55 个命名检查，包含实际分叉。"
+        }
+      }
+    },
+    "foundation-delivery": {
+      "deliver": "定时投递、收件箱、忙席等待与幂等接收",
+      "scope": "只读核对同一源码归档、检查结果及已列明的业务证据",
+      "inputs": [
+        "SSOT.md",
+        "construction/r6-01-findings.md",
+        "construction/r6-team.json",
+        "checks/windows-tests.json",
+        "checks/linux-tests.json",
+        "checks/windows-parity.json",
+        "checks/linux-parity.json"
+      ],
+      "after": [],
+      "model": "gpt-6.2-sol",
+      "sandbox": "read-only",
+      "checks": {
+        "windows-tests": {
+          "environment": "windows",
+          "observe": "在指定系统运行固定候选全套测试。退出码为零，报告实际计数与环境跳过项。"
+        },
+        "linux-tests": {
+          "environment": "linux",
+          "observe": "在指定系统运行固定候选全套测试。退出码为零，报告实际计数与环境跳过项。"
+        },
+        "windows-parity": {
+          "environment": "windows",
+          "observe": "固定旧新树和独立 Hub 完成全部 12 组。核对逐字段差异；缺少场景或实际交付错配均失败。"
+        },
+        "linux-parity": {
+          "environment": "linux",
+          "observe": "固定旧新树和独立 Hub 完成全部 12 组。核对逐字段差异；缺少场景或实际交付错配均失败。"
+        }
+      }
+    },
+    "foundation-workspace": {
+      "deliver": "重叠写范围、可验证文件和明确的来源未知",
+      "scope": "只读核对同一源码归档、检查结果及已列明的业务证据",
+      "inputs": [
+        "SSOT.md",
+        "construction/r6-01-findings.md",
+        "construction/r6-team.json",
+        "checks/windows-tests.json",
+        "checks/linux-tests.json",
+        "checks/windows-parity.json",
+        "checks/linux-parity.json"
+      ],
+      "after": [],
+      "model": "gpt-6.2-sol",
+      "sandbox": "read-only",
+      "checks": {
+        "windows-tests": {
+          "environment": "windows",
+          "observe": "在指定系统运行固定候选全套测试。退出码为零，报告实际计数与环境跳过项。"
+        },
+        "linux-tests": {
+          "environment": "linux",
+          "observe": "在指定系统运行固定候选全套测试。退出码为零，报告实际计数与环境跳过项。"
+        },
+        "windows-parity": {
+          "environment": "windows",
+          "observe": "固定旧新树和独立 Hub 完成全部 12 组。核对逐字段差异；缺少场景或实际交付错配均失败。"
+        },
+        "linux-parity": {
+          "environment": "linux",
+          "observe": "固定旧新树和独立 Hub 完成全部 12 组。核对逐字段差异；缺少场景或实际交付错配均失败。"
+        }
+      }
+    },
+    "root-lock-identity": {
+      "deliver": "POSIX 根目录锁的真实生命周期",
+      "scope": "只读核对同一源码归档、检查结果及已列明的业务证据",
+      "inputs": [
+        "SSOT.md",
+        "construction/r6-01-findings.md",
+        "construction/r6-team.json",
+        "checks/linux-tests.json"
+      ],
+      "after": [
+        "foundation-workspace"
+      ],
+      "model": "gpt-6.2-sol",
+      "sandbox": "read-only",
+      "checks": {
+        "linux-tests": {
+          "environment": "linux",
+          "observe": "在指定系统运行固定候选全套测试。退出码为零，报告实际计数与环境跳过项。"
+        }
+      }
+    },
+    "queue-contract": {
+      "deliver": "历史队列模型覆盖与独立新请求",
+      "scope": "只读核对同一源码归档、检查结果及已列明的业务证据",
+      "inputs": [
+        "SSOT.md",
+        "construction/r6-01-findings.md",
+        "construction/r6-team.json",
+        "checks/windows-tests.json",
+        "checks/linux-tests.json",
+        "checks/windows-parity.json",
+        "checks/linux-parity.json"
+      ],
+      "after": [
+        "foundation-delivery"
+      ],
+      "model": "gpt-6.2-sol",
+      "sandbox": "read-only",
+      "checks": {
+        "windows-tests": {
+          "environment": "windows",
+          "observe": "在指定系统运行固定候选全套测试。退出码为零，报告实际计数与环境跳过项。"
+        },
+        "linux-tests": {
+          "environment": "linux",
+          "observe": "在指定系统运行固定候选全套测试。退出码为零，报告实际计数与环境跳过项。"
+        },
+        "windows-parity": {
+          "environment": "windows",
+          "observe": "固定旧新树和独立 Hub 完成全部 12 组。核对逐字段差异；缺少场景或实际交付错配均失败。"
+        },
+        "linux-parity": {
+          "environment": "linux",
+          "observe": "固定旧新树和独立 Hub 完成全部 12 组。核对逐字段差异；缺少场景或实际交付错配均失败。"
+        }
+      }
+    },
+    "integration": {
+      "deliver": "同版本桌面、旧会话双向继续及切回旧服务",
+      "scope": "只读核对同一源码归档、检查结果及已列明的业务证据",
+      "inputs": [
+        "SSOT.md",
+        "construction/r6-01-findings.md",
+        "construction/r6-team.json",
+        "checks/desktop.json",
+        "checks/windows-rehearsal.json",
+        "checks/linux-rehearsal.json"
+      ],
+      "after": [
+        "foundation-lifecycle",
+        "root-lock-identity",
+        "queue-contract"
+      ],
+      "model": "gpt-6.2-sol",
+      "sandbox": "read-only",
+      "checks": {
+        "desktop": {
+          "environment": "windows-desktop",
+          "observe": "真实 Electron 进程以零退出，嵌套报告通过，逐项匹配冻结参考的 55 个命名检查，包含实际分叉。"
+        },
+        "windows-rehearsal": {
+          "environment": "windows",
+          "observe": "旧服务生成会话并复制，候选继续一轮，切回旧服务再继续一轮。三条原始回复均可从同一会话读回。"
+        },
+        "linux-rehearsal": {
+          "environment": "linux",
+          "observe": "旧服务生成会话并复制，候选继续一轮，切回旧服务再继续一轮。三条原始回复均可从同一会话读回。"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "candidate": "d458218c9245e9d7c7def5c57efe51063a8f9fcd",
+  "tree": "a9446d74c225d85989becdd758ab03cf9d1478f6",
+  "command": "python construction/r6-acceptance/scenario.py <candidate>",
+  "environment": "Windows native",
+  "exit_code": 0,
+  "observed": {
+    "http_attachment_request": 1,
+    "image_received": true,
+    "waited_for": "t-2",
+    "failed_status": "failed",
+    "switch": "fake-codex -> fake-claude",
+    "handoff": true,
+    "restarted_while_inflight": "t-3",
+    "visible_turns": 3,
+    "final_replies": 1,
+    "file": "turns/t-3/out/result.txt",
+    "sha256": "e4747db36186cd07ab941c846744138666a1a5ac360cfb1be82c1a69b4a95fa0"
+  },
+  "driver_sha256": "5f0318d8240eb9498196486c7220c94226d3c378dc017ac8ff8f5fc2bede2c56"
+}

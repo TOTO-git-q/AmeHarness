@@ -1,0 +1,9 @@
+{
+  "tree": "a9446d74c225d85989becdd758ab03cf9d1478f6",
+  "source_sha256": "0306ac08ac6c8382619ca184001b9e491d75ea00f9701b72ec951d7d7c38c0d8",
+  "host": "linux",
+  "command": "python construction/r6_rehearsal.py --old <8145c9e> --new <candidate>",
+  "exit_code": 0,
+  "raw_sha256": "66c7ad2ee6da009bec21c0b3d9e64474496dc225a489da5faed9219de9346620",
+  "output": "[\n  {\n    \"phase\": \"original\",\n    \"turn\": \"t-1\",\n    \"http_turns\": 1,\n    \"replies\": [\n      \"reply-original\"\n    ]\n  },\n  {\n    \"phase\": \"candidate\",\n    \"turn\": \"t-2\",\n    \"http_turns\": 2,\n    \"replies\": [\n      \"reply-original\",\n      \"reply-candidate\"\n    ]\n  },\n  {\n    \"phase\": \"rollback\",\n    \"turn\": \"t-3\",\n    \"http_turns\": 3,\n    \"replies\": [\n      \"reply-original\",\n      \"reply-candidate\",\n      \"reply-rollback\"\n    ]\n  }\n]\n"
+}

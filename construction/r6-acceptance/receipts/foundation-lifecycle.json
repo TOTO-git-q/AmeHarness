@@ -1,0 +1,37 @@
+{
+  "job_id": "foundation-lifecycle",
+  "packet_id": "b037314d8854d71600fcf82da01084ceb682120ef9fd3b01b97b1117b053e3a1",
+  "result": "结算恢复、停止、可见状态和接力 — coordinator verified original logs.",
+  "limitations": [
+    "本文件由主控程序据平台原始结果生成；历史工人本人回报另存于 r6-team.json。集成测试使用受控执行器；实际厂商能力属于 P2。"
+  ],
+  "checks": {
+    "windows-tests": {
+      "environment": "windows",
+      "observed": "311 passed in 579.51s (0:09:39)",
+      "outcome": "pass",
+      "command": "python -m pytest tests -q -p no:cacheprovider",
+      "exit_code": 0,
+      "file": "checks/windows-tests.json",
+      "sha256": "60ceeae95976569be53a42ab993329718d4936652e2f104c7d32799181eecdfb"
+    },
+    "linux-tests": {
+      "environment": "linux",
+      "observed": "304 passed, 7 skipped in 243.12s (0:04:03)",
+      "outcome": "pass",
+      "command": "python -m pytest tests -q -p no:cacheprovider",
+      "exit_code": 0,
+      "file": "checks/linux-tests.json",
+      "sha256": "f1b9969be4100c2fbc01d2022fe0ebd1d0b911b03ef75d2fe37f688f5ed5a748"
+    },
+    "desktop": {
+      "environment": "windows-desktop",
+      "observed": "55 named checks passed",
+      "outcome": "pass",
+      "command": "electron . -- --selftest",
+      "exit_code": 0,
+      "file": "checks/desktop.json",
+      "sha256": "dd2bdc497b51aba8d3224cfbc86d5771b7690bc75a23501e53b6f9d164db0ebc"
+    }
+  }
+}
