@@ -369,7 +369,7 @@ def delete_session(sid, confirm):
         for table in ("settle_effects", "deliveries", "wakes", "inbox_requests", "workspace_locks", "workspace_waiters",
                       "step_files", "steps", "file_manifest", "continuations", "gate_evidence", "projects",
                       "heartbeat_log", "meta_guards", "turn_tokens", "approvals", "browser_bindings", "subtasks",
-                      "subtask_events", "subtask_conflicts", "turn_live_events"):
+                      "subtask_events", "subtask_conflicts", "turn_live_events", "turn_api_calls"):
             db.execute(f"DELETE FROM {table} WHERE session_id=?", (sid,))
         db.execute("DELETE FROM sessions WHERE id=?", (sid,))
     if directory.exists():
@@ -496,6 +496,34 @@ def fork_seat(sid, seat, body):
     return get_seat(sid, row["id"])
 
 
+def seal_golden_seat(sid, seat) -> dict:
+    """Pin the idle seat's current lease for a later fork."""
+    with store.write_transaction(hub()) as db:
+        session = _session(db, sid, active=True)
+        row = _seat(db, sid, seat)
+        if row["running_turn"] or db.execute(
+                f"SELECT 1 FROM turns WHERE session_id=? AND seat_id=? AND status IN ({INFLIGHT_SQL})",
+                (sid, seat, *INFLIGHT)).fetchone():
+            raise BoardError("seat is busy", 409)
+        lease = row.get("lease") or {}
+        handle = lease.get("handle")
+        if not isinstance(handle, str) or not handle.strip():
+            raise BoardError("seat has no valid lease handle", 409)
+        last = store._select_one(db, """
+            SELECT model, cwd, extra_json FROM turns WHERE session_id=? AND seat_id=? AND harness=?
+            AND json_extract(lease_after_json, '$.handle')=? ORDER BY turn_num DESC LIMIT 1
+            """, sid, seat, lease.get("harness") or row["harness"], handle) or {}
+        cwd = lease.get("cwd") or last.get("cwd") or row["worktree_dir"] or row["cwd"] or session["cwd"]
+        golden = {"handle": handle, "cursor": lease.get("cursor"), "harness": lease.get("harness") or row["harness"],
+                  "model": lease.get("model", last.get("model", row["model"])), "cwd": cwd,
+                  "git_head": workspace.git_state_capsule(cwd).get("head_commit"), "sealed_at": now_iso(),
+                  "prefix_hash": lease.get("prefix_hash") or last.get("prefix_hash")}
+        extra = _set_extra(db, "seats", "session_id=? AND id=?", (sid, seat), {"golden_lease": golden})
+        _update(db, "seats", {"extra_json": extra}, "session_id=? AND id=?", sid, seat)
+        store._defer_projection(db, hub(), sid)
+    return golden
+
+
 def patch_seat(sid, seat, body):
     with store.write_transaction(hub()) as db:
         sess, old = _session(db, sid, active=True), _seat(db, sid, seat)
@@ -571,14 +599,44 @@ def worktree_merge(sid, seat):
         return worktrees.merge(hub(), sid, get_seat(sid, seat), session["cwd"])
 
 
-def _seat_view(seat, definitions):
+def _seat_view(seat, definitions, first_call=None):
     lease = seat.get("lease") or {}
     last = lease.get("touched") or lease.get("born")
     idle = max(0, time.time() - datetime.fromisoformat(last).timestamp()) if last else None
     ad = definitions.get(seat["harness"], {})
-    ttl = ad.get("cache_ttl_sec") or 0
-    cache = "none" if not lease.get("handle") else "hot" if idle is not None and idle < ttl else "cold"
-    return {**seat, "worktree": bool(seat["worktree_enabled"]), "cache": cache, "idle_sec": idle}
+    ttl = ad.get("cache_ttl_sec")
+    if not lease.get("handle"):
+        cache = "none"
+    elif ttl is None:
+        cache = "unknown"
+    else:
+        cache = "hot" if idle is not None and idle < ttl else "cold"
+    observed = lease.get("ctx_window") or (first_call or {}).get("ctx_window")
+    effective_window = getattr(adapters, "effective_ctx_window", None)
+    window = (effective_window(ad, lease.get("model") or seat.get("model"), observed)
+              if effective_window else observed or ad.get("ctx_window"))
+    view = {**seat, "worktree": bool(seat["worktree_enabled"]), "cache": cache, "idle_sec": idle,
+            "touched_estimated": lease.get("touched") is None, "ctx_window": window}
+    if first_call is not None:
+        view["first_call_cache"] = first_call
+    return view
+
+
+def _first_call_caches(db, sid, turn_ids):
+    if not turn_ids:
+        return {}
+    params = ",".join("?" for _ in turn_ids)
+    calls = store._select_all(db, f"""
+        SELECT turn_id, response_id, call_index, idle_since_prev_sec, input_tokens, cache_read_tokens,
+               cache_write_5m_tokens, cache_write_1h_tokens, ctx_window, ts
+        FROM turn_api_calls WHERE session_id=? AND turn_id IN ({params})
+        AND (is_first_call=1 OR (is_first_call IS NULL AND call_index IN (0, 1)))
+        ORDER BY is_first_call DESC, call_index, id
+        """, sid, *turn_ids)
+    summaries = {}
+    for call in calls:
+        summaries.setdefault(call["turn_id"], call)
+    return summaries
 
 
 def get_state(sid):
@@ -587,8 +645,14 @@ def get_state(sid):
     with store._read_snapshot(hub()) as db:
         value = store.get_state(hub(), sid, conn=db)
         value["session"]["wakes"] = list_wakes(sid, conn=db)
+        first_calls = _first_call_caches(db, sid, [turn["id"] for turn in value["turns"]])
+    by_seat = {}
+    for turn in value["turns"]:
+        if summary := first_calls.get(turn["id"]):
+            turn["first_call_cache"] = summary
+            by_seat[turn["seat_id"]] = summary
     definitions = adapters.load_adapters(hub())
-    value["seats"] = [_seat_view(seat, definitions) for seat in value["seats"]]
+    value["seats"] = [_seat_view(seat, definitions, by_seat.get(seat["id"])) for seat in value["seats"]]
     value["transitions"]["propose"] = {"accept": {"from": ["open"], "to": "done"},
                                        "dismiss": {"from": ["open"], "to": "dismissed"}}
     value["lenses_rev"] = lenses_scan(sid)[0]
@@ -611,7 +675,11 @@ def list_turns(sid):
 
 
 def get_turn(sid, tid):
-    return store.get_turn(hub(), sid, tid)
+    with store._read_snapshot(hub()) as db:
+        turn = store.get_turn(hub(), sid, tid, conn=db)
+        if summary := _first_call_caches(db, sid, [tid]).get(tid):
+            turn["first_call_cache"] = summary
+    return turn
 
 
 def turn_live(sid, tid, after=0):

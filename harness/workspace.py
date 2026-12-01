@@ -7,6 +7,8 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import subprocess
+import time
 
 from . import config, store
 from .contracts import BoardError, now_iso
@@ -42,6 +44,54 @@ def _under_key(path, base):
 
 def under(path, base):
     return _under_key(ws_key(path), ws_key(base))
+
+
+def git_state_capsule(cwd) -> dict:
+    """Summarize a Git worktree without refreshing its index or running diff drivers."""
+    if not cwd:
+        return {"is_git": False}
+    deadline = time.monotonic() + 2
+
+    def git(*args):
+        result = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", os.fspath(cwd), *args],
+                                stdin=subprocess.DEVNULL, capture_output=True, check=True,
+                                timeout=max(.001, deadline - time.monotonic()))
+        return result.stdout.decode("utf-8", errors="replace")
+
+    try:
+        status = git("status", "--porcelain=v2", "--branch", "-z", "--no-renames", "--untracked-files=all")
+    except (OSError, subprocess.SubprocessError):
+        return {"is_git": False}
+
+    head = branch = None
+    staged, unstaged, untracked = [], [], []
+    for entry in status.split("\0"):
+        if entry.startswith("# branch.oid "):
+            value = entry.removeprefix("# branch.oid ")
+            head = value if value != "(initial)" else None
+        elif entry.startswith("# branch.head "):
+            value = entry.removeprefix("# branch.head ")
+            branch = value if value != "(detached)" else None
+        elif entry.startswith("? "):
+            untracked.append(entry[2:])
+        elif entry.startswith(("1 ", "u ")):
+            fields = entry.split(" ", 8 if entry[0] == "1" else 10)
+            index, worktree = fields[1]
+            if index != ".":
+                staged.append(fields[-1])
+            if worktree != ".":
+                unstaged.append(fields[-1])
+
+    stats = []
+    for files, options in ((staged, ("--cached",)), (unstaged, ())):
+        if files:
+            try:
+                stats.append(git("diff", "--stat", "--no-ext-diff", "--no-textconv", *options).strip())
+            except (OSError, subprocess.SubprocessError):
+                continue
+    return {"is_git": True, "head_commit": head, "branch": branch, "dirty": bool(staged or unstaged or untracked),
+            "staged_files": staged, "unstaged_files": unstaged, "untracked_files": untracked,
+            "diff_stat": "\n".join(filter(None, stats))[:4000]}
 
 
 def process_create_time(pid):

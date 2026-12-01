@@ -18,7 +18,7 @@ import pytest
 
 import hub_server
 from harness import browser, config, engine, facade, store, worktrees
-from harness.contracts import BoardError, HUMAN
+from harness.contracts import BoardError, HUMAN, now_iso
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -191,6 +191,74 @@ def attached_worktree(board):
     seat = cli("seat", "worker", "--worktree", "-s", "git")["seat"]
     path = Path(worktrees.prepare(root, "git", seat, tree))
     return root, tree, path, git
+
+
+def test_seal_golden_seat_persists_worktree_lease(attached_worktree):
+    root, tree, path, git = attached_worktree
+    with pytest.raises(BoardError, match="no valid lease handle"):
+        facade.seal_golden_seat("git", "worker")
+
+    lease = {"handle": "native-thread", "harness": "test", "cursor": 12, "prefix_hash": "a" * 64}
+    with store.write_transaction(root) as db:
+        db.execute("UPDATE seats SET lease_json=?, model='sealed-model' WHERE session_id='git' AND id='worker'",
+                   (store.dumps(lease),))
+    snapshot = facade.seal_golden_seat("git", "worker")
+    assert snapshot == {**lease, "cwd": str(path), "git_head": git("rev-parse", "HEAD", cwd=path),
+                        "model": "sealed-model", "sealed_at": snapshot["sealed_at"]}
+    assert snapshot["sealed_at"]
+    stored = facade.get_seat("git", "worker")
+    assert stored["golden_lease"] == snapshot and stored["lease"] == lease
+    assert Path(stored["worktree_repo"]) == tree
+    assert facade.release("git", "worker")["golden_lease"] == snapshot
+
+    turn = store.admit_turn(root, "git", "worker")["turn"]
+    with pytest.raises(BoardError, match="seat is busy"):
+        facade.seal_golden_seat("git", "worker")
+    with store.write_transaction(root) as db:
+        db.execute("UPDATE turns SET status='done' WHERE session_id='git' AND id=?", (turn["id"],))
+        db.execute("UPDATE seats SET running_turn=NULL WHERE session_id='git' AND id='worker'")
+    facade.archive_session("git")
+    with pytest.raises(BoardError, match="session archived"):
+        facade.seal_golden_seat("git", "worker")
+
+
+def test_facade_exposes_unknown_cache_and_observed_first_call(board):
+    root, tree = board
+    definitions = json.loads((root / "adapters.json").read_text(encoding="utf-8"))
+    definitions["test"].update(cache_ttl_sec=None, ctx_window=4096)
+    (root / "adapters.json").write_text(json.dumps(definitions), encoding="utf-8")
+    facade.create_session(cwd=tree, sid="telemetry")
+    store.add_seat(root, "telemetry", "worker", "test", lease={"handle": "cache-handle", "born": now_iso()})
+
+    def seat_view():
+        return next(row for row in facade.get_state("telemetry")["seats"] if row["id"] == "worker")
+
+    view = seat_view()
+    assert view["cache"] == "unknown" and view["touched_estimated"] is True
+    assert view["idle_sec"] >= 0 and view["ctx_window"] == 4096
+    assert "first_call_cache" not in view
+
+    turn = store.admit_turn(root, "telemetry", "worker")["turn"]
+    assert "first_call_cache" not in facade.get_turn("telemetry", turn["id"])
+    store.record_api_call(root, "telemetry", turn["id"], "worker",
+                          {"response_id": "call-2", "call_index": 2, "is_first_call": False, "cache_read_tokens": 1000})
+    first = store.record_api_call(root, "telemetry", turn["id"], "worker", {
+        "response_id": "call-1", "call_index": 1, "is_first_call": True, "idle_since_prev_sec": 12.5,
+        "input_tokens": 120, "cache_read_tokens": 80, "cache_write_5m_tokens": 10, "ctx_window": 8192})
+    state = facade.get_state("telemetry")
+    summary = facade.get_turn("telemetry", turn["id"])["first_call_cache"]
+    assert {field: summary[field] for field in ("turn_id", "response_id", "input_tokens", "cache_read_tokens",
+                                               "cache_write_5m_tokens", "idle_since_prev_sec")} == {
+               field: first[field] for field in ("turn_id", "response_id", "input_tokens", "cache_read_tokens",
+                                                  "cache_write_5m_tokens", "idle_since_prev_sec")}
+    assert state["turns"][0]["first_call_cache"] == seat_view()["first_call_cache"] == summary
+    assert seat_view()["ctx_window"] == 8192
+
+    with store.write_transaction(root) as db:
+        db.execute("UPDATE seats SET lease_json=? WHERE session_id='telemetry' AND id='worker'",
+                   (store.dumps({"handle": "cache-handle", "touched": now_iso(), "ctx_window": 16384}),))
+    view = seat_view()
+    assert view["cache"] == "unknown" and view["touched_estimated"] is False and view["ctx_window"] == 16384
 
 
 def test_seat_delete_retains_dirty_worktree_and_failed_cleanup(attached_worktree, monkeypatch):

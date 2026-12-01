@@ -508,6 +508,29 @@ ALTER TABLE gate_evidence ADD COLUMN verified_execution INTEGER NOT NULL DEFAULT
 ALTER TABLE gate_evidence ADD COLUMN checkpoint_version INTEGER;
 ALTER TABLE gate_evidence ADD COLUMN stale INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE gate_evidence ADD COLUMN turn_id TEXT;
+"""), (3, """
+CREATE TABLE IF NOT EXISTS turn_api_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT,
+    turn_id TEXT,
+    seat_id TEXT,
+    provider TEXT,
+    model TEXT,
+    response_id TEXT,
+    call_index INTEGER,
+    is_first_call INTEGER,
+    idle_since_prev_sec REAL,
+    input_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_5m_tokens INTEGER,
+    cache_write_1h_tokens INTEGER,
+    output_tokens INTEGER,
+    ctx_tokens INTEGER,
+    ctx_window INTEGER,
+    compacted INTEGER DEFAULT 0,
+    ts TEXT,
+    UNIQUE(session_id, turn_id, response_id)
+);
 """))
 
 
@@ -1311,6 +1334,43 @@ def get_turn(hub_dir, session_id, turn_id, *, conn=None):
         if row is None:
             raise BoardError("turn not found", 404)
         return _turn_view(row)
+
+
+_API_CALL_FIELDS = (
+    "provider", "model", "response_id", "call_index", "is_first_call", "idle_since_prev_sec",
+    "input_tokens", "cache_read_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens",
+    "output_tokens", "ctx_tokens", "ctx_window", "compacted", "ts",
+)
+
+
+def record_api_call(hub_dir, session_id, turn_id, seat_id, record, *, conn=None) -> dict:
+    """Upsert a request by response ID, or by its turn-local index for ID-less providers."""
+    values = {key: record[key] for key in _API_CALL_FIELDS if key in record}
+    changes = {"seat_id": seat_id, **values}
+    values = {"session_id": session_id, "turn_id": turn_id, **changes}
+    values.setdefault("ts", now_iso())
+    conflict = "session_id, turn_id, response_id"
+    with write_transaction(hub_dir, conn=conn) as db:
+        if values.get("response_id") is None:
+            # SQLite's UNIQUE constraint allows multiple NULL IDs. Match inside the write transaction.
+            prior = db.execute("SELECT id FROM turn_api_calls WHERE session_id=? AND turn_id=? "
+                               "AND response_id IS NULL AND call_index IS ?",
+                               (session_id, turn_id, values.get("call_index"))).fetchone()
+            values["id"] = prior[0] if prior else None
+            conflict = "id"
+        columns = ", ".join(values)
+        placeholders = ", ".join("?" for _ in values)
+        updates = ", ".join(f"{key}=excluded.{key}" for key in changes)
+        return _select_one(db, f"INSERT INTO turn_api_calls ({columns}) VALUES ({placeholders}) "
+                           f"ON CONFLICT ({conflict}) DO UPDATE SET {updates} RETURNING *", *values.values())
+
+
+def list_api_calls(hub_dir, session_id, *, turn_id=None, conn=None) -> list[dict]:
+    with _read_snapshot(hub_dir, conn) as db:
+        if turn_id is None:
+            return _select_all(db, "SELECT * FROM turn_api_calls WHERE session_id=? ORDER BY id", session_id)
+        return _select_all(db, "SELECT * FROM turn_api_calls WHERE session_id=? AND turn_id=? "
+                           "ORDER BY call_index IS NULL, call_index, id", session_id, turn_id)
 
 
 def topology(hub_dir=None, session_id=None, *, conn=None):
