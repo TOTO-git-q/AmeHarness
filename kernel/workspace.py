@@ -20,30 +20,87 @@ def _same(a, b) -> bool:
     return bool(a and b) and a.get('session') == b.get('session') and a.get('turn') == b.get('turn')
 
 
-def ws_try(key, me: dict):
-    """(True, None) when `me` holds the lock now; else (False, whom it waits on).  Dead holders/waiters drop out."""
-    f = _ws_file(key)
-    with file_lock(_ws_dir() / '.guard.lock'):
-        doc = read_json(f, {}) or {}
+def workspace_dirs(cwd, seat):
+    return list(dict.fromkeys(norm_path(p) for p in [cwd, *(seat.get('add_dirs') or [])] if p))
+
+
+def workspace_lock_scope(cwd, dirs=()):
+    # The primary checkout shares Git metadata even when a turn starts in a subdirectory.
+    primary = [_workspace_key(cwd)] if cwd else []
+    return sorted(set(primary + [ws_key(p) for p in dirs]))
+
+
+def _ws_scope(doc, row):
+    if row.get('scope'):
+        return row['scope']
+    cwd = row.get('cwd') or doc.get('cwd')
+    return [_workspace_key(cwd)] if cwd else []  # saved legacy locks
+
+
+def _ws_overlap(a, b):
+    return any(under_norm(left, right) or under_norm(right, left) for left in a for right in b)
+
+
+def _ws_live(row):
+    return bool(row and pid_alive(row.get('pid'), row.get('pid_ctime')))
+
+
+def _ws_docs():
+    return {p: read_json(p, {}) or {} for p in _ws_all()}
+
+
+def _ws_blocker(docs, scope, identity=None):
+    for doc in docs.values():
         holder = doc.get('holder')
-        if holder and not pid_alive(holder.get('pid'), holder.get('pid_ctime')):
+        if (_ws_live(holder) and (identity is None or _same(holder, identity))
+                and _ws_overlap(scope, _ws_scope(doc, holder))):
+            return holder
+    return None
+
+
+def ws_holder(scope, identity):
+    if not _ws_dir().is_dir():
+        return None
+    with file_lock(_ws_dir() / '.guard.lock'):
+        return _ws_blocker(_ws_docs(), scope, identity)
+
+
+def _ws_queue_order(w):
+    return w.get('queued_ns', 0), w.get('session') or '', w.get('turn') or ''
+
+
+def workspace_waiting_on(row):
+    return {k: v for k, v in row.items() if k not in ('scope', 'queued_ns')}
+
+
+def ws_try(key, me: dict, scope=None):
+    """Acquire every overlapping write scope together, or queue without holding any of them."""
+    f = _ws_file(key)
+    scope = scope or [key]
+    with file_lock(_ws_dir() / '.guard.lock'):
+        docs = _ws_docs()
+        doc = docs.get(f) or {}
+        holder = doc.get('holder')
+        if not _ws_live(holder):
             holder = None
         if _same(holder, me):
             return True, None
-        waiters, placed = [], False
-        for w in doc.get('waiters') or []:
-            if _same(w, me):
-                waiters.append(me)
-                placed = True
-            elif pid_alive(w.get('pid'), w.get('pid_ctime')):
-                waiters.append(w)
-        if not placed:
-            waiters.append(me)
-        if holder is None and _same(waiters[0], me):
-            write_json_atomic(f, {'cwd': me.get('cwd'), 'holder': me, 'waiters': waiters[1:]})
+        waiters = [w for w in doc.get('waiters') or [] if _ws_live(w)]
+        prior = next((w for w in waiters if _same(w, me)), None)
+        queued_ns = prior.get('queued_ns', 0) if prior else time.time_ns()
+        me = {**me, 'scope': scope, 'queued_ns': queued_ns}
+        waiters = [w for w in waiters if not _same(w, me)]
+        blocker = holder or _ws_blocker(docs, scope)
+        if blocker is None:
+            earlier = (w for other in docs.values() for w in other.get('waiters') or []
+                       if not _same(w, me) and _ws_queue_order(w) < _ws_queue_order(me)
+                       and _ws_live(w) and _ws_overlap(scope, _ws_scope(other, w)))
+            blocker = min(earlier, key=_ws_queue_order, default=None)
+        if blocker is None:
+            write_json_atomic(f, {'cwd': me.get('cwd'), 'holder': me, 'waiters': waiters})
             return True, None
-        write_json_atomic(f, {'cwd': me.get('cwd'), 'holder': holder, 'waiters': waiters})
-        return False, holder or waiters[0]
+        write_json_atomic(f, {'cwd': me.get('cwd'), 'holder': holder, 'waiters': [*waiters, me]})
+        return False, blocker
 
 
 def _ws_edit(pred_files, fn) -> None:
@@ -92,23 +149,28 @@ def ws_release_session(sid) -> None:
     _ws_edit(_ws_all, fn)
 
 
-def wait_ws_lock(sid, td: Path, tid, seat_id, cwd, live):
-    """Block (polling) until this turn holds the write lock of `cwd`.  While waiting the turn is 'queued' with
+def wait_ws_lock(sid, td: Path, tid, seat_id, cwd, live, dirs=()):
+    """Block (polling) until this turn holds all its write scopes.  While waiting the turn is 'queued' with
     waiting_on; a stop request cancels.  Returns the lock key, or None when stopped."""
     key = _workspace_key(cwd)
+    scope = workspace_lock_scope(cwd, dirs)
     me = {'session': sid, 'turn': tid, 'seat': seat_id, 'pid': os.getpid(),
           'pid_ctime': process_create_time(os.getpid()), 'cwd': norm_path(cwd), 'ts': now_iso()}
     poll = float(dflt('turn', 'lock_poll_sec', 0.5))
     waiting = None
     while not (td / 'stop').exists():
-        ok, other = ws_try(key, me)
+        ok, other = ws_try(key, me, scope)
         if ok:
             if waiting is not None:
                 update_turn(td, status='running', waiting_on=None)
                 save_state(sid)
             return key
-        w = {'cwd': norm_path(cwd), 'session': (other or {}).get('session'), 'turn': (other or {}).get('turn'),
-             'seat': (other or {}).get('seat')}
+        blocked = _ws_scope({}, other)
+        waiting_dir = cwd
+        if not _ws_overlap([key], blocked):
+            waiting_dir = next((p for p in dirs if _ws_overlap([ws_key(p)], blocked)), cwd)
+        w = {'cwd': norm_path(waiting_dir), 'session': other.get('session'), 'turn': other.get('turn'),
+             'seat': other.get('seat')}
         if w != waiting:
             update_turn(td, status='queued', waiting_on=w)
             if waiting is None:
@@ -269,6 +331,12 @@ def worktree_merge(sid, seat_id, message=None) -> dict:
             repo = seat.get('worktree_repo') or git_toplevel(seat.get('cwd'))
             if not repo or not os.path.isdir(repo) or path_key(repo) == path_key(wt):
                 raise BoardError('worktree_unavailable', 409)
+            key = ws_key(repo)
+            me = {'session': sid, 'turn': merge_id, 'seat': seat_id, 'pid': os.getpid(),
+                  'pid_ctime': process_create_time(os.getpid()), 'cwd': norm_path(repo), 'ts': now_iso()}
+            ok, other = ws_try(key, me, workspace_lock_scope(repo, [wt]))
+            if not ok:
+                raise BoardError('main repo is busy', 409, waiting_on=workspace_waiting_on(other))
             base = seat.get('last_merged_tree') or _worktree_base(seat, wt, repo)
             tree = _worktree_tree(wt)
             patch = _worktree_diff(wt, base, tree, '--binary')
@@ -276,12 +344,6 @@ def worktree_merge(sid, seat_id, message=None) -> dict:
                 return {'merged': False, 'reason': 'no changes', 'files_changed': 0, 'diff_stat': ''}
             stat = _worktree_diff(wt, base, tree, '--stat').decode('utf-8', 'replace').strip()
             paths = _worktree_diff(wt, base, tree, '--name-only', '-z')
-            key = ws_key(repo)
-            me = {'session': sid, 'turn': merge_id, 'seat': seat_id, 'pid': os.getpid(),
-                  'pid_ctime': process_create_time(os.getpid()), 'cwd': norm_path(repo), 'ts': now_iso()}
-            ok, other = ws_try(key, me)
-            if not ok:
-                raise BoardError('main repo is busy', 409, waiting_on=other)
             apply = ['apply', '--whitespace=nowarn']
             try:
                 _worktree_git([*apply, '--check', '-'], repo, input=patch)
@@ -294,7 +356,7 @@ def worktree_merge(sid, seat_id, message=None) -> dict:
         save_state(sid)
         return {'merged': True, 'files_changed': paths.count(b'\0'), 'diff_stat': stat}
     finally:
-        if key:
+        if key is not None:
             ws_release(key, sid, merge_id)
 
 

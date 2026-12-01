@@ -181,7 +181,8 @@ export function initStage(root, store, ui) {
   qIn.addEventListener('input', () => { R.q = qIn.value.trim(); paintRail(); farSearch(); });
   qIn.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { qIn.value = ''; R.q = ''; paintRail(); } });
 
-  function fileRow({ t, a }, { dir = true } = {}) {
+  function fileRow({ t, a, raw }, { dir = true } = {}) {
+    const provenance = a?.provenance ?? raw?.provenance;
     const lens = candidates(lensList(), t)[0];
     const turns = store.state?.turns || [];
     const liveSeat = a?.live_turn ? (turns.find((x) => x.id === a.live_turn)?.seat || store.live.get(a.live_turn)?.seat) : null;
@@ -191,6 +192,7 @@ export function initStage(root, store, ui) {
       { dataset: { key: t.key, path: t.path || t.src || '' }, style: liveSeat ? { '--seat': seatColor(liveSeat) } : {} },
       lensIcon(lens, 16), h('span.af-name', t.name), dir && parent ? h('span.af-dir', parent) : null);
     tip(row, () => kv([['path', t.path || t.src], ['lens', lens ? lens.id : '—'], ['size', fmtBytes(t.size)], a?.last_step != null ? ['last_step', a.last_step] : null,
+      provenance === 'unknown' ? ['来源', '待核'] : null,
       ...(a?.seats || []).map((x) => [store.label(x.seat), x.steps ? `${x.steps} steps · last ${x.last_step}` : '—'])]), { delay: 500 });
     row.onclick = () => open(t, { step: null });
     return row;

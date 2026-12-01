@@ -99,21 +99,31 @@ def parse_receipt(text, schema):
     return (None, f'schema: {err}') if err else (obj, None)
 
 
-def turn_files(d: Path, tid, cwd) -> list:
-    """What this turn really changed, from the kernel's own snapshot steps (never from what the seat says)."""
-    seen = {}
+def _receipt_files(d: Path, tid, cwd):
+    confirmed, unknown = {}, {}
+    if tid is None:
+        return [], []
     for s in load_steps(d):
-        if s.get('turn') != tid:
+        if s.get('turn') == tid:
+            seen = confirmed
+        elif s.get('observed_turn') == tid and s.get('provenance') == 'unknown':
+            seen = unknown
+        else:
             continue
         for f in s.get('files') or []:
             p = norm_path(f.get('path') or '')
             rel = os.path.relpath(p, cwd).replace(os.sep, '/') if cwd and under(p, cwd) else p
             seen[rel] = f.get('change') or '?'
-    return [{'path': p, 'change': c} for p, c in sorted(seen.items())]
+    return tuple([{'path': p, 'change': c} for p, c in sorted(seen.items())] for seen in (confirmed, unknown))
 
 
-def reconcile_receipt(rec, changed, cwd, limits) -> dict:
-    """Hard limits (cut here, never left to the model), the file list from the kernel, artefacts that exist."""
+def turn_files(d: Path, tid, cwd) -> list:
+    """Read the confirmed changes in a turn, including historical records."""
+    return _receipt_files(d, tid, cwd)[0]
+
+
+def reconcile_receipt(rec, changed, cwd, limits, *, unattributed=()) -> dict:
+    """Limit model-supplied text and verify reported artifacts against the disk and change evidence."""
     lim = {'items': 20, 'item_chars': 160, 'blocker_chars': 200, 'cmd_chars': 200, 'metric_chars': 40, **(limits or {})}
     cut = []
 
@@ -139,13 +149,21 @@ def reconcile_receipt(rec, changed, cwd, limits) -> dict:
            'commands': [{'cmd': short(c.get('cmd', ''), lim['cmd_chars'], 'commands'), 'exit_code': c.get('exit_code')}
                         for c in few(rec.get('commands'), 'commands')],
            'blocker': short(rec.get('blocker') or '', lim['blocker_chars'], 'blocker') if status != 'done' else ''}
-    missing = []
+    missing, unverified = [], []
+    unknown = {ws_key(os.path.join(cwd or '', f['path'])) for f in unattributed}
     for a in few(rec.get('artifacts'), 'artifacts'):
         a = str(a)
-        p = a if os.path.isabs(a) or not cwd else os.path.join(cwd, a)
-        (out['artifacts'] if os.path.exists(p) else missing).append(a)
+        p = os.path.join(cwd or '', a)
+        if not os.path.exists(p):
+            missing.append(a)
+        elif ws_key(p) in unknown:
+            unverified.append(a)
+        else:
+            out['artifacts'].append(a)
     if missing:
         out['missing'] = missing
+    if unverified:
+        out['artifacts_unverified'] = unverified
     if cut:
         out['truncated'] = sorted(set(cut))
     return out
@@ -223,10 +241,14 @@ def receipt_close(d: Path, td: Path, t: dict, status, reply, cwd, rc=None, usage
             details['schema_fallback'] = True
         if schema is None:
             raise ValueError('receipt schema unavailable')
-        changed = details['files_changed'] = turn_files(d, t.get('id'), cwd)
+        changed, unknown = _receipt_files(d, t.get('id'), cwd)
+        details['files_changed'] = changed
+        if unknown:
+            details['files_unattributed'] = unknown
         rec, why = parse_receipt(reply, schema)
         if rec is not None:
-            rec = {**reconcile_receipt(rec, changed, cwd, pol.get('limits')), **details}
+            evidence = {'unattributed': unknown} if unknown else {}
+            rec = {**reconcile_receipt(rec, changed, cwd, pol.get('limits'), **evidence), **details}
             return '```json\n' + json.dumps(rec, ensure_ascii=False, indent=1) + '\n```', {**base, 'receipt': rec}
         # Fact lines can surface facts from prose. A rejected JSON object stays in the raw log.
         prose = reply if why == 'not_json' else ''

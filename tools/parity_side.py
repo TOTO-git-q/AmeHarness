@@ -25,13 +25,27 @@ UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 
 def wait_idle(B, sid):
+    def runner_running(turn):
+        pid = turn.get('runner_pid')
+        if not pid or pid == os.getpid():
+            return False
+        if sys.platform.startswith('linux'):
+            # An old kernel reports unreaped (Z) runners as alive. The harness is
+            # finished at that point; a zombie cannot produce any further output.
+            try:
+                status = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
+            except FileNotFoundError:
+                return False
+            if status == 'Z':
+                return False
+        return B.pid_alive(pid, turn.get('runner_ctime'))
+
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         turns = B.list_turns(B.sdir(sid), limit=10**6)
         if not any(
             turn.get('status') in B.BUSY
-            or (turn.get('runner_pid') and turn['runner_pid'] != os.getpid()
-                and B.pid_alive(turn['runner_pid'], turn.get('runner_ctime')))
+            or runner_running(turn)
             for turn in turns
         ):
             return

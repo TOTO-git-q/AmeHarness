@@ -158,10 +158,15 @@ def scan_baseline(sid, roots=None, label='baseline', inline='sync'):
                 if path not in found:
                     found[path] = [size, mtime, None]
         with file_lock(d / '.probe.lock'):
-            old = (read_json(d / 'probe.json', {}) or {}).get('files') or {}
+            doc = read_json(d / 'probe.json', {}) or {}
+            old = doc.get('files') or {}
             new = {p: r for p, r in old.items() if not any(under_norm(p, x) for x in scan_roots)}
+            hashes = {p: digest for p, digest in (doc.get('hashes') or {}).items() if p in new}
             new.update(found)
-            write_json_atomic(d / 'probe.json', {'ts': now_iso(), 'files': new})
+            manifest = {'ts': now_iso(), 'files': new}
+            if hashes:
+                manifest['hashes'] = hashes
+            write_json_atomic(d / 'probe.json', manifest)
             files = [{'path': p, 'change': 'A', 'sha': None, 'size': r[0], 'mtime_ns': r[1], 'stored': False}
                      for p, r in sorted(found.items())]
             steps = read_jsonl(d / 'steps.jsonl')
@@ -284,11 +289,65 @@ def _reserved_scopes(d: Path, skip_turn=None) -> list:
     return out
 
 
-def probe(sid, cause='manual', label='', turn=None, seat=None, force=False, own=None):
-    """Diff the file manifest of session roots (+ turn out/ dirs) against the last probe; store changed content
-    (<= probe.max_file_bytes); append a step if anything changed (or force).  Returns that step or None.
-    own (turn probes): only changes under these paths are the turn's; the rest go to a separate step with
-    cause 'external'.  Changes under another running turn's scope are left for that turn's own probe."""
+def _file_snapshot(path, keep=None):
+    """Hash a stable regular file, retaining bytes only when they fit the storage policy."""
+    try:
+        if not os.path.isfile(path):
+            return None
+        with open(path, 'rb') as file:
+            before = os.fstat(file.fileno())
+            if not _stat.S_ISREG(before.st_mode):
+                return None
+            digest = hashlib.sha256()
+            data = bytearray() if keep is not None and (not keep or before.st_size <= keep) else None
+            for chunk in iter(lambda: file.read(1 << 20), b''):
+                digest.update(chunk)
+                if data is not None:
+                    data.extend(chunk)
+                    if keep and len(data) > keep:
+                        data = None
+            after = os.fstat(file.fileno())
+        current = os.stat(path)
+    except OSError:
+        return None
+    def identity(st):
+        return st.st_ino, st.st_dev, st.st_size, st.st_mtime_ns
+
+    # On Windows, fstat and stat expose different ctime meanings.
+    if (identity(before) != identity(after) or before.st_ctime_ns != after.st_ctime_ns
+            or identity(after) != identity(current)):
+        return None
+    return after, digest.hexdigest(), data
+
+
+def _within_scope(path, roots):
+    return any(under_norm(path, root) and under(path, root) for root in roots)
+
+
+def turn_file_evidence(path, cwd, scope, kind=None):
+    """A specific adapter file event corroborated with the bytes seen at that event."""
+    if not path:
+        return None
+    path = norm_path(os.path.join(cwd, path))
+    if not _within_scope(path, scope):
+        return None
+    if kind in ('delete', 'deleted') and not os.path.lexists(path):
+        return ws_key(path), None
+    version = _file_snapshot(path)
+    return (ws_key(path), version[1]) if version else None
+
+
+def matches_file_evidence(path, change, digest=None):
+    if change['change'] == 'D':
+        return not os.path.lexists(path)
+    expected = change.get('sha') or digest
+    current = _file_snapshot(path) if expected else None
+    return bool(current and current[1] == expected)
+
+
+def probe(sid, cause='manual', label='', turn=None, seat=None, force=False, own=None, *,
+          evidence=None, watch=(), exact=()):
+    """Record observed changes, attaching a seat only to private output or matching file-event evidence."""
     d = sdir(sid)
     sess = load_session(sid)
     if baseline_running(sess):
@@ -297,83 +356,125 @@ def probe(sid, cause='manual', label='', turn=None, seat=None, force=False, own=
     max_bytes = int(cfg.get('max_file_bytes') or 0)
     scan_roots = [norm_path(r) for r in sess.get('roots') or []]
     scan_roots += [norm_path(p) for p in sorted((d / 'turns').glob('t-*/out'))]
-    reserved = _reserved_scopes(d, turn)
+    scan_roots += [*watch, *(own or [])]
+    scan_roots = list(dict.fromkeys(scan_roots))
+    exact = [*exact, *(own or ())] if cause == 'turn_end' else exact
+    evidence = evidence or {}
+    private_out = norm_path(d / 'turns' / turn / 'out') if turn else None
     with file_lock(d / '.probe.lock'):
-        old = (read_json(d / 'probe.json', {}) or {}).get('files') or {}
-        new, changes = {}, []
-        for path, rec in old.items():  # keep records of roots not scanned this time
-            if not any(under_norm(path, r) for r in scan_roots):
-                new[path] = rec
-        seen = set()
+        reserved = _reserved_scopes(d, turn)
+        doc = read_json(d / 'probe.json', {}) or {}
+        old = doc.get('files') or {}
+        old_hashes = doc.get('hashes') or {}
+        new = {p: r for p, r in old.items() if not any(under_norm(p, x) for x in scan_roots)}
+        hashes = {p: old_hashes[p] for p in new if p in old_hashes}
+        changes, seen = [], set()
         for root in scan_roots:
-            if not os.path.isdir(root):
-                continue
             for path, size, mtime in scan_stats(root, cfg.get('ignore'), skip_dirs=[hub()]):
                 if path in seen:
                     continue
                 seen.add(path)
-                o = old.get(path)
-                if o and o[0] == size and o[1] == mtime:
-                    new[path] = o
+                previous = old.get(path)
+                same_stats = bool(previous and previous[:2] == [size, mtime])
+                verify = any(under_norm(path, r) for r in exact)
+                key = ws_key(path) if evidence and _within_scope(path, own or ()) else None
+                verify = verify or key in evidence
+                if same_stats and not verify:
+                    new[path] = previous
+                    if path in old_hashes:
+                        hashes[path] = old_hashes[path]
                     continue
-                try:
-                    stt = os.stat(path)
-                except OSError:
-                    continue
-                data, sha = None, None
-                if not max_bytes or stt.st_size <= max_bytes:
-                    try:
-                        with open(path, 'rb') as f:
-                            data = f.read()
-                    except OSError:
+                sha, digest = None, None
+                if verify or not max_bytes or size <= max_bytes:
+                    observed = _file_snapshot(path, max_bytes)
+                    if not observed:
+                        if previous:
+                            new[path] = previous
+                            if path in old_hashes:
+                                hashes[path] = old_hashes[path]
                         continue
-                    sha = store_blob(d, data)
-                new[path] = [stt.st_size, stt.st_mtime_ns, sha]
-                if o and sha is not None and o[2] == sha:
-                    continue
-                rec = {'path': path, 'change': 'M' if o else 'A', 'sha': sha, 'size': stt.st_size}
+                    st, digest, data = observed
+                    size, mtime = st.st_size, st.st_mtime_ns
+                    old_digest = (previous[2] or old_hashes.get(path)) if previous else None
+                    if previous and (old_digest == digest or (not old_digest and previous[:2] == [size, mtime])):
+                        new[path] = [size, mtime, previous[2]]
+                        if not previous[2]:
+                            hashes[path] = digest
+                        continue
+                    if data is not None:
+                        sha = store_blob(d, data)
+                    else:
+                        hashes[path] = digest
+                new[path] = [size, mtime, sha]
+                rec = {'path': path, 'change': 'M' if previous else 'A', 'sha': sha, 'size': size}
                 if sha is None:
                     rec['stored'] = False
-                changes.append(rec)
+                changes.append((rec, digest))
         for path in old:
             if path not in new and path not in seen:
-                changes.append({'path': path, 'change': 'D', 'sha': None, 'size': 0})
-        mine, ext = [], []
-        for c in changes:
-            p = c['path']
-            if own is not None and any(under_norm(p, o) for o in own):
-                mine.append(c)
-            elif any(under_norm(p, r) for r in reserved):
-                if p in old:
-                    new[p] = old[p]
+                changes.append(({'path': path, 'change': 'D', 'sha': None, 'size': 0}, None))
+        mine, ext, unknown = [], [], []
+        for change, digest in changes:
+            path = change['path']
+            in_scope = _within_scope(path, own or ())
+            if private_out and in_scope and _within_scope(path, [private_out]):
+                mine.append(change)
+            elif any(under_norm(path, r) for r in reserved):
+                if path in old:
+                    new[path] = old[path]
                 else:
-                    new.pop(p, None)
+                    new.pop(path, None)
+                if path in old_hashes:
+                    hashes[path] = old_hashes[path]
+                else:
+                    hashes.pop(path, None)
+            elif in_scope:
+                key = ws_key(path)
+                # A missing digest is evidence only when the event and observed change were deletions.
+                if key in evidence and evidence[key] == digest and (digest is not None or change['change'] == 'D'):
+                    mine.append(change)
+                else:
+                    unknown.append(change)
             elif own is not None:
-                ext.append(c)
+                ext.append(change)
             else:
-                mine.append(c)
-        if new != old:  # a quiet probe writes nothing
-            write_json_atomic(d / 'probe.json', {'ts': now_iso(), 'files': new})
-        if not mine and not ext and not force:
+                mine.append(change)
+        if new != old or hashes != old_hashes:
+            manifest = {'ts': now_iso(), 'files': new}
+            if hashes:
+                manifest['hashes'] = hashes
+            write_json_atomic(d / 'probe.json', manifest)
+        if not mine and not ext and not unknown and not force:
             return None
         head = steps_head(d)
         n = 0 if head is None else head + 1
+
+        def append(files, step_cause, step_label, step_turn=None, step_seat=None, **extra):
+            step = {'n': n, 'ts': now_iso(), 'turn': step_turn, 'seat': step_seat, 'cause': step_cause,
+                    'label': step_label, 'files': sorted(files, key=lambda c: c['path']), **extra}
+            append_jsonl(d / 'steps.jsonl', step)
+            return step
+
         if ext:
-            append_jsonl(d / 'steps.jsonl', {'n': n, 'ts': now_iso(), 'turn': None, 'seat': None, 'cause': 'external',
-                                             'label': 'external', 'files': sorted(ext, key=lambda c: c['path'])})
+            append(ext, 'external', 'external', provenance='unknown')
+            n += 1
+        if unknown:
+            append(unknown, 'external', 'external', provenance='unknown', observed_turn=turn)
             n += 1
         if not mine and not force:
             return None
-        step = {'n': n, 'ts': now_iso(), 'turn': turn, 'seat': seat, 'cause': cause, 'label': label or '',
-                'files': sorted(mine, key=lambda c: c['path'])}
-        append_jsonl(d / 'steps.jsonl', step)
-    return step
+        source = {}
+        if turn and own is not None:
+            source['provenance'] = 'verified'
+        elif cause in ('manual', 'external'):
+            source['provenance'] = 'unknown'
+        return append(mine, cause, label or '', turn, seat, **source)
 
 
-def recover_prev_from_git(d: Path, git_before, turn_steps) -> int:
+def recover_prev_from_git(d: Path, git_before, turn_steps, expected=None) -> int:
     """For files a turn changed whose previous version was never stored (large / over budget at baseline), take that
     version from the pre-turn git tree (`git cat-file --filters`, so bytes match the working copy) and fill it in.
-    Only accepted when the size matches the recorded size.  Returns how many versions were recovered."""
+    Only accepted when the saved fingerprint matches the Git content.  Returns how many versions were recovered."""
     if not git_before or not turn_steps:
         return 0
     steps = load_steps(d)
@@ -395,7 +496,8 @@ def recover_prev_from_git(d: Path, git_before, turn_steps) -> int:
                 continue
             rel = os.path.relpath(path, top).replace('\\', '/')
             r = run_git(['cat-file', '--filters', f'{tree}:{rel}'], top)
-            if r.returncode == 0 and len(r.stdout) == int(prev[1].get('size') or -1):
+            if (r.returncode == 0 and expected and path in expected
+                    and hashlib.sha256(r.stdout).hexdigest() == expected[path]):
                 add_fill(d, prev[0], path, store_blob(d, r.stdout))
                 got += 1
             break

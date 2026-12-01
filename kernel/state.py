@@ -38,7 +38,17 @@ def steps_head(d: Path):
     return steps[-1]['n'] if steps else None
 
 
-def get_state(sid, reclaim=True) -> dict:
+def turn_delivery_status(turn):
+    """Report the delivery outcome separately from the older process status."""
+    if turn.get('status') != 'done':
+        return turn.get('status')
+    if 'no_reply' in (turn.get('signals') or []):
+        return 'no_reply'
+    return turn.get('delivery_status') or 'done'
+
+
+def get_state(sid, reclaim=False) -> dict:
+    """Read session facts. An explicit legacy reclaim request invokes maintenance first."""
     d = sdir(sid)
     if reclaim:
         recover(sid, throttle=3)
@@ -51,12 +61,17 @@ def get_state(sid, reclaim=True) -> dict:
         return [with_state(e, st, pst) for e in rows if pred(e)]
     specs = marker_specs(sess, include_acts=True)
     seats, turns = load_seats(d), list_turns(d)
+    inflight = _inflight_turns(d)
+    history_by_turn = {t['id']: t for t in turns}
+    history_by_turn.update((t['id'], t) for t in inflight)
+    turns = sorted(history_by_turn.values(), key=lambda t: int(t['id'][2:]) if t['id'][2:].isdigit() else 0)
     history = dispatch_history(turns, rows, seats)
     return {'session': sess, 'seq': rows[-1]['seq'] if rows else 0, 'last_ts': rows[-1]['ts'] if rows else None,
             'seats': [seat_view(d, s, adapters, history) for s in seats],
             'pins': pick(lambda e: e.get('kind') == 'pin'), 'asks': pick(lambda e: e.get('kind') == 'ask'),
             'worklog': pick(lambda e: e.get('kind') == 'worklog'), 'proposals': pick(has_propose),
             'notes': pick(lambda e: e.get('kind') == 'note'), 'turns': turns,
+            'inflight_turns': [t['id'] for t in inflight],
             'steps_head': steps_head(d), 'lenses_rev': lenses_scan(sid)[0],
             'markers': sorted(n for n, spec in specs.items() if spec.get('act') is not True),
             'act_markers': sorted(n for n, spec in specs.items() if spec.get('act') is True),
@@ -68,10 +83,9 @@ def get_state(sid, reclaim=True) -> dict:
 
 def save_state(sid) -> None:
     d = sdir(sid)
-    # Serialize writers so an older snapshot never overwrites a newer one.  No reclaim here: lock order is
-    # seats -> log everywhere, and recover() takes the seats lock.
+    # Serialize writers so an older snapshot never overwrites a newer one.
     with file_lock(d / '.log.lock'):
-        write_json_atomic(d / 'state.json', get_state(sid, reclaim=False))
+        write_json_atomic(d / 'state.json', get_state(sid))
 
 
 def get_log(sid, after=0, limit=None) -> list:
@@ -95,6 +109,7 @@ def topology(sid) -> dict:
     seats = load_seats(d)
     adapters = load_adapters()
     turns = list_turns(d, limit=5000)
+    inflight = {t['id'] for t in _inflight_turns(d)}
     history = dispatch_history(turns, rows, seats)
     nodes = []
     for s in seats:
@@ -116,26 +131,28 @@ def topology(sid) -> dict:
                                        if e.get('kind') == 'worklog' and st.get(e['seq']) == 'open']})
     edges = {}
 
-    def edge(kind, frm, to, seq=None, turn=None, ts=None, live=False, held=False):
+    def edge(kind, frm, to, seq=None, turn=None, ts=None, live=False, held=False, relay_delivery=None):
         e = edges.setdefault((kind, frm, to), {'kind': kind, 'from': frm, 'to': to, 'count': 0, 'seq': None,
                                                'turn': None, 'last_ts': None, 'live': False, 'held': False})
         e['count'] += 1
         if e['last_ts'] is None or (ts and str(ts) >= str(e['last_ts'])):
             e.update(seq=seq, turn=turn, last_ts=ts, held=held)
+            if relay_delivery:
+                e['relay_delivery'] = relay_delivery
+            else:
+                e.pop('relay_delivery', None)
         e['live'] = e['live'] or live
 
     by_seat, queues = {}, {s['id']: s.get('queue') or [] for s in seats}
     for t in turns:
         by_seat.setdefault(t['seat'], []).append(t)
 
-    def _num(t):
-        n = str(t.get('id') or '')[2:]
-        return int(n) if n.isdigit() else 0
-
-    def _after(u, t):
-        """u is a later turn of the receiver that started once t's reply existed."""
-        return _num(u) > _num(t) and ((u.get('trigger') or 0) >= t['reply_seq']
-                                      or str(u.get('started') or '') >= str(t.get('ended') or '~'))
+    def received(to, seq):
+        def accepted(turn):
+            before = (turn.get('lease_before') or {}).get('cursor') or 0
+            after = (turn.get('lease_after') or {}).get('cursor') or 0
+            return turn.get('trigger') == seq or seq in (turn.get('drained') or []) or before < seq <= after
+        return any(accepted(t) for t in by_seat.get(to, ())) or any(q.get('seq') == seq for q in queues.get(to, ()))
 
     for s in seats:
         if s.get('parent_seat'):
@@ -144,7 +161,7 @@ def topology(sid) -> dict:
         if ff.get('seat'):
             edge('fork', ff['seat'], s['id'], ff.get('seq'), None, s.get('created'))
     for t in turns:
-        busy = t.get('status') in ('running', 'queued')
+        busy = t['id'] in inflight
         if not t.get('relay'):
             edge('dispatch', t.get('trigger_from') or HUMAN, t['seat'], t.get('trigger'), t['id'], t.get('started'),
                  live=busy)
@@ -152,10 +169,10 @@ def topology(sid) -> dict:
             sig = t.get('signals') or []
             held = any(x == 'relay_held' or str(x).startswith('relay_paused') for x in sig)
             for to in t.get('reply_to') or [t.get('trigger_from') or HUMAN]:
-                # the hold ends once the receiver has picked the reply up: it ran (or queued) a turn after it landed
-                taken = held and (any(_after(u, t) for u in by_seat.get(to, ()))
-                                  or any((q.get('seq') or 0) >= t['reply_seq'] for q in queues.get(to, ())))
-                edge('reply', t['seat'], to, t['reply_seq'], t['id'], t.get('ended'), held=held and not taken)
+                delivery = t.get('relay_delivery') or {}
+                edge('reply', t['seat'], to, t['reply_seq'], t['id'], t.get('ended'),
+                     held=held and not received(to, t['reply_seq']),
+                     relay_delivery=delivery if delivery.get('seat') == to else None)
     for s in seats:
         for q in s.get('queue') or []:
             edge('dispatch', q.get('from') or HUMAN, s['id'], q.get('seq'), None, q.get('ts'), live=True)
@@ -188,7 +205,14 @@ def topology(sid) -> dict:
             if not shown(f['path']):
                 continue
             a = art(f['path'])
-            a['last_step'], a['last_ts'], a['turn'] = s['n'], s.get('ts'), s.get('turn') or a['turn']
+            a['last_step'], a['last_ts'] = s['n'], s.get('ts')
+            if s.get('provenance'):
+                a.update(turn=s.get('turn'), provenance=s['provenance'])
+                if s['provenance'] == 'unknown':
+                    a['live_turn'] = None
+            else:
+                a['turn'] = s.get('turn') or a['turn']
+                a.pop('provenance', None)
             if s.get('seat'):
                 x = a['seats'].setdefault(s['seat'], {'seat': s['seat'], 'steps': 0, 'last_step': None})
                 x['steps'] += 1
@@ -207,6 +231,8 @@ def topology(sid) -> dict:
             if not shown(p):
                 continue
             a = art(p)
+            if a.get('provenance') == 'unknown':
+                continue
             a['turn'] = a['turn'] or t['id']
             a['seats'].setdefault(t['seat'], {'seat': t['seat'], 'steps': 0, 'last_step': None})
             if t['id'] in running:

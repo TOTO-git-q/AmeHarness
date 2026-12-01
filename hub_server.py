@@ -430,9 +430,13 @@ class Handler(BaseHTTPRequestHandler):
                 if act == 'worktree/merge':
                     return J({'ok': True, **B.worktree_merge(sid, seat)})
                 if act == 'run':
+                    trigger = b.get('trigger')
+                    if trigger is not None and (type(trigger) is not int or not any(
+                            e['seq'] == trigger and seat in (e.get('to') or []) for e in B.load_entries(sid))):
+                        raise B.BoardError('trigger must address this seat', 400)
                     t = B.start_turn(sid, seat, text=b.get('text'), model=b.get('model'), effort=b.get('effort'),
                                      fresh=bool(b.get('fresh')), refs=b.get('refs'), detach=True,
-                                     timeout=b.get('timeout_sec'), re_=b.get('re'),
+                                     timeout=b.get('timeout_sec'), re_=b.get('re'), trigger=trigger,
                                      allow_prose=bool(b.get('allow_prose')))
                     return J({'ok': True, **t, 'turn': None} if t.get('queued') else {'ok': True, 'turn': t})
                 if act == 'fork':
@@ -482,15 +486,10 @@ class Handler(BaseHTTPRequestHandler):
         def directories():
             return set(os.listdir(tdir)) if tdir.is_dir() else set()
 
-        def pending():
-            # Read busy first. A turn enters settling before it leaves busy.
-            return {tid for name in ('busy.json', 'settling.json')
-                    for tid in (B.read_json(d / name, {}) or {}).get('turns', [])}
-
         known = directories()
         offs = {}
         finished = set()
-        for tid in pending():
+        for tid in B.inflight_turn_ids(d):
             if tid not in known:
                 offs[tid] = 0
                 continue
@@ -520,7 +519,7 @@ class Handler(BaseHTTPRequestHandler):
                         emit('entry', e, e['seq'])
                         seq = e['seq']
                 now = time.time()
-                candidates = pending()
+                candidates = set(B.inflight_turn_ids(d))
                 if now - last_slow >= 1.0:
                     names = directories()
                     candidates.update(names - known)
@@ -572,9 +571,7 @@ class Server(ThreadingHTTPServer):
 
 
 def _background(srv: Server):
-    """Inbox ingestion for every session (the file-drop action interface, §7).  Each sweep runs against one data
-    root — the directories it lists and the sessions it then acts on are the same ones — and stays out of the way
-    of a hub switch."""
+    """Maintain sessions and deliver alarms and inbox requests on the pinned data root."""
     last_wake = 0.0
     while not srv.stopping:
         try:
@@ -583,13 +580,18 @@ def _background(srv: Server):
                 if time.time() - last_wake >= float(B.wake_policy().get('sweep_sec', 10)):
                     last_wake = time.time()
                     for d in (sorted(base.iterdir()) if base.is_dir() else []):  # alarms seats set (8.22)
+                        if not (d / 'session.json').is_file():
+                            continue
                         try:
-                            if (d / 'session.json').is_file():
-                                B.fire_due_wakes(d.name)
+                            B.recover(d.name, throttle=3)
+                        except Exception as ex:
+                            sys.stderr.write(f'[hub] recover {d.name}: {ex!r}\n')
+                        try:
+                            B.fire_due_wakes(d.name)
                         except Exception as ex:
                             sys.stderr.write(f'[hub] wake {d.name}: {ex!r}\n')
                 for d in (sorted(base.iterdir()) if base.is_dir() else []):
-                    if not (d / 'inbox').is_dir() or not any((d / 'inbox').glob('*.json')):
+                    if not B.inbox_has_work(d):
                         continue
                     try:
                         B.ingest_inbox(d.name)

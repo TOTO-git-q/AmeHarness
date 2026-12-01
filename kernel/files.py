@@ -4,27 +4,29 @@ def _lazy_store(sid, d: Path, p: str) -> None:
     """resolve() on a small file whose current version has no stored content: store it now (§8.7)."""
     sess = load_session(sid)
     inline = int((sess.get('probe') or {}).get('inline_bytes') or 0)
-    man = ((read_json(d / 'probe.json', {}) or {}).get('files') or {}).get(p)
-    if not man or man[2] or man[0] > inline or not os.path.isfile(p):
+    doc = read_json(d / 'probe.json', {}) or {}
+    man = (doc.get('files') or {}).get(p)
+    if not man or man[2] or man[0] > inline:
         return
     hist = versions(load_steps(d), p)
     if not hist or hist[-1][1].get('sha') or hist[-1][1].get('change') == 'D':
         return
-    stt = os.stat(p)
-    if (stt.st_size, stt.st_mtime_ns) != (man[0], man[1]):
+    snapshot = _file_snapshot(p, inline)
+    if not snapshot:
         return
-    with open(p, 'rb') as f:
-        data = f.read(man[0] + 1)
-    if len(data) != man[0]:
+    stt, digest, data = snapshot
+    expected = (doc.get('hashes') or {}).get(p)
+    if data is None or [stt.st_size, stt.st_mtime_ns] != man[:2] or (expected and digest != expected):
         return
-    sha = store_blob(d, data)
     with file_lock(d / '.probe.lock'):
         doc = read_json(d / 'probe.json', {}) or {}
         cur = (doc.get('files') or {}).get(p)
-        if cur and cur[:2] == man[:2] and not cur[2]:
+        if cur == man and (doc.get('hashes') or {}).get(p) == expected:
+            sha = store_blob(d, data)
             doc['files'][p] = [cur[0], cur[1], sha]
+            (doc.get('hashes') or {}).pop(p, None)
             write_json_atomic(d / 'probe.json', doc)
-    add_fill(d, hist[-1][0], p, sha)
+            add_fill(d, hist[-1][0], p, sha)
 
 
 def tree_at(steps, n) -> dict:
@@ -68,12 +70,17 @@ def resolve(sid, path, step='live') -> dict:
     hist = versions(steps, p)
     if live:
         exists = os.path.isfile(p)
-        man = ((read_json(d / 'probe.json', {}) or {}).get('files') or {}).get(p)
+        doc = read_json(d / 'probe.json', {}) or {}
+        man = (doc.get('files') or {}).get(p)
         cur = hist[-1] if hist else None
         same = False
         if exists and cur and cur[1].get('change') != 'D' and man:
             st_ = os.stat(p)
             same = man[0] == st_.st_size and man[1] == st_.st_mtime_ns and man[2] == cur[1].get('sha')
+            expected = man[2] or (doc.get('hashes') or {}).get(p)
+            if same and expected:
+                observed = _file_snapshot(p)
+                same = bool(observed and observed[1] == expected)
         if same:
             ver, cur_sha = cur[0], cur[1].get('sha')
             older = [h for h in hist if h[0] < ver]
@@ -109,7 +116,8 @@ def _disk_is_version(d: Path, p: str, hist: list, ver) -> bool:
     a sha is known — the disk content hashes to it."""
     if not ver or not hist or hist[-1][0] != ver[0] or ver[1].get('change') == 'D':
         return False
-    man = ((read_json(d / 'probe.json', {}) or {}).get('files') or {}).get(p)
+    doc = read_json(d / 'probe.json', {}) or {}
+    man = (doc.get('files') or {}).get(p)
     try:
         st_ = os.stat(p)
     except OSError:
@@ -118,14 +126,11 @@ def _disk_is_version(d: Path, p: str, hist: list, ver) -> bool:
         return False
     if ver[1].get('size') is not None and int(ver[1]['size']) != st_.st_size:
         return False
-    sha = ver[1].get('sha') or man[2]
-    if sha:
-        h = hashlib.sha256()
-        with open(p, 'rb') as f:
-            for chunk in iter(lambda: f.read(1 << 20), b''):
-                h.update(chunk)
-        return h.hexdigest() == sha
-    return True
+    sha = ver[1].get('sha') or man[2] or (doc.get('hashes') or {}).get(p)
+    if not sha:
+        return True
+    snapshot = _file_snapshot(p)
+    return bool(snapshot and snapshot[1] == sha)
 
 
 def _immutable(d: Path, p: str) -> bool:
@@ -182,9 +187,12 @@ def rail_filter(d: Path):
     roots = {norm_path(x) for x in [sess.get('cwd')] + [r for s in load_seats(d)
                                                         for r in [s.get('cwd'), *(s.get('add_dirs') or [])]] if x}
     roots = sorted((r.rstrip('/') + '/' for r in roots), key=len, reverse=True)
+    visible = [*(sess.get('roots') or []), norm_path(d)]
 
     def ok(path: str) -> bool:
         p = str(path).replace('\\', '/')
+        if sess and not any(under_norm(p, root) for root in visible):
+            return False
         if p.startswith(turns_root) and '/out/' in p[len(turns_root):]:
             inner = p[len(turns_root):].split('/out/', 1)[1]
             if depth and inner.count('/') >= depth:
@@ -233,6 +241,10 @@ def targets(sid, all_=False, q=None, limit=None) -> dict:
             t = rec(f['path'])
             t['steps'].append(s['n'])
             t.update(last_step=s['n'], change=f.get('change'), size=f.get('size'))
+            if s.get('provenance'):
+                t['provenance'] = s['provenance']
+            else:
+                t.pop('provenance', None)
     outs = norm_path(d / 'turns')
     for od in sorted((d / 'turns').glob('t-*/out')):  # products not probed yet (or written outside a probe)
         for p, size, _ in scan_shallow(od, int(dflt('rail', 'out_depth', 0) or 0)):
@@ -280,7 +292,7 @@ def restore(sid, n, paths=None) -> dict:
     d = sdir(sid)
     with file_lock(d / '.session.lock'):
         check_active(sid)
-        if _busy_turns(d):
+        if _inflight_turns(d):
             raise BoardError('stop running turns before restoring files', 409)
         return _restore(sid, d, n, paths)
 
@@ -295,17 +307,19 @@ def _restore(sid, d, n, paths):
     if explicit and not wanted:
         return {'step': None, 'restored': [], 'deleted': [], 'skipped': []}
     bases = [norm_path(r) for r in load_session(sid).get('roots') or []] + [norm_path(d)]
-    roots = {_workspace_key(root): root for root in bases}
+    roots = sorted({_workspace_key(root) for root in bases})
+    key = roots[0]
     pid = os.getpid()
     restore_id = f'restore-{uuid.uuid4().hex}'
-    me = {'session': sid, 'turn': restore_id, 'pid': pid, 'pid_ctime': process_create_time(pid), 'ts': now_iso()}
-    with contextlib.ExitStack() as locks:
-        for key, root in sorted(roots.items()):
-            locks.callback(ws_release, key, sid, restore_id)
-            ok, other = ws_try(key, {**me, 'cwd': root})
-            if not ok:
-                raise BoardError('stop running turns before restoring files', 409, waiting_on=other)
+    me = {'session': sid, 'turn': restore_id, 'cwd': bases[0], 'pid': pid,
+          'pid_ctime': process_create_time(pid), 'ts': now_iso()}
+    try:
+        ok, other = ws_try(key, me, roots)
+        if not ok:
+            raise BoardError('stop running turns before restoring files', 409, waiting_on=workspace_waiting_on(other))
         return _restore_files(sid, d, n, steps, bases, wanted)
+    finally:
+        ws_release(key, sid, restore_id)
 
 
 def _restore_files(sid, d, n, steps, bases, wanted):

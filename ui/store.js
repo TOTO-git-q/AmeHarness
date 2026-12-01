@@ -5,6 +5,10 @@ import { Bus, debounce, HUMAN, assignSeatColors, splitMarkers, openFence, isClos
 
 const BUSY = new Set(['running', 'queued']);
 
+function inFlight(state) {
+  return new Set(state.inflight_turns ?? (state.turns || []).filter((t) => BUSY.has(t.status)).map((t) => t.id));
+}
+
 export class Store extends Bus {
   constructor(sid, params) {
     super();
@@ -74,21 +78,6 @@ export class Store extends Bus {
     return fence ? joined.replace(/^\s+/, '') : joined.trim();
   }
 
-  /** A parked relay stops being parked once its receiver has run again after it ("continue" was pressed, or someone
-   *  else woke it). The topology keeps `held` on the edge's latest reply, so the view settles it against the turns. */
-  settleHeld(T, st) {
-    const turns = st?.turns || [];
-    this._unheld = this._unheld || new Set();
-    for (const e of T.edges || []) {
-      if (e.kind !== 'reply' || !e.held) continue;
-      const k = `${e.from}>${e.to}@${e.turn || e.seq}`;
-      const after = turns.some((t) => t.seat === e.to && t.id !== e.turn && String(t.started || '') > String(e.last_ts || ''));
-      if (after || this._unheld.has(k)) e.held = false;
-    }
-    return T;
-  }
-  unhold(e) { (this._unheld = this._unheld || new Set()).add(`${e.from}>${e.to}@${e.turn || e.seq}`); e.held = false; this.emit('state'); }
-
   /* ------------------------------------------------------------ boot */
   async boot() {
     await this.api.health().catch(() => null);
@@ -100,9 +89,10 @@ export class Store extends Bus {
     this.lenses = { rev: lenses.rev, list: lenses.lenses }; this.adapters = adapters;
     this.api.lastSeq = entries.length ? entries[entries.length - 1].seq : st.seq || 0;
     this.targets = await this.api.targets().catch(() => []);
-    this.topology = this.settleHeld(await this.api.topology(this.sid, { state: st, steps }).catch(() => this.topology), st);
+    this.topology = await this.api.topology(this.sid, { state: st, steps }).catch(() => this.topology);
     // replay in-flight turns so a reload mid-turn shows the stream so far
-    for (const t of st.turns || []) if (t.status === 'running' || t.status === 'queued') await this.replayTurn(t);
+    const inflight = inFlight(st);
+    for (const t of st.turns || []) if (inflight.has(t.id)) await this.replayTurn(t);
     this.api.on((type, data) => this.onEvent(type, data));
     this.api.connect();
     this.ready = true;
@@ -226,11 +216,13 @@ export class Store extends Bus {
       this.state = st;
       assignSeatColors((st.seats || []).map((x) => x.id));
       const byId = new Map((st.turns || []).map((t) => [t.id, t]));
+      const inflight = inFlight(st);
       for (const t of st.turns || []) {
         const L = this.live.get(t.id);
         if (L) { L.trigger_from = t.trigger_from ?? L.trigger_from; L.trigger = t.trigger ?? L.trigger; L.reply_to = t.reply_to ?? L.reply_to; }
         // a turn in flight we hold nothing for — or, after a gap in the stream, any turn in flight: replay what we miss
-        if (BUSY.has(t.status) && (!L || catchUp)) await this.replayTurn(t);
+        if (inflight.has(t.id) && (!L || catchUp)) await this.replayTurn(t);
+        if (gen !== this._stateGen) return;
       }
       // a live record whose turn the kernel already holds as finished (its `end` passed while we were not listening)
       // is settled from the turn itself, so no bubble stays "running" for ever
@@ -238,11 +230,15 @@ export class Store extends Bus {
         if (!BUSY.has(L.status)) { this.endLive(L); continue; }
         let t = byId.get(L.id);
         if (!t && catchUp) t = await this.api.turn(L.id).catch(() => null);
-        if (t && t.status && !BUSY.has(t.status)) { this.endLive(L, t.status); this.emit('live', L, null); }
+        if (gen !== this._stateGen) return;
+        if (t?.status && (st.inflight_turns ? !inflight.has(t.id) : !BUSY.has(t.status))) {
+          this.endLive(L, t.status);
+          this.emit('live', L, null);
+        }
       }
       const topo = await this.api.topology(this.sid, { state: st, steps: this.steps });
       if (gen !== this._stateGen) return;
-      this.topology = this.settleHeld(topo, st);
+      this.topology = topo;
       this.emit('state');
     } catch (e) { console.warn('[store] state', e); }
   }

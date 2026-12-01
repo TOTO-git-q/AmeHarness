@@ -16,8 +16,16 @@ import { toast } from './toast.js';
 import { seatNickname, toggleWindow } from './windows.js';
 
 const STATEFUL = new Set(['mark', 'worklog', 'pin', 'ask']); // §2's four kernel kinds; every other kind is a message
-const FAILED = new Set(['failed', 'timeout', 'stopped']);
-const STATUS_WORD = { failed: '执行失败', timeout: '已超时', stopped: '已手动停止' };
+const STATUS_WORD = {
+  failed: '执行失败', timeout: '已超时', stopped: '已手动停止', no_reply: '这一轮没有输出',
+  blocked: '受阻', in_progress: '尚未完成', invalid_receipt: '回执无效', no_receipt: '没有回执',
+};
+
+function replyStatus(entry) {
+  const data = entry.data || {};
+  if (data.status && data.status !== 'done') return data.status;
+  return data.delivery_status || (data.signals?.includes('no_reply') ? 'no_reply' : data.receipt?.status);
+}
 const BUSY = new Set(['running', 'queued']);
 
 export function initChat(root, store, ui) {
@@ -216,7 +224,7 @@ export function initChat(root, store, ui) {
     S.idx = buildIdx();
     try { return fn(); } finally { S.idx = null; }
   }
-  const failedOf = (e) => !!e.data?.error || FAILED.has(e.data?.status);
+  const failedOf = (e) => !!e.data?.error || Object.hasOwn(STATUS_WORD, replyStatus(e));
   const looksMd = (s) => /```|^\s{0,3}(#{1,3}\s|[-*+]\s|\d+[.)]\s|>|\|)|\*\*|`[^`]+`/m.test(s);
   // an entry's text never changes once written: strip its marker lines once (per set of marker names), not per paint
   const shownCache = new WeakMap();
@@ -236,11 +244,13 @@ export function initChat(root, store, ui) {
   /** A failed / timed-out / stopped turn says so: what happened, its exit code, the error, and a way to its stderr. */
   function errBar(e) {
     const d = e.data || {};
-    const label = STATUS_WORD[d.status] || '执行出错';
+    const status = replyStatus(e);
+    const label = STATUS_WORD[status] || '执行出错';
+    const detail = d.error || d.receipt?.blocker;
     const more = d.turn ? h('button.be-more', { type: 'button', onclick: (ev) => { ev.stopPropagation(); ui.inspectTurn?.(d.turn, 'stderr'); } }, '查看 stderr / 详情 ›') : null;
-    return h(`div.b-err${d.status === 'stopped' ? '.stopped' : ''}`,
+    return h(`div.b-err${status === 'stopped' ? '.stopped' : ''}`,
       h('div.be-head', icon('warning', 16), h('b.be-label', label), d.exit_code != null ? h('span.be-code', `退出码 ${d.exit_code}`) : null, h('span.grow'), more),
-      d.error ? h('div.be-text', String(d.error).slice(0, 1200)) : null);
+      detail ? h('div.be-text', String(detail).slice(0, 1200)) : null);
   }
 
   function bubble(e) {
@@ -387,7 +397,7 @@ export function initChat(root, store, ui) {
         to.map((t) => h('span.to-tag', { style: { '--seat': t === '*' ? 'var(--ngo-ink-purple)' : seatColor(t) } }, t === '*' ? '全场' : store.label(t))),
         // kind + state travel together: on a narrow column they wrap as one unit, still right-aligned
         kind !== 'msg' || st || failed ? h('span.bb-tags', kind !== 'msg' ? h('span.bb-kind', kind) : null, st ? h(`span.bb-state.s-${st}`, stateWord(store, wk, st)) : null,
-          failed ? h('span.bb-state.s-failed', STATUS_WORD[e.data?.status] || '出错') : null) : null),
+          failed ? h('span.bb-state.s-failed', STATUS_WORD[replyStatus(e)] || '出错') : null) : null),
       textEl, foot);
   }
   function flashRow(seq) {

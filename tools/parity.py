@@ -50,10 +50,36 @@ def comparison_parts(old, new):
         yield path, old_data.get(path), new_data.get(path)
 
 
+def check_queue_replies(data, rule, *, candidate):
+    """Only the old kernel may consume the second request in its first prompt."""
+    records = [data[f'turns/t-{n}/turn.json'] for n in (1, 2)]
+    replies = [next(e for e in data['log.jsonl'] if e['seq'] == t['reply_seq']) for t in records]
+    events = [[e for e in data[f'turns/t-{n}/live.jsonl'] if e['ev'] == 'text'] for n in (1, 2)]
+    texts = [r['text'] for r in replies]
+    expected = rule['intended_replies']
+    legacy = not candidate and texts == rule['legacy_prelaunch_race']
+    if (texts != expected and not legacy) or any(
+            [e['text'] for e in group] != [reply['text']] or reply['re'] != turn['trigger']
+            for group, reply, turn in zip(events, replies, records)):
+        raise ValueError('queue reply differs from its triggering request')
+    cursor = records[1 if legacy else 0]['trigger']
+    leases = [records[0]['lease_after'], records[1]['lease_before']]
+    if any(lease['cursor'] != cursor for lease in leases):
+        raise ValueError('queue cursor differs from the consumed request')
+    if legacy:
+        for group, reply, intended in zip(events, replies, expected):
+            group[0]['text'] = reply['text'] = intended
+        for lease in leases:
+            lease['cursor'] = records[0]['trigger']
+
+
 def checked_result(side, scenario, rules, *, candidate):
     side = copy.deepcopy(side)
     if side['error'] is not None:
         raise ValueError(f"{scenario}: {side['error']}")
+    queue_rule = rules.get('queue_ownership', {})
+    if scenario == queue_rule.get('scenario'):
+        check_queue_replies(side['data'], queue_rule, candidate=candidate)
     turns = {path: t for path, t in side['data'].items() if re.fullmatch(r'turns/t-\d+/turn\.json', path)}
     count = 2 if scenario in ('resume-same-seat', 'queue-behind-hold') else 1
     if len(turns) != count:

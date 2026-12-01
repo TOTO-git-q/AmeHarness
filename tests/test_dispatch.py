@@ -76,3 +76,12 @@ def test_dispatch_distinguishes_a_blocked_receipt_from_a_working_transport():
     info = B.dispatch_info({'resume': ['resume']}, seat, history)
     assert info['last'] == {'turn': 't-2', 'receipt': 'blocked', 'status': 'done'}
     assert info['observed'] == {'resume': 't-2'} and not info['fork_ready']
+
+
+def test_switch_uses_incoming_adapter_model_defaults(sess):
+    sid = sess['id']
+    B.add_seat(sid, {'id': 'changing', 'harness': 'fake-claude', 'model': 'old-model', 'effort': 'low'})
+    switched = B.fork_seat(sid, 'changing', {'id': 'fork-new', 'harness': 'fake-codex', 'model': 'new-model'})
+    assert switched['model'] == 'new-model' and switched['effort'] is None
+    switched = B.patch_seat(sid, 'changing', {'harness': 'fake-codex'})
+    assert switched['model'] is None and switched['effort'] is None

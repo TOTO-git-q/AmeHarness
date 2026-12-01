@@ -178,8 +178,7 @@ def _relocate_session(target: Path, old_dir: Path) -> None:
 
 
 def _hub_busy(root: Path) -> list:
-    """Session ids under `root` with a running / queued turn or a baseline scan in flight (read strictly from the
-    busy index and the turn files, never from a state digest)."""
+    """Session ids under `root` with a turn, settlement, or baseline scan in flight."""
     out = []
     base = root / 'sessions'
     for d in (sorted(base.iterdir()) if base.is_dir() else []):
@@ -188,7 +187,7 @@ def _hub_busy(root: Path) -> list:
         b = (read_json(d / 'session.json', {}) or {}).get('baseline') or {}
         scanning = bool(b.get('pid')) and pid_alive(b['pid'], b.get('pid_ctime')) and (
             b.get('state') == 'scanning' or b.get('inline') in ('pending', 'running'))
-        if _busy_turns(d) or scanning:
+        if _inflight_turns(d) or scanning:
             out.append(d.name)
     return out
 
@@ -624,7 +623,7 @@ def git_toplevel(path):
     return top or None
 
 
-def git_snapshot(root, *, paths=None):
+def git_snapshot(root, *, paths=None, exact=False):
     top = root if paths is not None else git_toplevel(root)
     if not top:
         return None
@@ -638,6 +637,12 @@ def git_snapshot(root, *, paths=None):
             with contextlib.suppress(OSError):
                 shutil.copy2(real_index, tmp_index)  # only as a stat cache; keep mtime for racy-git
         env = dict(os.environ, GIT_INDEX_FILE=tmp_index)
+        if exact and os.path.isfile(tmp_index):
+            # A tree preserves the staged file set and modes without carrying the index stat cache.
+            staged = run_git(['write-tree'], top, env)
+            os.remove(tmp_index)
+            if staged.returncode == 0:
+                run_git(['read-tree', staged.stdout.decode('ascii').strip()], top, env)
         if run_git(add, top, env).returncode != 0:
             with contextlib.suppress(OSError):
                 os.remove(tmp_index)
@@ -649,8 +654,9 @@ def git_snapshot(root, *, paths=None):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def git_diff_patch(top, a, b) -> bytes:
-    r = run_git(['diff', '--binary', '--no-renames', a, b], top)
+def git_diff_patch(top, a, b, *, paths=()) -> bytes:
+    pathspecs = [':(literal)' + os.path.relpath(p, top).replace(os.sep, '/') for p in paths]
+    r = run_git(['diff', '--binary', '--no-renames', '--no-ext-diff', '--no-textconv', a, b, '--', *pathspecs], top)
     return r.stdout if r.returncode == 0 else b''
 
 

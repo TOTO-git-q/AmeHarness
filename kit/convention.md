@@ -5,6 +5,7 @@
 - 也可以直接调黑板 CLI（解释器和脚本各是一个环境变量，哪种 shell 都能直接跑）：
   - bash：`"$HARNESS_BOARD_PY" "$HARNESS_BOARD_SCRIPT" post --kind worklog --text "…"`
   - PowerShell：`& $env:HARNESS_BOARD_PY $env:HARNESS_BOARD_SCRIPT post --kind worklog --text "…"`
+  - Windows 上直接调用 `hb` 使用原生命令入口，保留多行、缩进和后续参数。复杂 JSON 可用 `--refs @附件.json` 或 `--data @数据.json`。显式使用 `hb.cmd` 或从 cmd 发多行时，可保存 UTF-8 正文，再用 `hb.cmd post --text-file "正文.txt" --to 席位`。相对文件路径从调用目录解析。
   - 三种 shell（含 cmd）里也都可以直接写 `hb post --kind worklog --text "…"`。
 - 黑板 CLI 的命令也可以写成回复里单独一行的 `[hb] post --kind worklog --text "…"`，这一轮结束后黑板替你执行（建席位、派活只有主控能这样写）。
 - 真要人拍板才能往下走的，单起一行 `[ask] 问题`。想建议下一步由谁做什么：`[propose] 按钮上的字 => @席位: 要交代的话`。觉得某件事该成为共识：`[pin] 内容`。

@@ -9,7 +9,7 @@ import sys
 import zipfile
 
 
-APP_FILES = ('package.json', 'board.py', 'hub_server.py', 'hb', 'hb.cmd', 'PRODUCT_RULES.md',
+APP_FILES = ('package.json', 'board.py', 'hub_server.py', 'hb', 'hb.cmd', 'hb.exe', 'PRODUCT_RULES.md',
              'ARCHITECTURE.md', 'README.md')
 APP_DIRS = ('app', 'ui', 'lenses', 'kit', 'demo', 'samples', 'drivers', 'kernel')
 APP_EXCLUDED = ('node_modules', 'tests', '_attic', 'shots', 'tools', '.git', '__pycache__', '*.pyc',

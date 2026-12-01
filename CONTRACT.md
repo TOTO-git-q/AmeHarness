@@ -7,12 +7,13 @@
 - fork: --access --cwd --effort --harness --help --id (required) --json --label --model --preset --scope --seat (required) --session
 - hub: --help --migrate --set
 - init: --cwd --help --roots --session --title
-- mark: --help --op (required) --re (required) --run --session --text
-- post: --data --from --help --kind --re --refs --session --text --to
+- mark: --help --op (required) --re (required) --run --session --text --text-file
+- post: --data --from --help --kind --re --refs --session --text --text-file --to
 - preview: --fresh --help --seat (required) --session --show --text
+- recover: --help --session
 - release: --help --reason --seat (required) --session
 - restore: --help --paths --session n (required)
-- run: --allow-prose --detach --effort --fresh --help --model --re --refs --seat (required) --session --text --timeout --wait
+- run: --allow-prose --detach --effort --fresh --help --model --re --refs --seat (required) --session --text --text-file --timeout --wait
 - seat: --access --clear-queue --cwd --delete --effort --harness --help --id --json --label --model --preset --scope --seat --session id
 - serve: --help --port
 - sessions: --help
@@ -22,7 +23,7 @@
 - topology: --help --session
 - unarchive: --help --session
 - upload: --help --name --session file (required)
-- wake: --at --cancel --help --in --seat --session --text
+- wake: --at --cancel --help --in --seat --session --text --text-file
 - watch: --after --help --session
 
 ## HTTP
@@ -320,6 +321,7 @@
 - .launch.lock
 - .log.lock
 - .probe.lock
+- .scan.lock
 - .seats.lock
 - .session.lock
 - .settle.lock

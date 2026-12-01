@@ -515,17 +515,26 @@ def test_restore_holds_workspace_locks_for_probe_and_releases_on_error(sess, pro
     B.patch_session(sid, {'roots': [str(proj), str(added)]})
     keys = [B._workspace_key(root) for root in (proj, added)]
 
+    pid = os.getpid()
+    competitor = {'session': 'another-session', 'turn': 't-1', 'pid': pid, 'pid_ctime': B.process_create_time(pid)}
+
     def fail_probe(sid, **kwargs):
         assert kwargs == {'cause': 'external', 'label': 'before restore'}
-        holders = [B.read_json(B._ws_file(key))['holder'] for key in keys]
-        assert all(holder['session'] == sid for holder in holders)
-        assert holders[0]['turn'] == holders[1]['turn']
+        holders = []
+        for key in keys:
+            try:
+                acquired, owner = B.ws_try(key, {**competitor, 'cwd': key})
+                assert not acquired and owner['session'] == sid
+                holders.append(owner['turn'])
+            finally:
+                B.ws_release(key, competitor['session'], competitor['turn'])
+        assert holders[0] == holders[1]
         raise OSError('pre-restore probe failed')
 
     monkeypatch.setattr(B, 'probe', fail_probe)
     with pytest.raises(OSError, match='pre-restore probe failed'):
         B.restore(sid, 0)
-    assert all(not B._ws_file(key).exists() for key in keys)
+    assert not B._ws_all()
 
 
 def test_restore_keeps_later_roots_untracked_files_and_session_outputs(sess, proj, tmp_path):

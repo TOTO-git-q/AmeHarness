@@ -1,0 +1,232 @@
+{
+  "provenance": "五份派工为主控整理，五份最终 JSON 为工人原文。原生派工和业务消息走文本通道，部分进度为散文，历史回执没有生成时 Schema 约束。",
+  "orders": [
+    {
+      "id": "foundation-lifecycle",
+      "worker": "sol_lifecycle",
+      "model": "gpt-6.2-sol",
+      "input": {
+        "base": "02d83d2",
+        "sources": [
+          "SSOT.md",
+          "PRODUCT_RULES.md",
+          "construction/pre-r6.md"
+        ],
+        "goal": "回合结束、恢复和展示共用在途判定，查询读取事实，修复空交付与游标。",
+        "scope": "sessions/state/settle/run/hub_server/ui/store 及其回归",
+        "accept": "DB1–3、DB5 和停止、归档、空回复的真实入口"
+      },
+      "expected_text_fields": {
+        "id": "string",
+        "changed": [
+          "path and behavior"
+        ],
+        "retired": [
+          "old decision and new owner"
+        ],
+        "checks": [
+          "command, observations and exit"
+        ],
+        "remaining": [
+          "limits and next owner"
+        ]
+      }
+    },
+    {
+      "id": "foundation-delivery",
+      "worker": "sol_delivery",
+      "model": "gpt-6.2-sol",
+      "input": {
+        "base": "02d83d2",
+        "sources": [
+          "SSOT.md",
+          "PRODUCT_RULES.md",
+          "construction/pre-r6.md"
+        ],
+        "goal": "同一条请求从闹钟、收件箱或忙席到执行回合均可追溯，断点后重投可以辨认。",
+        "scope": "wake/inbox/turns 与队列测试",
+        "accept": "两个交接断点、重扫两次、忙席等待、纯附件和取消"
+      },
+      "expected_text_fields": {
+        "id": "string",
+        "changed": [
+          "path and behavior"
+        ],
+        "retired": [
+          "old decision and new owner"
+        ],
+        "checks": [
+          "command, observations and exit"
+        ],
+        "remaining": [
+          "limits and next owner"
+        ]
+      }
+    },
+    {
+      "id": "foundation-workspace",
+      "worker": "sol_workspace",
+      "model": "gpt-6.2-sol",
+      "input": {
+        "base": "02d83d2",
+        "sources": [
+          "SSOT.md",
+          "PRODUCT_RULES.md",
+          "construction/pre-r6.md"
+        ],
+        "goal": "统一实际读写范围、并发归属、已验证文件与回执。",
+        "scope": "workspace/probe/files/receipt 和工作区测试",
+        "accept": "独立与重叠工作目录、外部写入、元数据相同的覆盖和读席临时产物"
+      },
+      "expected_text_fields": {
+        "id": "string",
+        "changed": [
+          "path and behavior"
+        ],
+        "retired": [
+          "old decision and new owner"
+        ],
+        "checks": [
+          "command, observations and exit"
+        ],
+        "remaining": [
+          "limits and next owner"
+        ]
+      }
+    },
+    {
+      "id": "root-lock-identity",
+      "worker": "sol_workspace",
+      "input": {
+        "scope": "工作区锁和原有测试",
+        "goal": "修复 POSIX 根目录锁释放。",
+        "base": "02d83d2 加本轮改动"
+      }
+    },
+    {
+      "id": "queue-contract",
+      "worker": "sol_delivery",
+      "input": {
+        "scope": "turns.py 和队列测试",
+        "goal": "保留旧队列的模型覆盖及新请求隔离。",
+        "base": "02d83d2 加本轮改动"
+      }
+    }
+  ],
+  "reports": [
+    {
+      "worker": "sol_workspace",
+      "body": {
+        "id": "foundation-workspace",
+        "changed": [
+          "Primary and added writable directories share atomic overlap locks. Restore and worktree merge use the same lock decision.",
+          "Successful structured file events and matching bytes establish project-file attribution. Private turn outputs retain their association. Unknown writes appear in receipts and the artifact list without a seat attribution.",
+          "Content checks catch edits that preserve file size and modification time. Saved Git patches exclude unverified changes. Session file access remains limited to configured roots."
+        ],
+        "retired": [
+          "Primary-directory-only admission and path-only authorship.",
+          "Size-only Git validation for recovering historical bytes and unfiltered per-turn Git patches."
+        ],
+        "checks": [
+          "73 Windows tests passed across workspace, probes, receipts, scratch, artifact rail, and restore.",
+          "13 additional phase3 and hub tests passed.",
+          "Kernel Python syntax and ui/stage.js syntax checks passed."
+        ],
+        "remaining": [
+          "Four neighboring tests require native Windows verification because the restricted shell denied loopback or access to Z:.",
+          "The inherited POSIX filesystem-root lock release edge case was reported after the candidate freeze.",
+          "No deployment or commits performed."
+        ]
+      }
+    },
+    {
+      "worker": "sol_workspace",
+      "body": {
+        "id": "root-lock-identity",
+        "changed": [
+          "Turn and worktree-merge cleanup now release the valid POSIX filesystem-root lock identity.",
+          "Added a regression that completes two turns in the same process and checks that each releases the root lock."
+        ],
+        "checks": [
+          "Before the fix, the regression reproduced a lock left on disk after the first turn.",
+          "After the fix, all 11 selected workspace, worktree, and restore tests passed. Python syntax checks passed."
+        ],
+        "remaining": [
+          "The regression exercises the canonical POSIX root identity on Windows. Native Linux verification remains part of platform acceptance."
+        ]
+      }
+    },
+    {
+      "worker": "sol_lifecycle",
+      "body": {
+        "id": "foundation-lifecycle",
+        "changed": [
+          "Stop, archive, deletion, hub switching, recovery, state, and SSE use the same in-flight settlement facts.",
+          "State reads are pure by default. Explicit legacy reclaim, the CLI recovery command, and service maintenance use the canonical recovery path.",
+          "Recovery honors persisted stop markers and resumes accepted downstream work once. Relay state reflects a receiver’s turn or queue receipt.",
+          "Empty output and blocked receipts have delivery outcomes separate from process exit. Empty output preserves the lease cursor. The UI reads server facts and submits the exact held reply sequence when continuing."
+        ],
+        "retired": [
+          "Implicit recovery on ordinary state reads.",
+          "Busy-only archive and stop-all decisions.",
+          "Optimistic relay success and UI timestamp-based overrides of modern topology."
+        ],
+        "checks": [
+          "Windows with normal permissions: 30 settlement, SSE, lifecycle, and HTTP tests passed.",
+          "Three targeted tests passed for the legacy reclaim option, stopped recovery, and empty-output delivery.",
+          "Real process interruption tests covered reply actions, relay acceptance, downstream launch, receipt privacy, and denial retry attachment isolation.",
+          "JavaScript syntax and owned-file diff checks passed."
+        ],
+        "remaining": [
+          "The adjacent Windows suite passed 35 tests before exposing a legacy queue model-override regression. The queue owner has the reproduction.",
+          "Linux, desktop, and full candidate parity remain for integration acceptance."
+        ]
+      }
+    },
+    {
+      "worker": "sol_delivery",
+      "body": {
+        "id": "foundation-delivery",
+        "changed": [
+          "kernel/turns.py",
+          "kernel/wake.py",
+          "kernel/inbox.py",
+          "kernel/run.py",
+          "tests/test_wake.py",
+          "tests/test_queue_relay.py",
+          "tests/test_hub_drive.py"
+        ],
+        "retired": [
+          "Removing alarms before a receiver records acceptance",
+          "Treating a claimed inbox file as completed",
+          "Merging timed or prose-authorized requests into an incompatible turn",
+          "Allowing a synchronous request to wait on its own active seat"
+        ],
+        "checks": [
+          "36 focused Windows tests passed in 100.49 seconds",
+          "Real process exits covered both sides of wake and inbox acceptance, including idle and busy wake receivers",
+          "Verified launch recovery, cancellation after the due snapshot, repeated file submission, attachment-only input, and queue clearing"
+        ],
+        "remaining": [
+          "Interrupted inbox release and step commands return an explicit uncertain receipt when their effects cannot be established. The original request is preserved for inspection.",
+          "Inbox deduplication treats the same filename and identical bytes as a replay.",
+          "Linux and full integration validation are with the parent agent."
+        ]
+      }
+    },
+    {
+      "worker": "sol_delivery",
+      "body": {
+        "id": "queue-contract",
+        "changed": [
+          "kernel/turns.py",
+          "tests/test_queue_relay.py"
+        ],
+        "checks": [
+          "4 Windows tests passed. The legacy relay retained model m2 and its original routing. Newly routed, timed, and prose-authorized requests remained isolated. Ordinary requests still batched."
+        ],
+        "remaining": []
+      }
+    }
+  ]
+}

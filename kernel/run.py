@@ -3,8 +3,11 @@
 class _Prober:
     """Debounced probe during a turn: tool_end/file events request one; it runs after a short quiet period."""
 
-    def __init__(self, sid, tid, seat, on_step, own, delay):
+    def __init__(self, sid, tid, seat, on_step, cwd, own, delay):
         self.sid, self.tid, self.seat, self.on_step, self.own, self.delay = sid, tid, seat, on_step, own, delay
+        self.cwd = cwd
+        self.evidence = {}
+        self.guard = threading.Lock()
         self.ev = threading.Event()
         self.stop_ev = threading.Event()
         self.label = ''
@@ -12,9 +15,24 @@ class _Prober:
         self.th.start()
 
     def poke(self, label, weak=False):
-        if not (weak and self.label):  # a weak label (a bare file path) never replaces the command that wrote it
-            self.label = label
+        with self.guard:
+            if not (weak and self.label):
+                self.label = label
         self.ev.set()
+
+    def file_event(self, path, data):
+        evidence = turn_file_evidence(path, self.cwd, self.own, data.get('kind'))
+        if evidence:
+            key, digest = evidence
+            with self.guard:
+                self.evidence[key] = digest
+        self.poke(path, weak=True)
+
+    def take(self):
+        with self.guard:
+            result = self.label, self.evidence
+            self.label, self.evidence = '', {}
+            return result
 
     def _loop(self):
         while not self.stop_ev.is_set():
@@ -26,9 +44,9 @@ class _Prober:
             if self.stop_ev.is_set():
                 return
             with contextlib.suppress(Exception):
-                label, self.label = self.label, ''
+                label, evidence = self.take()
                 s = probe(self.sid, cause='tool', label=clip(label, dflt('turn', 'step_label_chars', 0)), turn=self.tid,
-                          seat=self.seat, own=self.own)
+                          seat=self.seat, own=self.own, evidence=evidence)
                 if s:
                     self.on_step(s)
 
@@ -119,17 +137,19 @@ def _stream(argv, cwd, env, stdin_bytes, td: Path, timeout, on_line, on_start, l
     """Run argv, feed stdin, tee stdout to events.jsonl and on_line, stderr to stderr.log.
     Returns (rc, timed_out, stopped).  Timeout/stop kill the exact PID tree.  timeout None = no limit.
     live_in (a _LiveInput): stdin stays open after the prompt and it feeds the CLI until the CLI has answered."""
-    if (td / 'stop').exists():
-        return None, False, True
-    try:
-        p = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             env=env, creationflags=_NO_WINDOW, start_new_session=not IS_WIN)
-    except OSError as ex:
-        with open(td / 'stderr.log', 'ab') as f:
-            f.write(f'[board] cannot start {argv[0]}: {ex}\n'.encode('utf-8'))
-        return 127, False, False
-    p_ctime = process_create_time(p.pid)  # taken while we hold the handle: this PID cannot have been recycled
-    on_start(p, p_ctime)
+    # Stop marks and adapter launches are ordered under the same session seats lock.
+    with file_lock(td.parent.parent / '.seats.lock'):
+        if _settlement_stopped(td):
+            return None, False, True
+        try:
+            p = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 env=env, creationflags=_NO_WINDOW, start_new_session=not IS_WIN)
+        except OSError as ex:
+            with open(td / 'stderr.log', 'ab') as f:
+                f.write(f'[board] cannot start {argv[0]}: {ex}\n'.encode('utf-8'))
+            return 127, False, False
+        p_ctime = process_create_time(p.pid)  # the held process handle protects this identity
+        on_start(p, p_ctime)
     abort = threading.Event()
 
     def feed():
@@ -197,8 +217,13 @@ def execute_turn(sid, tid) -> dict:
         turn = read_json(td / 'turn.json', {})
         if turn.get('status') not in BUSY or (td / '.executing').exists():
             return turn
-        (td / '.executing').touch()
-        t = update_turn(td, runner_pid=os.getpid(), runner_ctime=process_create_time(os.getpid()))
+        if not _settlement_stopped(td):
+            (td / '.executing').touch()
+            t = update_turn(td, runner_pid=os.getpid(), runner_ctime=process_create_time(os.getpid()))
+        else:
+            t = None
+    if t is None:
+        return _finish_orphan(sid, td, turn, 'stopped', 'stopped')
     seat_id = t['seat']
     signals = list(t.get('signals') or [])
     live_i = [_live_count(td)]
@@ -231,27 +256,31 @@ def execute_turn(sid, tid) -> dict:
         cwd, notes = effective_cwd(sid, seat)
         signals += notes
         writable = needs_ws_lock(ad, seat)
+        dirs = workspace_dirs(cwd, seat) if writable else []
         if writable:
-            lock = wait_ws_lock(sid, td, tid, seat_id, cwd, live)
+            lock = wait_ws_lock(sid, td, tid, seat_id, cwd, live, dirs)
         if (td / 'stop').exists() or (writable and lock is None):
             status, err_msg = 'stopped', 'stopped'
             signals.append(status)
         else:
-            seat = get_seat(sid, seat_id)
-            seat_snap = deep_copy(seat)
-            s0 = probe(sid, cause='external', label='before turn', seat=seat_id)
+            # Other seat settings may have changed in queue. Keep the requested write grant bound to its lock.
+            seat_snap = get_seat(sid, seat_id)
+            seat_snap['add_dirs'] = seat.get('add_dirs')
+            s0 = probe(sid, cause='external', label='before turn', watch=dirs, exact=dirs)
             if s0:
                 live('file', '', {'step': s0['n'], 'external': True})
-            dirs = list(dict.fromkeys([cwd] + [norm_path(x) for x in seat_snap.get('add_dirs') or [] if x]))
-            own = (dirs if writable else []) + [norm_path(td / 'out')]
+            own = dirs + [norm_path(td / 'out')]
             update_turn(td, cwd=cwd, probe_scope=own)
             git_dirs = {}
             for root in dirs:
                 top = git_toplevel(root)
                 if top:
                     git_dirs.setdefault(norm_path(top), []).append(root)
-            git_before = [g for g in (git_snapshot(top, paths=roots) for top, roots in git_dirs.items()) if g]
-            prober = _Prober(sid, tid, seat_id, on_step, own, float(dflt('turn', 'probe_debounce_sec', 0.6)))
+            git_before = [g for g in (git_snapshot(top, paths=roots, exact=True) for top, roots in git_dirs.items()) if g]
+            before = {}
+            if git_before:
+                before = (read_json(d / 'probe.json', {}) or {}).get('hashes') or {}
+            prober = _Prober(sid, tid, seat_id, on_step, cwd, own, float(dflt('turn', 'probe_debounce_sec', 0.6)))
             live('start', '', {'model': t.get('model'), 'effort': t.get('effort')})
             mode, reason = plan_mode(seat_snap, t.get('fresh'), ad)
             if reason and reason.startswith('policy'):
@@ -268,19 +297,30 @@ def execute_turn(sid, tid) -> dict:
                 mode = 'fresh'
                 res = _attempt(sid, td, t, seat_snap, ad, exe, mode, 'handle_lost', live, prober, cwd, marks)
             prober.close()
+            _, evidence = prober.take()
             prober = None
-            s_end = probe(sid, cause='turn_end', label='turn end', turn=tid, seat=seat_id, own=own)
+            s_end = probe(sid, cause='turn_end', label='turn end', turn=tid, seat=seat_id, own=own, evidence=evidence)
             if s_end:
                 on_step(s_end)
-            patch = b''
-            for top, tree_a in git_before:
-                snap = git_snapshot(top, paths=git_dirs[top])
-                if snap and snap[1] != tree_a:
-                    patch += git_diff_patch(top, tree_a, snap[1])
-            if patch:
-                (td / 'diff.patch').write_bytes(patch)
+            if git_before:
+                observed = [s for s in load_steps(d) if s.get('turn') == tid or s.get('observed_turn') == tid]
+                confirmed = {f['path']: f for s in observed if s.get('turn') == tid for f in s.get('files') or []}
+                unknown = {f['path'] for s in observed if s.get('observed_turn') == tid for f in s.get('files') or []}
+                hashes = (read_json(d / 'probe.json', {}) or {}).get('hashes') or {}
+                patch = b''
+                for top, tree_a in git_before:
+                    candidates = sorted(p for p in confirmed.keys() - unknown if under_norm(p, top))
+                    if not candidates:
+                        continue
+                    snap = git_snapshot(top, paths=git_dirs[top], exact=True)
+                    if snap and snap[1] != tree_a:
+                        paths = [p for p in candidates if matches_file_evidence(p, confirmed[p], hashes.get(p))]
+                        if paths:
+                            patch += git_diff_patch(top, tree_a, snap[1], paths=paths)
+                if patch:
+                    (td / 'diff.patch').write_bytes(patch)
                 with contextlib.suppress(Exception):
-                    recover_prev_from_git(d, git_before, turn_steps)
+                    recover_prev_from_git(d, git_before, [s['n'] for s in observed], expected=before)
 
             if res['stopped'] or (td / 'stop').exists():
                 status = 'stopped'
@@ -328,22 +368,24 @@ def execute_turn(sid, tid) -> dict:
                 # time instead of from before it: the person stopping a long turn must not wipe its memory (§8.17)
                 kept = status in ('stopped', 'timeout') and bool(ad.get('resume_partial')) and res['acted'] \
                     and bool(res['new_handle'] or mode in ('fresh', 'fork'))
+                replied = status == 'done' and bool(res['reply'].strip())
                 if status == 'done' or kept:
                     if res['new_handle']:
                         lease['handle'] = res['new_handle']
-                    lease['cursor'] = res['cursor']
-                    # messages it already answered mid-turn are not "new" in its next prompt (live input, §8.16)
-                    answered = res['injected'] if status == 'done' else []
-                    seen = sorted(s for s in {*(lease.get('seen') or []), *answered} if s > int(res['cursor'] or 0))
-                    if seen:
-                        lease['seen'] = seen
-                    else:
-                        lease.pop('seen', None)
+                    if replied or kept:
+                        lease['cursor'] = res['cursor']
+                        # Messages answered mid-turn are not new in the next prompt.
+                        answered = res['injected'] if replied else []
+                        seen = sorted(s for s in {*(lease.get('seen') or []), *answered} if s > int(res['cursor'] or 0))
+                        if seen:
+                            lease['seen'] = seen
+                        else:
+                            lease.pop('seen', None)
                     lease['turns'] = int(lease.get('turns') or 0) + 1
                     seat['lease'] = lease if lease.get('handle') else None
                     if kept:
                         signals.append('kept_partial')
-                if status == 'done' and res.get('handoffs'):
+                if replied and res.get('handoffs'):
                     seat['handoff_seen'] = list(dict.fromkeys([*(seat.get('handoff_seen') or []), *res['handoffs']]))[-8:]
                 if status == 'done':
                     for k in ('input', 'cache_read', 'cache_write', 'output'):
@@ -365,7 +407,7 @@ def execute_turn(sid, tid) -> dict:
         status, err_msg = 'failed', repr(ex)[:600]
         signals.append('kernel_error')
     finally:
-        if lock:
+        if lock is not None:
             ws_release(lock, sid, tid)
     res = res or {}
     return _close_turn(sid, td, seat_id, status, res.get('rc'), res.get('reply', ''), res.get('usage'), signals,
@@ -391,21 +433,19 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
     rmode = receipt_mode(load_session(sid), seat, t.get('allow_prose'))  # 8.20: decided when the turn really runs
     update_turn(td, receipt=rmode)
     trig_seqs = [x for x in (t.get('trigger'), *(t.get('drained') or ())) if x is not None]
-    rows = None
-    if t.get('retry_of'):
-        with file_lock(sdir(sid) / '.seats.lock'):
-            all_rows = load_entries(sid)
-            withheld = {i.get('seq') for i in get_seat(sid, seat_id).get('queue') or []}
-        rows = [e for e in all_rows if e['seq'] not in withheld]
+    with file_lock(sdir(sid) / '.seats.lock'):
+        all_rows = load_entries(sid)
+        withheld = {i.get('seq') for i in get_seat(sid, seat_id).get('queue') or []}
+    rows = [e for e in all_rows if e['seq'] not in withheld] if withheld else all_rows
     handoffs = []
     prompt, cursor, notes, images = build_prompt(sid, seat, mode, rows=rows, receipt=rmode, trigger_seqs=trig_seqs,
-                                               drained=t.get('retry_deferred') or (), delivered=handoffs)
+                                               drained=trig_seqs, delivered=handoffs)
     if (td / 'prompt.md').exists():
         os.replace(td / 'prompt.md', td / f'prompt.{int(time.time() * 1000)}.md')
     (td / 'prompt.md').write_bytes(prompt.encode('utf-8'))
     access = access_spec(ad, seat)
     out = norm_path(td / 'out')
-    add_dirs = [norm_path(x) for x in seat.get('add_dirs') or [] if x]
+    add_dirs = workspace_dirs(None, seat)
     scratch_tmp = None
     if needs_ws_lock(ad, seat):
         scratch_tmp = td / 'scratch' / 'tmp'
@@ -530,7 +570,7 @@ def _attempt(sid, td, t, seat, ad, exe, mode, reason, live, prober, cwd, marks) 
             elif ev == 'tool_end':  # label the step with what was run, not with the bare "ok" of its result
                 prober.poke(st['tools'].pop(data.get('id'), None) or text)
             elif ev == 'file':
-                prober.poke(text, weak=True)
+                prober.file_event(text, data)
         return None
 
     def on_line(line):

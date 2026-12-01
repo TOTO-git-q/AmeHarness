@@ -27,6 +27,7 @@ def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
     p.add_argument('--roots', nargs='*')
     sub.add_parser('sessions')
     sub.add_parser('state', parents=[common])
+    sub.add_parser('recover', parents=[common], help='resume unfinished settlement and reclaim abandoned turns')
     p = sub.add_parser('post', parents=[common])
     p.add_argument('--kind', default='msg')
     p.add_argument('--text', default=argparse.SUPPRESS)
@@ -112,6 +113,8 @@ def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
     p = sub.add_parser('_inline')
     p.add_argument('sid')
     p.add_argument('n', type=int)
+    for cmd in ('post', 'mark', 'run', 'wake'):
+        sub.choices[cmd].add_argument('--text-file', help='read the complete UTF-8 message from this file')
     return ap
 
 
@@ -124,6 +127,15 @@ def _cli_seat_patch(a, cwd):
 
 
 def _execute_cli(a, emit=out, sid=None, cwd=None):
+    if getattr(a, 'text_file', None) is not None:
+        if sid is not None:
+            raise BoardError('--text-file is only available at the local CLI')
+        if hasattr(a, 'text'):
+            raise BoardError('choose either --text or --text-file')
+        try:
+            a.text = (Path(cwd or '.') / a.text_file).read_bytes().decode('utf-8-sig')
+        except (OSError, UnicodeError) as exc:
+            raise BoardError(f'cannot read message file: {exc}') from exc
     if sid is None:
         if a.cmd == 'serve':
             import hub_server
@@ -146,6 +158,8 @@ def _execute_cli(a, emit=out, sid=None, cwd=None):
         sid = session_ref(a.session)
     if a.cmd == 'state':
         emit(get_state(sid))
+    elif a.cmd == 'recover':
+        emit({'ok': True, 'recovered': recover(sid)})
     elif a.cmd == 'post':
         body = {'kind': a.kind, 'text': getattr(a, 'text', ''), 'to': a.to, 're': a.re, 'refs': _json_arg(a.refs, cwd),
                 'data': _json_arg(a.data, cwd)}
@@ -180,15 +194,20 @@ def _execute_cli(a, emit=out, sid=None, cwd=None):
             seat = patch_seat(sid, a.id, patch) if exists and not creating else add_seat(sid, {'id': a.id, **patch})
             emit({'ok': True, 'seat': seat})
     elif a.cmd == 'run':
-        detach = bool(a.detach or (os.environ.get('HARNESS_BOARD_TURN') and not a.wait))
+        detach = bool(not a.wait and (a.detach or os.environ.get('HARNESS_BOARD_TURN')))
         t = start_turn(sid, a.seat, text=getattr(a, 'text', None), model=a.model, effort=a.effort, fresh=a.fresh,
                        detach=detach, timeout=a.timeout, refs=_json_arg(a.refs, cwd), re_=a.re,
-                       allow_prose=bool(getattr(a, 'allow_prose', False)))
+                       allow_prose=bool(getattr(a, 'allow_prose', False)),
+                       delivery_id=f'cli:{uuid.uuid4().hex}' if a.wait else None)
+        if a.wait and t.get('queued'):
+            t = wait_for_delivery(sid, a.seat, t)
         if t.get('queued'):
             emit({'ok': True, **t, 'turn': None})
             return 0
-        emit({'ok': t.get('status') in ('running', 'queued', 'done'), 'turn': t})
-        return 0 if t.get('status') in ('running', 'queued', 'done') else 1
+        outcome = turn_delivery_status(t)
+        ok = outcome == 'done' if a.wait else outcome in ('running', 'queued', 'done')
+        emit({'ok': ok, 'turn': t, **({'delivery_status': outcome} if a.wait else {})})
+        return 0 if ok else 1
     elif a.cmd == 'stop':
         emit({'ok': True, **stop(sid, a.seat, a.turn)})
     elif a.cmd == 'release':
@@ -273,7 +292,9 @@ def _run_reply_acts(sid, sess, turn, reply_seq, acts):
             # Pass the extra text through the same argument validation as an explicit --text.
             a = parser.parse_args([*argv, '--text=' + text])
         if a.cmd == 'run':
-            a.detach = True
+            # A reply action executes inside settlement. Waiting for its child
+            # would prevent the parent from releasing its seat and finishing.
+            a.detach, a.wait = True, False
         results = []
         if _execute_cli(a, results.append, sid=sid, cwd=turn.get('cwd') or sess.get('cwd')):
             result = results[-1]

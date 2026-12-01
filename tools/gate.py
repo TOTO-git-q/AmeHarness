@@ -22,7 +22,9 @@ import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,9 +37,16 @@ TAIL = 60
 SCRATCH = ('.pytest', 'pytest-', '__pycache__')  # left by test runs: reported, never committed
 
 
-def git(*args):
-    r = subprocess.run(['git', *args], cwd=ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace')
+def git(*args, env=None):
+    r = subprocess.run(['git', *args], cwd=ROOT, env=env, capture_output=True, text=True, encoding='utf-8', errors='replace')
     return r.returncode, (r.stdout or '') + (r.stderr or '')
+
+
+def checked_git(*args, env=None):
+    rc, detail = git(*args, env=env)
+    if rc:
+        raise RuntimeError(detail.strip())
+    return detail.strip()
 
 
 def tail(text, n=TAIL):
@@ -59,23 +68,31 @@ def allowed(path, allow):
 
 
 def changed_files():
-    _, out = git('status', '--porcelain', '--untracked-files=all')
-    files = []
-    for line in out.splitlines():
-        if len(line) < 4:
-            continue
-        p = line[3:].strip().strip('"')
-        if ' -> ' in p:
-            p = p.split(' -> ', 1)[1]
-        files.append(p.replace('\\', '/'))
-    return files
+    rc, out = git('status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all')
+    if rc:
+        raise RuntimeError(out.strip())
+    return [entry[3:] for entry in out.split('\0') if entry]
 
 
-def run_pytest():
+def candidate_tree(base, paths, index):
+    env = {**os.environ, 'GIT_INDEX_FILE': str(index)}
+    # Windows cannot rediscover the executable bit from the filesystem. Preserve
+    # intentional mode changes recorded in the real index for the card's paths.
+    staged = checked_git('write-tree')
+    rc, changed = git('diff', '--name-only', '-z', base, staged)
+    if rc or set(changed.split('\0')) - {'', *paths}:
+        raise RuntimeError('staged changes outside the candidate')
+    checked_git('read-tree', staged, env=env)
+    if paths:
+        checked_git('add', '-A', '--', *paths, env=env)
+    return checked_git('write-tree', env=env)
+
+
+def run_pytest(root=ROOT):
     with tempfile.TemporaryDirectory(prefix='hb-gate-hub-') as hub:
         env = {**os.environ, 'HARNESS_HUB_DIR': hub, 'PYTHONDONTWRITEBYTECODE': '1'}
         try:
-            r = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider'], cwd=ROOT, env=env,
+            r = subprocess.run([sys.executable, '-m', 'pytest', 'tests', '-q', '-p', 'no:cacheprovider'], cwd=root, env=env,
                                capture_output=True, text=True, encoding='utf-8', errors='replace',
                                timeout=PYTEST_TIMEOUT)
         except subprocess.TimeoutExpired:
@@ -85,10 +102,10 @@ def run_pytest():
     return r.returncode == 0, summary if r.returncode == 0 else tail(out)
 
 
-def run_parity():
+def run_parity(root=ROOT):
     env = {k: v for k, v in os.environ.items() if not k.startswith('HARNESS_')}
     try:
-        r = subprocess.run([sys.executable, 'tools/parity.py', '--old', OLD_KERNEL], cwd=ROOT, env=env,
+        r = subprocess.run([sys.executable, 'tools/parity.py', '--old', OLD_KERNEL], cwd=root, env=env,
                            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=PYTEST_TIMEOUT)
     except subprocess.TimeoutExpired:
         return False, False, 'parity ran past the time limit and was stopped'
@@ -96,7 +113,7 @@ def run_parity():
     lines = out.strip().splitlines()
     last = lines[-1] if lines else ''
     summary = re.fullmatch(r'PARITY (\d+)/(\d+) same', last)
-    count = len(json.loads((ROOT / 'tests' / 'parity' / 'scenarios.json').read_text(encoding='utf-8')))
+    count = len(json.loads((root / 'tests' / 'parity' / 'scenarios.json').read_text(encoding='utf-8')))
     if not summary or not count or int(summary[2]) != count:
         return False, False, tail(out, 120) or 'missing parity summary'
     same = int(summary[1])
@@ -105,11 +122,11 @@ def run_parity():
     return passed, diff, last if passed else tail(out, 120)
 
 
-def run_selftest():
+def run_selftest(root=ROOT, expected=None):
     with tempfile.TemporaryDirectory(prefix='hb-gate-hub-') as hub:
         env = {**os.environ, 'HARNESS_HUB_DIR': hub}
         try:
-            r = subprocess.run([ELECTRON, '.', '--', '--selftest'], cwd=ROOT, env=env, capture_output=True,
+            r = subprocess.run([ELECTRON, '.', '--', '--selftest'], cwd=root, env=env, capture_output=True,
                                text=True, encoding='utf-8', errors='replace', timeout=SELFTEST_TIMEOUT)
         except subprocess.TimeoutExpired:
             return False, f'selftest ran past {SELFTEST_TIMEOUT // 60} minutes and was stopped'
@@ -132,6 +149,11 @@ def run_selftest():
                                 for c in bad) or 'no checks ran'
     if not complete:
         return False, 'desktop selftest failed: ' + tail(str(data.get('errors') or 'incomplete report'))
+    if expected is not None:
+        names = Counter(c.get('id') or c.get('name') for c in checks)
+        required = Counter(expected)
+        if not required or names != required:
+            return False, f'desktop check set differs: missing={list((required - names).elements())}, unexpected={list((names - required).elements())}'
     return True, f'{len(checks)} checks passed'
 
 
@@ -151,20 +173,37 @@ def gate(card_id, commit):
     results.append(('files', not outside and bool(files),
                     'no changes' if not files else
                     ('outside the card: ' + ', '.join(outside)) if outside else f'{len(files)} changed, all allowed'))
-    rc, out = git('diff', '--check')
-    results.append(('diff', rc == 0, 'clean' if rc == 0 else tail(out, 20)))
-    dump = subprocess.run([sys.executable, 'tools/contract_dump.py'], cwd=ROOT, capture_output=True)
-    same = dump.returncode == 0 and dump.stdout == (ROOT / 'CONTRACT.md').read_bytes()
-    results.append(('contract', same, 'matches generated contract' if same else 'CONTRACT.md no longer matches the code'))
-    results.append(('pytest', *run_pytest()))
-    if (ROOT / 'tools' / 'parity.py').is_file():
-        good, differences, detail = run_parity()
-        if differences and re.search(r'^gate-parity:\s*report\s*$', text, re.M):
-            detail = 'differences reported, not blocking for this card:\n' + detail
-            good = True
-        results.append(('parity', good, detail))
-    if any(f.startswith(('ui/', 'app/', 'lenses/')) for f in files):
-        results.append(('selftest', *run_selftest()))
+    if outside or not files:
+        return False, f'GATE {card_id} FAIL — {results[0][2]}'
+    base = checked_git('rev-parse', 'HEAD')
+    with tempfile.TemporaryDirectory(prefix='hb-gate-') as tmp:
+        workspace = Path(tmp)
+        tree = candidate_tree(base, files, workspace / 'index')
+        root = workspace / 'src'
+        root.mkdir()
+        archive = workspace / 'source.tar'
+        checked_git('-c', 'core.autocrlf=false', 'archive', '--format=tar', '-o', str(archive), tree)
+        with tarfile.open(archive) as source:
+            source.extractall(root, filter='data')
+        rc, out = git('diff', '--check', base, tree)
+        results.append(('diff', rc == 0, 'clean' if rc == 0 else tail(out, 20)))
+        dump = subprocess.run([sys.executable, 'tools/contract_dump.py'], cwd=root, capture_output=True)
+        same = dump.returncode == 0 and dump.stdout == (root / 'CONTRACT.md').read_bytes()
+        results.append(('contract', same, 'matches generated contract' if same else 'CONTRACT.md no longer matches the code'))
+        results.append(('pytest', *run_pytest(root)))
+        if (root / 'tools' / 'parity.py').is_file():
+            good, differences, detail = run_parity(root)
+            if differences and re.search(r'^gate-parity:\s*report\s*$', text, re.M):
+                detail = 'differences reported, not blocking for this card:\n' + detail
+                good = True
+            results.append(('parity', good, detail))
+        if any(f.startswith(('ui/', 'app/', 'lenses/')) for f in files):
+            expected = json.loads((root / 'tests' / 'desktop-checks.json').read_text(encoding='utf-8'))
+            results.append(('selftest', *run_selftest(root, expected)))
+        latest = [f for f in changed_files() if not any(p.startswith(SCRATCH) for p in f.split('/'))]
+        stable = (base == checked_git('rev-parse', 'HEAD') and set(latest) == set(files)
+                  and candidate_tree(base, latest, workspace / 'recheck') == tree)
+        results.append(('candidate', stable, f'{base} / {tree}' if stable else 'candidate changed during verification'))
 
     ok = all(r[1] for r in results)
     lines = [f'GATE {card_id} {"PASS" if ok else "FAIL"} — {title}']
@@ -173,13 +212,15 @@ def gate(card_id, commit):
     if scratch:
         lines.append('- left-over test folders (not committed, delete them): ' + ', '.join(sorted(set(scratch))))
     if ok and commit:
-        git('add', '--', *files)
         msg = (f'{card_id}: {title}\n\nWritten by Sol from the closed task card; the gate passed '
                f'({", ".join(n for n, _, _ in results)}).\n')
-        rc, out = git('commit', '-q', '-m', msg)
-        _, head = git('rev-parse', '--short', 'HEAD')
-        lines.append(f'- commit: {head.strip()}' if rc == 0 else f'- commit: FAILED\n```\n{tail(out, 20)}\n```')
-        ok = ok and rc == 0
+        # Publish the verified tree, even if an editor writes again at this instant.
+        # A later working-tree edit stays visible, and unrelated index entries survive.
+        head = checked_git('commit-tree', tree, '-p', base, '-m', msg)
+        checked_git('restore', '--source', tree, '--staged', '--', *files)
+        rc, out = git('update-ref', '-m', f'gate: {card_id}', 'HEAD', head, base)
+        lines.append(f'- commit: {head}' if rc == 0 else f'- commit: FAILED\n{tail(out, 20)}')
+        ok = rc == 0
     return ok, '\n'.join(lines)
 
 

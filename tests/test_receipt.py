@@ -8,7 +8,7 @@ import json
 import pytest
 
 import board as B
-from conftest import directive, wait_for, runners_gone
+from conftest import directive, release, wait_for, runners_gone
 
 RECEIPT = {'status': 'done', 'completed': ['改了 a.txt 的第一行（a.txt）'], 'artifacts': ['a.txt'],
            'metrics': [{'name': 'tests', 'value': 12}], 'commands': [{'cmd': 'pytest -q', 'exit_code': 0}], 'blocker': ''}
@@ -56,6 +56,22 @@ def test_a_receipt_is_checked_cut_and_reconciled_and_others_read_it_as_untrusted
     lead_sees = B.preview(sid, 'lead')['prompt']
     assert '<worker_receipt source="fake-codex" seat="w" mode="json" trust="untrusted">' in lead_sees
     assert '"missing":["nope.txt"]' in lead_sees
+
+
+def test_receipt_does_not_claim_an_external_write_in_its_workspace(hub, sess, proj):
+    sid = _setup(hub, sess)
+    claimed = 'outside.txt'
+    receipt = {**RECEIPT, 'artifacts': [claimed]}
+    turn = B.start_turn(sid, 'w', text=directive(reply=json.dumps(receipt), hold='external-receipt'), detach=True)
+    wait_for(lambda: B.get_turn(sid, turn['id'])['pid'])
+    (proj / claimed).write_text('written outside the turn')
+    release('external-receipt')
+    turn = wait_for(lambda: t if (t := B.get_turn(sid, turn['id'])).get('reply_seq') else None, timeout=40)
+    result = _reply(sid, turn)['data']['receipt']
+    assert result['files_changed'] == [] and result['artifacts'] == []
+    assert result['files_unattributed'] == [{'path': claimed, 'change': 'A'}]
+    assert result['artifacts_unverified'] == [claimed]
+    assert B.Path(B.fs_locate(sid, 'live', proj / claimed)).read_text() == 'written outside the turn'
 
 
 def test_prose_never_reaches_the_board_and_its_markers_are_not_read(hub, sess):

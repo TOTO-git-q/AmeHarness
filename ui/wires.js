@@ -322,7 +322,8 @@ export function initWires(board, store, ui) {
       ev.stopPropagation();
       if (store.archived) return;
       k.disabled = true;
-      try { await store.api.run(e.to, {}); store.unhold?.(e); } catch (err) { toast(err.message, 'bad'); k.disabled = false; }
+      try { await store.api.run(e.to, { trigger: e.seq }); await store.refreshState(); }
+      catch (err) { toast(err.message, 'bad'); k.disabled = false; }
     };
     layer.append(k);
   }

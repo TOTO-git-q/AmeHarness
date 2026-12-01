@@ -94,7 +94,7 @@ def create_session(title='', cwd=None, roots=None, sid=None, background=False, i
 
 
 def list_sessions() -> list:
-    """Cheap: session.json + state.json per session, never the turn files."""
+    """Summarize sessions and indexed in-flight turns without scanning their histories."""
     out = []
     base = sessions_dir()
     if not base.is_dir():
@@ -109,7 +109,7 @@ def list_sessions() -> list:
         v = {k: s.get(k) for k in ('id', 'title', 'cwd', 'roots', 'lead', 'created')}
         v.update(status=s.get('status') or 'active', archived_at=s.get('archived_at'), last_ts=st.get('last_ts'),
                  seats=len(st.get('seats') or []),
-                 running=sum(1 for t in st.get('turns') or [] if t.get('status') in ('running', 'queued')),
+                 running=len(_inflight_turns(d)),
                  open_asks=sum(1 for a in st.get('asks') or [] if a.get('state') == 'open'),
                  steps=(st['steps_head'] + 1) if isinstance(st.get('steps_head'), int) else 0)
         out.append(v)
@@ -152,7 +152,7 @@ def archive_session(sid, stop_=False) -> dict:
     deadline = time.monotonic() + 60
     while True:
         with file_lock(d / '.session.lock'):
-            busy = _busy_turns(d)
+            busy = _inflight_turns(d)
             if not busy:
                 sess = load_session(sid)
                 sess.update(status='archived', archived_at=now_iso())
@@ -163,8 +163,7 @@ def archive_session(sid, stop_=False) -> dict:
             raise BoardError('session has running or queued turns', 409, running=ids)
         if time.monotonic() > deadline:
             raise BoardError('turns did not stop in time; try again', 409, running=ids)
-        for t in busy:
-            stop(sid, tid=t['id'])
+        stop_all(sid)
     save_state(sid)
     return sess
 
@@ -181,7 +180,7 @@ def delete_session(sid, confirm) -> dict:
         raise BoardError('confirm must equal the session id', 400)
     sess = load_session(sid)
     killed = []
-    for t in _busy_turns(d):
+    for t in _inflight_turns(d):
         # kill first: a stop flag seen first would let the runner close and exit on its own, racing our kill
         for pk, ck in (('runner_pid', 'runner_ctime'), ('pid', 'pid_ctime')):  # exact PID + creation time only
             if t.get(pk) and kill_tree(t[pk], t.get(ck)):

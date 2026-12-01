@@ -129,6 +129,8 @@ def fork_seat(sid, src_id, body: dict) -> dict:
     changes = {k: v for k, v in (body or {}).items() if k not in SEAT_FACTS or k == 'parent_seat'}
     ad = get_adapter(changes.get('harness') or src['harness'])
     switched = changes.get('harness', src['harness']) != src['harness']
+    if switched:
+        changes = _handoff_options(changes)
     if switched and cfg.get('access') not in (ad.get('access') or {}):
         cfg.pop('access', None)
     if not switched and 'access' not in changes:
@@ -142,6 +144,12 @@ def fork_seat(sid, src_id, body: dict) -> dict:
     ff = {'seat': src_id, 'handle': lease.get('handle') if lease.get('turns') and not switched else None,
           'seq': lease.get('cursor') if lease.get('turns') else None}
     return add_seat(sid, cfg, forked_from=ff)
+
+
+def _handoff_options(changes):
+    # Model and reasoning choices belong to the outgoing adapter. Explicit choices
+    # for the incoming adapter override its own defaults.
+    return {'model': None, 'effort': None, **changes}
 
 
 def patch_seat(sid, seat_id, patch: dict) -> dict:
@@ -171,6 +179,7 @@ def patch_seat(sid, seat_id, patch: dict) -> dict:
                     (seat.get('worktree_dir') and not repo and not under(new_cwd, old_cwd))):
                 raise BoardError('worktree_unavailable', 409)
         if 'harness' in changed:
+            changes = _handoff_options(changes)
             if 'preset' not in changes and seat.get('preset') in (get_adapter(seat['harness']).get('seat_presets') or {}):
                 changes['preset'] = None
             seat['handoff'] = new_handoff(sid, seat_id, seat.get('worktree_dir') or seat.get('cwd'))
@@ -194,7 +203,7 @@ def patch_seat(sid, seat_id, patch: dict) -> dict:
 def _seat_busy(d: Path, seat: dict) -> bool:
     rt = seat.get('running_turn')
     cur = (read_json(d / 'turns' / rt / 'turn.json', {}) or {}) if rt else {}
-    return cur.get('status') in BUSY
+    return _turn_inflight(d, cur)
 
 
 def delete_seat(sid, seat_id, force: bool = True) -> dict:
@@ -277,6 +286,9 @@ def seat_view(d: Path, seat: dict, adapters: dict, history=None) -> dict:
     rt = seat.get('running_turn')
     t = read_json(d / 'turns' / rt / 'turn.json') if rt else None
     st = t.get('status') if isinstance(t, dict) else None
+    if st not in BUSY and _turn_inflight(d, t or {}):
+        st = 'running'
+        v['settling'] = True
     v['running'] = st == 'running'
     if v['running'] and v['cache'] != 'none':
         # a turn in progress is using its conversation's cache right now; idle time counts again from when it ends

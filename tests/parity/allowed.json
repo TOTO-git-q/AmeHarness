@@ -1,6 +1,11 @@
 {
   "settlement": true,
   "scratch": true,
+  "queue_ownership": {
+    "scenario": "queue-behind-hold",
+    "intended_replies": ["第一", "第二"],
+    "legacy_prelaunch_race": ["第二", "fake reply"]
+  },
   "unclosed": {
     "kind": "msg",
     "from": "黑板",

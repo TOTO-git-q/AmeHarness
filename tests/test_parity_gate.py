@@ -83,3 +83,42 @@ def test_desktop_gate_accepts_legacy_flat_report(monkeypatch):
     result = subprocess.CompletedProcess([], 0, '{"checks":[{"name":"old","ok":true}]}', '')
     monkeypatch.setattr(gate.subprocess, 'run', lambda *args, **kwargs: result)
     assert gate.run_selftest() == (True, '1 checks passed')
+
+
+def test_desktop_gate_rejects_a_missing_or_duplicate_named_check(monkeypatch):
+    gate = module('gate')
+    result = subprocess.CompletedProcess([], 0, '{"checks":[{"name":"open","ok":true},{"name":"open","ok":true}]}', '')
+    monkeypatch.setattr(gate.subprocess, 'run', lambda *args, **kwargs: result)
+    assert gate.run_selftest(expected=['open', 'resume'])[0] is False
+
+
+def test_gate_tests_and_commits_only_the_frozen_tree(tmp_path, monkeypatch):
+    gate = module('gate')
+    repo, cards = tmp_path / 'repo', tmp_path / 'cards'
+    repo.mkdir()
+    cards.mkdir()
+    (repo / 'tools').mkdir()
+    (repo / 'tools' / 'contract_dump.py').write_text("import sys\nsys.stdout.buffer.write(b'contract\\n')")
+    (repo / 'CONTRACT.md').write_bytes(b'contract\n')
+    (repo / 'delivery.txt').write_text('baseline')
+    for args in [('init', '-q'), ('config', 'user.name', 'test'), ('config', 'user.email', 'test@local'),
+                 ('add', '.'), ('commit', '-qm', 'original')]:
+        subprocess.run(['git', *args], cwd=repo, check=True)
+    (cards / 'R6.md').write_text('# Acceptance\ngate-allow: delivery.txt\n', encoding='utf-8')
+    monkeypatch.setattr(gate, 'ROOT', repo)
+    monkeypatch.setattr(gate, 'CARDS', cards)
+    edited = repo / 'delivery.txt'
+    edited.write_text('candidate')
+    def change_during_test(snapshot):
+        assert snapshot != repo and (snapshot / edited.name).read_text() == 'candidate'
+        edited.write_text('edited during test')
+        return True, 'checks ran'
+    monkeypatch.setattr(gate, 'run_pytest', change_during_test)
+    ok, report = gate.gate('R6', True)
+    assert not ok and 'candidate changed' in report
+    assert gate.checked_git('show', 'HEAD:delivery.txt') == 'baseline'
+    monkeypatch.setattr(gate, 'run_pytest', lambda snapshot: (True, 'checks ran'))
+    ok, report = gate.gate('R6', True)
+    assert ok, report
+    assert gate.checked_git('show', 'HEAD:delivery.txt') == 'edited during test'
+    assert not gate.changed_files()

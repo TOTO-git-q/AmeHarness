@@ -1,10 +1,15 @@
 """Tests for user-selectable Hub storage drive/directory, kit/lead.md charter, and CLI turn delegation."""
 import json
 import os
+import subprocess
+import sys
+import time
 from pathlib import Path
 
+import pytest
+
 import board as B
-from conftest import ROOT, directive, wait_for
+from conftest import ROOT, directive, release, runners_gone, wait_for
 
 
 def test_hub_location_config_and_migration(tmp_path, monkeypatch):
@@ -89,3 +94,74 @@ def test_cli_run_inside_turn_auto_detaches_and_preserves_re_and_signals(sess, pr
     assert trig_entry['refs'][0]['locator'] == 'L5'
     relay_prompt = (B.sdir(sid) / 'turns' / t_relay['id'] / 'prompt.md').read_text(encoding='utf-8')
     assert 'files_changed:1' in relay_prompt
+
+
+@pytest.mark.parametrize('point', ['before_action', 'before_result'])
+def test_inbox_recovers_claim_and_reconciles_accepted_action(sess, point):
+    sid = sess['id']
+    B.add_seat(sid, {'id': 'sol', 'harness': 'fake-claude'})
+    block = B.start_turn(sid, 'sol', text=directive(hold='drop', reply='first'), detach=True)
+    wait_for(lambda: B.get_turn(sid, block['id']).get('pid'))
+    d = B.sdir(sid)
+    ib = d / 'inbox'
+    request = ib / 'req.json'
+    raw = json.dumps({'action': 'run', 'seat': 'sol', 'text': directive(reply='later')})
+
+    def submit():
+        request.write_text(raw, encoding='utf-8')
+        then = time.time() - 1
+        os.utime(request, (then, then))
+
+    submit()
+    crash = """
+import os, sys
+import board as B
+sid, point = sys.argv[1:]
+if point == 'before_action':
+    def action(*args, **kwargs):
+        os._exit(73)
+    B.do_action = action
+else:
+    remember = B._InboxEffect.remember
+    def before_result(self, key, value):
+        if key == 'result':
+            os._exit(73)
+        return remember(self, key, value)
+    B._InboxEffect.remember = before_result
+B.ingest_inbox(sid)
+"""
+    result = subprocess.run([sys.executable, '-B', '-c', crash, sid, point], cwd=ROOT, capture_output=True, timeout=30)
+    assert result.returncode == 73, result.stderr
+    assert not request.exists() and B.inbox_has_work(d)
+    assert len(B.get_seat(sid, 'sol')['queue']) == int(point == 'before_result')
+
+    assert B.ingest_inbox(sid) == [request.name]
+    assert B.ingest_inbox(sid) == []
+    q, = B.get_seat(sid, 'sol')['queue']
+    result_path = ib / 'done' / 'req.result.json'
+    receipt = B.read_json(result_path)['result']
+    assert receipt['queued'] and (receipt['delivery_id'], receipt['trigger']) == (q['delivery_id'], q['seq'])
+    release('drop')
+    wait_for(lambda: len(B.list_turns(d)) == 2 and runners_gone(sid))
+    for _ in range(2):
+        submit()
+        assert B.ingest_inbox(sid) == [request.name]
+        assert B.read_json(result_path)['result'] == receipt
+    assert B.ingest_inbox(sid) == []
+    assert not B.inbox_has_work(d)
+    assert len(B.list_turns(d)) == 2
+    assert B.list_turns(d)[1]['delivery_ids'] == [q['delivery_id']]
+    assert sum(e['text'] == directive(reply='later') for e in B.get_log(sid)) == 1
+
+
+def test_inbox_does_not_repeat_a_legacy_claim_with_unknown_outcome(sess):
+    sid = sess['id']
+    d = B.sdir(sid)
+    done = d / 'inbox' / 'done'
+    done.mkdir()
+    (done / 'old.json').write_text(json.dumps({'action': 'entry', 'text': 'maybe already written'}), encoding='utf-8')
+    assert B.inbox_has_work(d)
+    assert B.ingest_inbox(sid) == ['old.json'] and B.ingest_inbox(sid) == []
+    receipt = B.read_json(done / 'old.result.json')
+    assert not receipt['ok'] and receipt['uncertain']
+    assert B.get_log(sid) == []

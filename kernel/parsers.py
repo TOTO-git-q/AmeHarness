@@ -148,9 +148,10 @@ class ThreadJsonl(_JsonParser):
                 if 'exit_code' in item:
                     data['exit_code'] = item.get('exit_code')
                 out.append(('tool_end', item.get('command') or it, data))
-                for c in item.get('changes') or []:
-                    if isinstance(c, dict) and c.get('path'):
-                        out.append(('file', c['path'], {'kind': c.get('kind')}))
+                if it == 'file_change' and item.get('status') in (None, 'completed'):
+                    for c in item.get('changes') or []:
+                        if isinstance(c, dict) and c.get('path'):
+                            out.append(('file', c['path'], {'kind': c.get('kind')}))
         elif t == 'turn.completed' and isinstance(ev.get('usage'), dict):
             u = ev['usage']
             cached, wrote = int(u.get('cached_input_tokens') or 0), int(u.get('cache_write_input_tokens') or 0)

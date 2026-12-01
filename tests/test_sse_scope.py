@@ -10,7 +10,9 @@ def test_sse_tracks_fast_and_already_settling_turns(server, sess):
     # Connect after turn_end removed t-1 from busy but before next wrote its end.
     old = d / 'turns' / 't-1'
     old.mkdir()
+    B.write_json_atomic(old / 'turn.json', {'id': 't-1', 'status': 'done'})
     B.write_json_atomic(d / 'settling.json', {'turns': ['t-1']})
+    assert B.get_state(sid)['inflight_turns'] == ['t-1']
     sse = SSE(server['port'], f'/api/sessions/{sid}/events')
     def event(tid, kind):
         B.append_jsonl(d / 'turns' / tid / 'live.jsonl',
