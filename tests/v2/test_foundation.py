@@ -11,11 +11,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from uuid import uuid4
 
 import pytest
 
-from harness import adapters, config, contracts, store, workspace
+from harness import adapters, config, contracts, inbox, store, workspace
 
 
 @pytest.fixture
@@ -67,7 +68,7 @@ def test_schema_and_runtime_pragmas(tmp_path):
     with closing(store.connect(tmp_path)) as conn:
         assert conn.isolation_level is None
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 15000
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 2000
         assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].upper() == store.journal_mode_for_runtime()
         assert {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' "
@@ -77,7 +78,7 @@ def test_schema_and_runtime_pragmas(tmp_path):
             "idx_turns_inflight", "idx_queue_delivery", "idx_wakes_due", "idx_subtask_event_dedup", "idx_live_seq"}
         assert {r[1] for r in conn.execute("PRAGMA table_info(file_manifest)")} == {
             "session_id", "path", "size", "mtime_ns", "sha", "hash_digest", "generation"}
-        assert conn.execute("SELECT version FROM schema_migrations").fetchone()[0] == 1
+        assert [row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2]
     assert store.db_runtime_info() == {
         "sqlite_version": sqlite3.sqlite_version, "journal_mode": store.journal_mode_for_runtime(),
         "synchronous": "FULL", "wal_bug_mitigated": store.journal_mode_for_runtime() == "DELETE"}
@@ -92,13 +93,25 @@ def test_simultaneous_process_bootstrap(tmp_path):
     try:
         for proc in procs:
             output, _ = proc.communicate(timeout=30)
-            assert (proc.returncode, output.strip()) == (0, "1")
+            assert (proc.returncode, output.strip()) == (0, "2")
     finally:
         for proc in procs:
             if proc.poll() is None:
                 proc.kill()
                 proc.communicate()
-    assert len(rows(tmp_path, "SELECT * FROM schema_migrations")) == 1
+    assert len(rows(tmp_path, "SELECT * FROM schema_migrations")) == 2
+
+
+def test_v1_migration_preserves_existing_gate_without_verifying_it(tmp_path):
+    path = tmp_path / store.DB_NAME
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(store._SCHEMA_V1)
+        db.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT)")
+        db.execute("INSERT INTO schema_migrations VALUES (1, ?)", (contracts.now_iso(),))
+        db.execute("INSERT INTO gate_evidence (id,command,exit_code,passed) VALUES ('legacy','pytest',0,1)")
+        db.commit()
+    assert rows(tmp_path, "SELECT id,command,verified_execution,checkpoint_version FROM gate_evidence") == [
+        {"id": "legacy", "command": "pytest", "verified_execution": 0, "checkpoint_version": None}]
 
 
 def test_wal_and_online_backup(tmp_path, monkeypatch):
@@ -462,7 +475,7 @@ else:
 
 def test_three_quota_states_and_separate_pools(foundation):
     hub, _, _ = foundation
-    assert adapters.record_quota(hub, "claude", "claude", {"utilization": 0}, account="a")[0]["status_state"] == "0"
+    assert adapters.record_quota(hub, "claude", "claude", {"utilization": 0}, account="a")[0]["status_state"] == "zero"
     assert adapters.record_quota(hub, "claude", "claude", {}, account="b")[0]["status_state"] == "unknown"
     codex = adapters.record_quota(hub, "codex", "codex", {"primary": {"used_percent": 35}, "secondary": {}})
     assert [(p["status_state"], p["used_ratio"]) for p in codex] == [("nonzero", 0.35), ("unknown", None)]
@@ -487,4 +500,100 @@ def test_agy_quota_cache_and_subprocess_contract(foundation, tmp_path, monkeypat
     unknown, = adapters.collect_agy_quota(hub, adapter=ad, refresh=True)
     assert unknown["status_state"] == "unknown" and unknown["used_ratio"] is None
     assert adapters.get_quotas(hub, harness="agy") == [unknown]
+
+
+def test_agy_windows_and_normalized_snapshot(foundation, monkeypatch):
+    hub, _, _ = foundation
+    tsv = ("Gemini Models\tWeekly Limit Remaining\t91%\t2026-12-08T06:03:56Z\n"
+           "Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-01T11:03:56Z\n"
+           "Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-03T14:33:04Z\n"
+           "Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t\n")
+    windows = adapters.quota_windows("agy", tsv + "| other window | 25% used | resets 2026-12-08T00:00:00Z |")
+    assert windows[0] == {"window_name": "Gemini Models Weekly Limit Remaining", "used_ratio": .09,
+                          "status_state": "nonzero", "resets_at": "2026-12-08T06:03:56Z"}
+    assert [(row["used_ratio"], row["status_state"]) for row in windows] == [
+        (.09, "nonzero"), (0.0, "zero"), (1.0, "nonzero"), (None, "unknown"), (.25, "nonzero")]
+    assert windows[3]["resets_at"] is None
+    empty = adapters.quota_snapshot(hub)
+    assert [row["vendor"] for row in empty] == ["anthropic", "openai", "google"]
+    assert all(row["status_state"] == "unknown" and row["source"] is row["observed_at"] is None for row in empty)
+    adapters.record_quota(hub, "claude", "claude", {"utilization": 0.0})
+    adapters.record_quota(hub, "codex", "codex", {"primary": {"used_percent": 15}})
+    assert [row["status_state"] for row in adapters.quota_snapshot(hub)] == ["zero", "nonzero", "unknown"]
+    monkeypatch.setattr(adapters, "resolve_exe", lambda *_: ["agy.exe"])
+
+    def probe(argv, *_args, **_kwargs):
+        assert argv == ["agy.exe", "-p", "/quota"]
+        return subprocess.CompletedProcess(argv, 0, stdout=tsv)
+
+    monkeypatch.setattr(adapters, "_run_cli", probe)
+    with store.write_transaction(hub) as db:
+        snapshots = adapters.quota_snapshot(hub, refresh=True, conn=db)
+        assert snapshots == adapters.quota_snapshot(hub, conn=db)
+    assert all(row["observed_at"] and row["source"] == "agy" for row in snapshots)
+    assert [row["used_ratio"] for row in snapshots] == [1.0, 1.0, .09]
+    assert [len(row["windows"]) for row in snapshots] == [3, 3, 2]
+
+
+@pytest.mark.parametrize("name", ["log.jsonl", "state.json"])
+def test_unimported_session_is_preserved(foundation, name):
+    hub, cwd, _ = foundation
+    source = hub / "sessions" / "legacy" / name
+    source.parent.mkdir()
+    original = b'{"old-record":12}\nunfinished legacy line'
+    source.write_bytes(original)
+    for action in (lambda: store.create_session(hub, "Legacy", cwd, session_id="legacy"),
+                   lambda: store.project_state_snapshot(hub, "legacy")):
+        with pytest.raises(contracts.BoardError) as error:
+            action()
+        assert error.value.status == 409 and str(source) in str(error.value)
+        assert source.read_bytes() == original
+    assert rows(hub, "SELECT id FROM sessions WHERE id='legacy'") == []
+    if name == "state.json":
+        assert not source.with_name("log.jsonl").exists()
+
+
+def test_begin_contention_has_one_retry_deadline(foundation, monkeypatch):
+    hub, _, sid = foundation
+    monkeypatch.setattr(store, "_BUSY_DEADLINE_SEC", .25)
+    with store.write_transaction(hub):
+        start = time.monotonic()
+        with pytest.raises(contracts.BoardError) as error:
+            store.append_entry(hub, sid, text="contention")
+        assert .20 <= time.monotonic() - start < 1.5
+    assert error.value.status == 503 and error.value.extra["retryable"]
+    assert str(hub / store.DB_NAME) in str(error.value)
+    assert store.append_entry(hub, sid, text="retry")["seq"] == 1
+
+
+def test_mark_validates_target_and_words_before_appending(foundation):
+    hub, _, sid = foundation
+    ask = store.append_entry(hub, sid, kind="ask", text="question")
+    with pytest.raises(contracts.BoardError) as error:
+        inbox.do_action(hub, sid, "mark", {"re": ask["seq"], "op": "resovle"})
+    assert error.value.status == 400 and error.value.extra["allowed_ops"] == ["dismiss", "done", "resolve"]
+    assert len(store.get_log(hub, sid)) == 1
+    inbox.do_action(hub, sid, "mark", {"re": ask["seq"], "op": "resolve"})
+    with pytest.raises(contracts.BoardError, match="state resolved"):
+        inbox.do_action(hub, sid, "mark", {"re": ask["seq"], "op": "resolve"})
+    msg = store.append_entry(hub, sid, text="ordinary message")
+    with pytest.raises(contracts.BoardError, match="allowed operations: none"):
+        inbox.do_action(hub, sid, "mark", {"re": msg["seq"], "op": "pin"})
+    assert sum(row["kind"] == "mark" for row in store.get_log(hub, sid)) == 1
+
+
+def test_hub_pointer_precedence(tmp_path, monkeypatch):
+    monkeypatch.delenv("HARNESS_HUB_DIR", raising=False)
+    monkeypatch.delenv("HARNESS_HUB_POINTER", raising=False)
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    pointer = tmp_path / "HarnessBoard" / "hub.json"
+    pointer.parent.mkdir()
+    pointer.write_text(json.dumps({"hub_dir": str(tmp_path / "shared")}), encoding="utf-8")
+    if os.name == "nt":
+        assert config.hub() == tmp_path / "shared"
+    monkeypatch.setenv("HARNESS_HUB_POINTER", str(pointer))
+    assert config.hub() == tmp_path / "shared"
+    monkeypatch.setenv("HARNESS_HUB_DIR", str(tmp_path / "isolated"))
+    assert config.hub() == tmp_path / "isolated"
+    assert config.hub(tmp_path / "direct") == tmp_path / "direct"
 

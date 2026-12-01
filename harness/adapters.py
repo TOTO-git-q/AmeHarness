@@ -976,7 +976,7 @@ def quota_status(used_ratio):
     if (isinstance(used_ratio, bool) or not isinstance(used_ratio, (int, float))
             or not math.isfinite(used_ratio) or used_ratio < 0):
         return "unknown"
-    return "0" if used_ratio == 0 else "nonzero"
+    return "zero" if used_ratio == 0 else "nonzero"
 
 
 def _reset_time(value):
@@ -1010,6 +1010,20 @@ def quota_windows(format_name, value):
         except ValueError:
             windows = []
             for line in value.splitlines():
+                columns = [column.strip() for column in line.split("\t")]
+                if len(columns) == 4:
+                    group, window, amount, resets = columns
+                    if not group or not window:
+                        continue
+                    ratio = None
+                    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?%", amount):
+                        ratio = float(amount[:-1]) / 100.0
+                        if "remaining" in window.casefold():
+                            ratio = 1.0 - ratio
+                        ratio = round(max(0.0, min(1.0, ratio)), 4)
+                    windows.append(_quota_observation(f"{group} {window}",
+                                                     {"used_ratio": ratio, "resets_at": resets}))
+                    continue
                 match = re.fullmatch(r"\s*[|*\- ]*(.+?)\s*(?::|\|)\s*(\d+(?:\.\d+)?)%\s*(used|remaining)"
                                      r"\s*(?:(?:\||[,;])\s*resets?\s*(?:at\s*)?([^|]+))?\s*\|?\s*",
                                      line, flags=re.IGNORECASE)
@@ -1073,6 +1087,35 @@ def get_quotas(hub_dir, *, harness=None, conn=None):
         return store._select_all(db, "SELECT * FROM quotas WHERE harness=? ORDER BY pool_key", harness)
 
 
+def quota_snapshot(root, *, refresh=False, conn=None) -> list[dict]:
+    """Return all supported vendors, with each channel's individual observations."""
+    definitions = load_adapters(root)
+    if refresh and "agy" in definitions:
+        collect_agy_quota(root, adapter=definitions["agy"], refresh=True, conn=conn)
+    vendors = {name: [] for name in ("anthropic", "openai", "google")}
+    for row in get_quotas(root, conn=conn):
+        vendor = (row["vendor"] or definitions.get(row["harness"], {}).get("vendor") or "").casefold()
+        names = (vendor,)
+        if row["source"] == "agy" and (row["window_name"] or "").casefold().startswith("claude and gpt models "):
+            names = ("anthropic", "openai")
+        ratio = 1.0 if row["status_state"] == "exhausted" else row["used_ratio"]
+        state = quota_status(ratio)
+        pool = {**row, "status_state": state, "used_ratio": ratio if state != "unknown" else None,
+                "observed_at": row["updated_at"]}
+        for name in names:
+            if name in vendors:
+                vendors[name].append({**pool, "vendor": name})
+    snapshot = []
+    for vendor, pools in vendors.items():
+        selected = max(pools, key=lambda row: (row["status_state"] != "unknown", row["used_ratio"] or 0,
+                                               row["observed_at"] or ""), default={})
+        snapshot.append({"vendor": vendor, "status_state": selected.get("status_state", "unknown"),
+                         "used_ratio": selected.get("used_ratio"),
+                         "source": selected.get("source"), "observed_at": selected.get("observed_at"),
+                         "pools": pools, "windows": pools})
+    return snapshot
+
+
 def record_stream_quota(hub_dir, harness, event, *, account=None, conn=None):
     name, _, data = event
     if name != "quota":
@@ -1080,17 +1123,16 @@ def record_stream_quota(hub_dir, harness, event, *, account=None, conn=None):
     return record_quota(hub_dir, harness, data["format"], data["value"], account=account, conn=conn)
 
 
-def collect_agy_quota(hub_dir, *, harness="agy", account=None, adapter=None, refresh=False):
+def collect_agy_quota(hub_dir, *, harness="agy", account=None, adapter=None, refresh=False, conn=None):
     """Refresh the local CLI quota at most every 15 minutes per account by default."""
     root = hub(hub_dir)
     ad = adapter if adapter is not None else get_adapter(harness, root)
-    lock = hashlib.sha256(store.dumps([harness, account]).encode()).hexdigest()
-    with store._projection_lock(root / "quota-locks" / (lock + ".lock")):
-        with closing(store.connect(root)) as db:
-            cached = store._select_one(db, "SELECT MAX(updated_at) AS ts FROM quotas "
-                                       "WHERE harness=? AND source='agy' AND account IS ?", harness, account)
+
+    def collect(db):
+        cached = store._select_one(db, "SELECT MAX(updated_at) AS ts FROM quotas "
+                                   "WHERE harness=? AND source='agy' AND account IS ?", harness, account)
         if not refresh and cached["ts"] and datetime.now(timezone.utc) - datetime.fromisoformat(cached["ts"]) < timedelta(minutes=15):
-            return [row for row in get_quotas(root, harness=harness) if row["source"] == "agy"
+            return [row for row in get_quotas(root, harness=harness, conn=db) if row["source"] == "agy"
                     and row["account"] == account and row["updated_at"] == cached["ts"]]
         try:
             argv = resolve_exe(harness, ad)
@@ -1098,5 +1140,12 @@ def collect_agy_quota(hub_dir, *, harness="agy", account=None, adapter=None, ref
             value = result.stdout if result.returncode == 0 else {}
         except (BoardError, OSError, subprocess.SubprocessError):
             value = {}
-        return record_quota(root, harness, "agy", value, account=account, vendor=ad.get("vendor"), replace=True)
+        return record_quota(root, harness, "agy", value, account=account, vendor=ad.get("vendor"),
+                            replace=True, conn=conn)
+
+    if conn is not None:
+        return collect(conn)
+    lock = hashlib.sha256(store.dumps([harness, account]).encode()).hexdigest()
+    with store._projection_lock(root / "quota-locks" / (lock + ".lock")), closing(store.connect(root)) as db:
+        return collect(db)
 

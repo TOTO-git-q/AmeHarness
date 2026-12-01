@@ -7,7 +7,7 @@ import os
 import time
 
 from . import config, store, workspace
-from .contracts import BoardError, HUMAN, now_iso
+from .contracts import BoardError, HUMAN, PROPOSE_OPS, TRANSITIONS, now_iso
 from .markers import act_policy, acting_seats
 
 
@@ -32,6 +32,18 @@ def _mark(hub_dir, sid, body, sender, db):
                                        (sid, int(seq))).fetchone())
     if not target:
         raise BoardError(f"no entry #{seq}", 404)
+    kind, state = target["kind"], target["state"]
+    words = config.dflt("words", fallback={}, hub_dir=hub_dir)
+    allowed = {name for name, (states, _) in TRANSITIONS.get(kind, {}).items() if state in states}
+    if state == "open" and isinstance((target["data"] or {}).get("propose"), dict):
+        allowed.update(PROPOSE_OPS)
+    for name, policy in words.get(kind, {}).get("ops", {}).items():
+        if isinstance(policy, dict) and policy.get("on") and state not in policy["on"]:
+            allowed.discard(name)
+    if not isinstance(op, str) or op not in allowed:
+        operations = sorted(allowed)
+        raise BoardError(f"invalid mark {op!r} for {kind} in state {state}; "
+                         f"allowed operations: {', '.join(operations) or 'none'}", 400, allowed_ops=operations)
     entry = store.append_entry(hub_dir, sid, kind="mark", from_seat=sender, re=seq,
                                to=body.get("to") or ([target["from_seat"]] if op == "veto" else []),
                                text=body.get("text"), data={**(body.get("data") or {}), "op": op}, conn=db)
