@@ -63,7 +63,7 @@ def test_schema_and_runtime_pragmas(tmp_path):
         schema_migrations sessions seats entries turns settle_effects turn_queue deliveries wakes inbox_requests
         workspace_locks workspace_waiters steps step_files file_manifest projects continuations gate_evidence quotas
         cli_caps heartbeat_log meta_guards turn_tokens approvals browser_instances browser_bindings subtasks
-        subtask_events subtask_conflicts turn_live_events
+        subtask_events subtask_conflicts turn_live_events turn_api_calls
     """.split())
     with closing(store.connect(tmp_path)) as conn:
         assert conn.isolation_level is None
@@ -78,7 +78,7 @@ def test_schema_and_runtime_pragmas(tmp_path):
             "idx_turns_inflight", "idx_queue_delivery", "idx_wakes_due", "idx_subtask_event_dedup", "idx_live_seq"}
         assert {r[1] for r in conn.execute("PRAGMA table_info(file_manifest)")} == {
             "session_id", "path", "size", "mtime_ns", "sha", "hash_digest", "generation"}
-        assert [row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2]
+        assert [row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3]
     assert store.db_runtime_info() == {
         "sqlite_version": sqlite3.sqlite_version, "journal_mode": store.journal_mode_for_runtime(),
         "synchronous": "FULL", "wal_bug_mitigated": store.journal_mode_for_runtime() == "DELETE"}
@@ -93,13 +93,13 @@ def test_simultaneous_process_bootstrap(tmp_path):
     try:
         for proc in procs:
             output, _ = proc.communicate(timeout=30)
-            assert (proc.returncode, output.strip()) == (0, "2")
+            assert (proc.returncode, output.strip()) == (0, "3")
     finally:
         for proc in procs:
             if proc.poll() is None:
                 proc.kill()
                 proc.communicate()
-    assert len(rows(tmp_path, "SELECT * FROM schema_migrations")) == 2
+    assert len(rows(tmp_path, "SELECT * FROM schema_migrations")) == 3
 
 
 def test_v1_migration_preserves_existing_gate_without_verifying_it(tmp_path):
