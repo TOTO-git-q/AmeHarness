@@ -12,6 +12,7 @@ import time
 import uuid
 from collections import deque
 from contextlib import closing, contextmanager
+from functools import wraps
 from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -24,6 +25,10 @@ from .workspace import process_create_time
 class BrowserPaused(BoardError):
     def __init__(self):
         super().__init__("browser automation paused for human takeover", 409)
+
+
+_CDP_ERRORS = (BoardError, OSError, ValueError, http.client.HTTPException)
+_UNCONFIRMED = ("pending", "sending", "needs_reconciliation")
 
 
 def _taken_over(db):
@@ -394,28 +399,49 @@ class BrowserManager:
     def bind(self, session_id, seat_id, instance_id, cdp_target_id, *, binding_id=None, page_url=None,
              conversation_id=None, job_id=None):
         """Bind an exclusive CDP page, recording the URL read from that page."""
-        binding_id = binding_id or uuid.uuid4().hex
         with automation_guard(self.hub_dir):
-            with closing(store.connect(self.hub_dir)) as db:
-                instance = db.execute("SELECT * FROM browser_instances WHERE id=? AND hub_id=?",
-                                      (instance_id, self.hub_id)).fetchone()
-            if not instance:
-                raise BoardError("browser instance not found", 404)
-            observed = self._target(dict(instance), cdp_target_id)["url"]
-            if page_url is not None and observed != page_url:
-                raise BoardError("bound browser tab is on a different URL", 409)
-            _verify_conversation_url(observed, conversation_id)
-            with store.write_transaction(self.hub_dir) as db:
-                if db.execute("SELECT 1 FROM browser_bindings WHERE id=? OR (instance_id=? AND cdp_target_id=?)",
-                              (binding_id, instance_id, cdp_target_id)).fetchone():
+            return self._bind_target(instance_id, session_id, seat_id, cdp_target_id, page_url, conversation_id,
+                                     binding_id=binding_id or uuid.uuid4().hex, job_id=job_id)
+
+    def _bind_target(self, instance_id, session_id, seat_id, target_id, url, conversation_id, *,
+                     binding_id=None, job_id=None, conn=None):
+        with store._read_snapshot(self.hub_dir, conn) as db:
+            instance = db.execute("SELECT * FROM browser_instances WHERE id=? AND hub_id=?",
+                                  (instance_id, self.hub_id)).fetchone()
+            _require_automation(db)
+        if not instance:
+            raise BoardError("browser instance not found", 404)
+        observed = self._target(dict(instance), target_id)["url"]
+        if url is not None and observed != url:
+            raise BoardError("bound browser tab is on a different URL", 409)
+        _verify_conversation_url(observed, conversation_id)
+        with store.write_transaction(self.hub_dir, conn=conn) as db:
+            _require_automation(db)
+            current = db.execute("SELECT * FROM browser_instances WHERE id=?", (instance_id,)).fetchone()
+            if current != instance:
+                raise BoardError("browser instance changed during target verification", 409)
+            previous = db.execute(
+                "SELECT * FROM browser_bindings WHERE instance_id=? AND cdp_target_id=?", (instance_id, target_id),
+            ).fetchone()
+            if previous:
+                if binding_id is not None or (previous["session_id"], previous["seat_id"]) != (session_id, seat_id):
+                    raise BoardError("browser tab or binding identifier already in use", 409)
+                binding_id = previous["id"]
+                conversation_id = conversation_id or previous["conversation_id"]
+                _verify_conversation_url(observed, conversation_id)
+                if (observed, conversation_id) != (previous["page_url"], previous["conversation_id"]):
+                    db.execute("UPDATE browser_bindings SET page_url=?,conversation_id=?,updated_at=? WHERE id=?",
+                               (observed, conversation_id, now_iso(), binding_id))
+            else:
+                binding_id = binding_id or uuid.uuid4().hex
+                if db.execute("SELECT 1 FROM browser_bindings WHERE id=?", (binding_id,)).fetchone():
                     raise BoardError("browser tab or binding identifier already in use", 409)
                 db.execute(
                     "INSERT INTO browser_bindings (id,session_id,seat_id,instance_id,cdp_target_id,page_url,"
                     "conversation_id,job_id,submission_state,updated_at) VALUES (?,?,?,?,?,?,?,?,'idle',?)",
-                    (binding_id, session_id, seat_id, instance_id, cdp_target_id, observed,
-                     conversation_id, job_id, now_iso()),
+                    (binding_id, session_id, seat_id, instance_id, target_id, observed, conversation_id, job_id, now_iso()),
                 )
-                return self._binding(db, binding_id)
+            return self._binding(db, binding_id)
 
     def begin_takeover(self, binding_id):
         with _browser_lock(self.hub_dir):
@@ -437,10 +463,21 @@ class BrowserManager:
                 binding = self._binding(db, binding_id)
             if not binding["takeover_active"]:
                 return binding
-            self._tab(binding, url=binding["page_url"])
+            url, status = binding["page_url"], binding["submission_state"]
+            try:
+                observed = self._tab(binding)["url"]
+                if binding["conversation_id"] and urlsplit(observed).netloc != urlsplit(url).netloc:
+                    raise BoardError("bound conversation changed origin", 409)
+                _verify_conversation_url(observed, binding["conversation_id"])
+                if observed != url and status in _UNCONFIRMED:
+                    status = "needs_reconciliation"
+                url = observed
+            except _CDP_ERRORS:
+                status = "needs_reconciliation"
             with store.write_transaction(self.hub_dir) as db:
-                db.execute("UPDATE browser_bindings SET takeover_active=0,updated_at=? WHERE id=?",
-                           (now_iso(), binding_id))
+                # A concurrent operator abandonment may already have released the flag.
+                db.execute("UPDATE browser_bindings SET takeover_active=0,page_url=?,submission_state=?,updated_at=? "
+                           "WHERE id=? AND takeover_active=1", (url, status, now_iso(), binding_id))
                 return self._binding(db, binding_id)
 
     def _clear_frames(self):
@@ -499,20 +536,27 @@ class BrowserManager:
             with closing(_CDP(tab["webSocketDebuggerUrl"], binding["cdp_port"])) as cdp:
                 return cdp.call(methods[kind], **params)
 
-    def record_submission(self, binding_id, job_id, message_ordinal, *, conn=None):
+    def record_submission(self, binding_id, job_id, message_ordinal, *, conn=None, submission_state="pending"):
         """Persist send intent before clicking. Only a fresh intent authorizes a click."""
         if not isinstance(job_id, str) or not job_id or type(message_ordinal) is not int or message_ordinal < 1:
             raise BoardError("a job id and positive message ordinal are required")
+        if submission_state not in ("pending", "sending"):
+            raise BoardError("invalid browser send intent state")
         with store.write_transaction(self.hub_dir, conn=conn) as db:
             _require_automation(db)
             row = self._binding(db, binding_id)
             current = row["message_ordinal"]
             if (job_id, message_ordinal) == (row["job_id"], current):
                 return {**row, "should_send": False}
-            if row["submission_state"] == "pending" or message_ordinal != current + 1:
+            if row["submission_state"] in _UNCONFIRMED or message_ordinal != current + 1:
                 raise BoardError("previous browser submission must be reconciled", 409)
-            db.execute("UPDATE browser_bindings SET job_id=?,message_ordinal=?,submission_state='pending',"
-                       "updated_at=? WHERE id=?", (job_id, message_ordinal, now_iso(), binding_id))
+            if submission_state == "sending" and db.execute(
+                "SELECT 1 FROM browser_bindings WHERE session_id=? AND seat_id=? AND id<>? AND job_id=? "
+                "AND message_ordinal>0 LIMIT 1", (row["session_id"], row["seat_id"], binding_id, job_id),
+            ).fetchone():
+                return {**row, "should_send": False}
+            db.execute("UPDATE browser_bindings SET job_id=?,message_ordinal=?,submission_state=?,"
+                       "updated_at=? WHERE id=?", (job_id, message_ordinal, submission_state, now_iso(), binding_id))
             return {**self._binding(db, binding_id), "should_send": True}
 
     def confirm_submission(self, binding_id, job_id, message_ordinal, *, page_url=None, conversation_id=None):
@@ -560,6 +604,31 @@ class BrowserManager:
                                "conversation_id=?,updated_at=? WHERE id=?",
                                (actual_url, conversation, now_iso(), binding_id))
                 return self._binding(db, binding_id)
+
+
+def bind_target(root, *, instance_id, session_id, seat_id, target_id, url, conversation_id=None, conn=None) -> dict:
+    """Upsert a verified page for its owning session and seat, preserving send state."""
+    for value, label in ((instance_id, "browser instance id"), (session_id, "session id"), (seat_id, "seat id"),
+                         (target_id, "CDP target id"), (url, "page URL")):
+        _identifier(value, label)
+    manager = BrowserManager(root)
+    return manager._bind_target(instance_id, session_id, seat_id, target_id, url, conversation_id, conn=conn)
+
+
+def abandon_takeover(root, instance_id, *, reason="operator_abandoned", conn=None) -> dict:
+    """Release takeover for an instance even when CDP or its page is unavailable."""
+    manager = BrowserManager(root)
+    _identifier(reason, "abandonment reason")
+    with store.write_transaction(manager.hub_dir, conn=conn) as db:
+        if not db.execute("SELECT 1 FROM browser_instances WHERE id=? AND hub_id=?",
+                          (instance_id, manager.hub_id)).fetchone():
+            raise BoardError("browser instance not found", 404)
+        rows = db.execute(
+            "UPDATE browser_bindings SET takeover_active=0,submission_state='needs_reconciliation',updated_at=? "
+            "WHERE instance_id=? AND takeover_active=1 RETURNING *", (now_iso(), instance_id),
+        )
+        bindings = [dict(row) for row in rows]
+        return {"instance_id": instance_id, "reason": reason, "abandoned": len(bindings), "bindings": bindings}
 
 
 def _reject_gate_claim(value):
@@ -628,7 +697,7 @@ def register_subtask(hub_dir, session_id, task_id, attempt=1, *, parent_turn_id=
 _EVENT_FIELDS = ("producer_seq", "action_id", "kind", "source", "target_summary", "artifact_ref", "payload")
 _TERMINAL = {"completed", "failed", "cancelled"}
 _TASK_STATUS = {
-    "start": "running", "started": "running", "task_started": "running",
+    "start": "running", "started": "running", "task_started": "running", "running": "running",
     "action_started": "running", "waiting_human": "waiting_human", "blocked": "blocked",
     "completed": "completed", "failed": "failed", "cancelled": "cancelled",
 }
@@ -645,6 +714,8 @@ def _journal_event(db, key, task, event, *, parent_summary=False):
     if producer_seq is not None and (type(producer_seq) is not int or producer_seq < 0):
         raise BoardError("producer_seq must be a nonnegative integer")
     data = {field: event.get(field) for field in _EVENT_FIELDS}
+    if data["kind"] == "done":
+        data["kind"] = "completed"
     for field in ("action_id", "source", "target_summary", "artifact_ref"):
         if data[field] is not None and not isinstance(data[field], str):
             raise BoardError(f"{field} must be a string")
@@ -658,6 +729,8 @@ def _journal_event(db, key, task, event, *, parent_summary=False):
     stamp = now_iso()
     if previous:
         existing = {field: previous[field] for field in _EVENT_FIELDS}
+        if existing["kind"] == "done":
+            existing["kind"] = "completed"
         existing_json = json.dumps(existing, ensure_ascii=False, sort_keys=True)
         incoming_json = json.dumps(data, ensure_ascii=False, sort_keys=True)
         if existing_json == incoming_json:
@@ -685,7 +758,7 @@ def _journal_event(db, key, task, event, *, parent_summary=False):
         status = data["payload"].get("status")
     else:
         status = _TASK_STATUS.get(data["kind"])
-    current = task["status"]
+    current = "completed" if task["status"] == "done" else task["status"]
     if producer_seq is not None and status and status not in _TERMINAL:
         placeholders = ",".join("?" for _ in _TASK_STATUS)
         newer = db.execute(
@@ -708,8 +781,7 @@ def _journal_event(db, key, task, event, *, parent_summary=False):
     return {**store.row_dict(db.execute(lookup, (*key, event_id)).fetchone()), "dedup": False, "conflict": False}
 
 
-def ingest_subtask_event(hub_dir, session_id, task_id, attempt, event=None, *, conn=None, **fields):
-    """Accept a caller report and assign its authoritative sequence in the Hub."""
+def _ingest_legacy_event(hub_dir, session_id, task_id, attempt, event=None, *, conn=None, **fields):
     key = _subtask_key(session_id, task_id, attempt)
     if event is not None and fields:
         raise BoardError("provide a subtask event or event fields")
@@ -722,6 +794,62 @@ def ingest_subtask_event(hub_dir, session_id, task_id, attempt, event=None, *, c
         if task is None:
             raise BoardError("subtask attempt not found", 404)
         return _journal_event(db, key, task, event)
+
+
+def _accept_legacy_events(ingest):
+    # The CLI and HTTP facade still forward the Wave C event envelope.
+    @wraps(ingest)
+    def accept(root, sid, *args, **fields):
+        if args or "attempt" in fields:
+            return _ingest_legacy_event(root, sid, *args, **fields)
+        return ingest(root, sid, **fields)
+    return accept
+
+
+@_accept_legacy_events
+def ingest_subtask_event(root, sid, *, parent_turn_id, attempt_id=1, event_id, task_id, status,
+                         summary="", provenance="self_reported", payload=None, conn=None) -> dict:
+    """Record the parent's event and update the task attempt in the same transaction."""
+    key = _subtask_key(sid, task_id, attempt_id)
+    _identifier(parent_turn_id, "parent turn id")
+    # The MCP bridge carries legacy event metadata through the payload.
+    metadata = payload if isinstance(payload, dict) else {}
+    parent_task_id, native_task_id = metadata.get("parent_task_id"), metadata.get("native_task_id")
+    event = {"event_id": event_id, "kind": status, "target_summary": summary or metadata.get("target_summary"),
+             "source": provenance, "payload": payload}
+    event.update({key: metadata[key] for key in ("producer_seq", "action_id", "artifact_ref") if key in metadata})
+    _reject_gate_claim(event)
+    with store.write_transaction(root, conn=conn) as db:
+        _require_automation(db)
+        task = _subtask(db, key)
+        if task is None:
+            if parent_task_id is not None and (parent_task_id == task_id or not db.execute(
+                "SELECT 1 FROM subtasks WHERE session_id=? AND parent_turn_id=? AND task_id=?",
+                (sid, parent_turn_id, _identifier(parent_task_id, "parent task id")),
+            ).fetchone()):
+                raise BoardError("parent task must belong to this turn")
+            parent = db.execute("SELECT project_id FROM turns WHERE session_id=? AND id=?",
+                                (sid, parent_turn_id)).fetchone()
+            task = register_subtask(root, *key, parent_turn_id=parent_turn_id, parent_task_id=parent_task_id,
+                                    native_task_id=native_task_id, project_id=parent[0] if parent else None, conn=db)
+        elif task["parent_turn_id"] != parent_turn_id:
+            raise BoardError("subtask attempt does not belong to the parent turn", 403)
+        elif any(value is not None and task[name] != value for name, value in
+                 (("parent_task_id", parent_task_id), ("native_task_id", native_task_id))):
+            raise BoardError("subtask identity has already been set", 409)
+        return _journal_event(db, key, task, event)
+
+
+def list_subtask_conflicts(root, sid, *, parent_turn_id=None, conn=None) -> list[dict]:
+    """Read conflicting envelopes in recording order within the selected parent."""
+    sql = ("SELECT c.*, t.parent_turn_id FROM subtask_conflicts c JOIN subtasks t "
+           "USING (session_id, task_id, attempt) WHERE c.session_id=?")
+    args = [sid]
+    if parent_turn_id is not None:
+        sql += " AND t.parent_turn_id=?"
+        args.append(parent_turn_id)
+    with store._read_snapshot(root, conn) as db:
+        return [store.row_dict(row) for row in db.execute(sql + " ORDER BY c.id", args)]
 
 
 def replay_subtask_events(hub_dir, session_id, after_hub_seq=0, task_id=None):
