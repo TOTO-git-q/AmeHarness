@@ -1,6 +1,6 @@
 # Harness v2 最终施工 SSOT
 
-**当前施工位置（2026-12-01）**　生产参照为 `master@8145c9e`。R01–R05 整合及 R06 已在 `overhaul-v2@d458218c` 完成固定候选验收。生产切换 R7 待阿P裁定，P2–P8 继续按第四节推进。[本轮证据总表](construction/r6-acceptance/README.md)
+**当前施工位置（2026-12-01）**　生产参照为 `master@8145c9e`（[legacy](E:/dev/harness-board) 未改动）。**Route B 留壳换核重写**已在 `E:\dev\harness-board-v2` 的 `v2-arch` 分支完成全部构建、双路易用性收敛（K1+K2）、Wave C2 前端/Electron 收敛与 Wave D 全栈验收（Windows `tests/v2` `225 passed`、WSL Ubuntu `tests/v2` `225 passed`、真实 Electron `--selftest` `60/60 passed`、真机 `board.py quota --refresh`、真实 `orchestra` 全功能冒烟 `skipped: []`、`CONTRACT.md` 已刷新）。生产切换 R7 待阿P裁定。[本轮证据总表](construction/r6-acceptance/README.md)
 
 本仓根目录的 `SSOT.md` 是主控、施工席、复核席和 gate 共用的施工正本。阿P通过主对话作决定。[产品规矩](PRODUCT_RULES.md)约束实现。旧计划、黑板记录和评审提供设计细节与证据。范围、决定、队列或验收有变化时，主控先更新本页相应条目，再更新有关工单。README 和旧计划入口只放链接。
 
@@ -44,6 +44,7 @@
 | R3–R5 合并卡 R2b | `b57ec3a`，gate 记录 266 项 pytest 和 12/12 对拍。七步结算、临时目录与推送已有实现 | R6 复验 Daybreak 六项和文件归属，沿正常、停止、重试、恢复四条路径核查责任 |
 | 使用体验补丁 | `deb7988`，274 项 pytest（125+89+60），12/12 对拍。增加派活能力、Web 预设、包身份与换班摘要 | R6-01 对账四家的 `dispatch` 键、Web 预设、权限校验、状态输出及夹具变动。P2 接手真实能力探测 |
 | R6 / R7、P2–P8 | R6 已完成固定候选签收。R7 尚未合并或更新桌面包。P2 仅部分起步 | 以第四节队列推进。历史上的时间估算、额度快照不作为开工条件 |
+| Route B `v2-arch` | `7effd60`（Wave A）→ `c714689`（Wave B）→ `e9cef57`（Wave C1 删旧 `kernel/`）→ `c657ead`/`153bdeb`（K1+K2 内核易用性收敛）→ `044308d`/`7704e53`（Wave C2 前端手感与多会话收敛）→ Wave D 全栈验收 | Windows `225 passed`、WSL Ubuntu `225 passed`、Electron `--selftest` `60/60 passed`（零错误无残留）、`quota --refresh` 三家可用、`orchestra` `skipped: []`、`CONTRACT.md` 已同步。等待阿P确认 R7 合入 `E:\dev\harness-board` |
 
 [R2b 工单和验收](<../../claude workspace/harness-overhaul/tasks/R2b.md>) · [席位回归](tests/test_dispatch.py) · [Web 回归](tests/test_gemini_web.py)
 
@@ -218,4 +219,4 @@ Hub 作为日志的单一写入者，在接收时分配回合内递增序号，�
 1. 主控从队列取最前面已获准且依赖完成的一项。Claude 按既有分工写具体工单，列允许改动的文件、逐步做法、测试断言、跑法、验收，并引用本页工作项和适用的 DB、UX 或 LT 编号。后端交 Sol。前端交网页 Gemini 产出 diff，Sol 按工单应用。Claude 做本机复核，gate 独立跑验收。真实席位不可用时，记录采用的替代路径和剩余验证。
 2. 重构、功能增量和回归修复分别标记。施工席交回执，gate 核验实际变更范围、`git diff --check`、生成合同、测试、对拍，有界面改动加桌面自检。失败把原文送回同一卡。连续两次失败或工单缺设计决定，依现有队列规矩交回主控与阿P。生产使用中的 hub 只读取证，写入验证使用专用 hub 或副本。
 3. **签收一行的格式**：工作项｜状态｜参照与候选提交｜环境、工作区或包指纹｜命令、退出码与结果｜剩余限制｜决定人/证据位置。未执行记“待验”。回合退出、席位报告、独立验收各有自己的结果。临时目录或私有会话中的原始证据在关单时提取必要字段，本页留可复核摘要。
-4. 每次验收或范围裁定，同一变更更新队列、基线和证据索引。发现计划与实机相冲突时，记下原决定、事实、影响、责任人和新决定，再派后续工单。**当前唯一下一项为 R6-01**。其余阶段按依赖等候。
+4. 每次验收或范围裁定，同一变更更新队列、基线和证据索引。发现计划与实机相冲突时，记下原决定、事实、影响、责任人和新决定，再派后续工单。**当前唯一下一项为 R7（等待阿P裁定合入主仓 `E:\dev\harness-board`）**。

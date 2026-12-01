@@ -220,6 +220,58 @@ async function run(c) {
   c.check('7d markdown 4-backtick fence wrapping [pin] stays body text', mdRes && mdRes.d, mdRes?.detail);
   c.check('7e markdown double-backtick inline code', mdRes && mdRes.e, mdRes?.detail);
 
+  /* 8 ------------------------------------------------------------------ Wave C2 regressions */
+  const c2Res = await c.js(`(async () => {
+    const s = window.__HB.store;
+    const stopBtn = document.querySelector('.comp-stop-btn');
+    const sendBtn = document.querySelector('.send-btn');
+    const aSplit = !!(stopBtn && sendBtn && stopBtn !== sendBtn && !sendBtn.classList.contains('stop'));
+    const bCursors = !document.body.classList.contains('ngo-cursors');
+
+    const inp = document.querySelector('.comp-input');
+    const prevVal = inp ? inp.value : '';
+    let cIme = false;
+    if (inp) {
+      inp.value = 'ime-draft-stay';
+      const evComp = new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true });
+      inp.dispatchEvent(evComp);
+      const ev229 = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, which: 229, bubbles: true, cancelable: true });
+      Object.defineProperty(ev229, 'keyCode', { get: () => 229 });
+      inp.dispatchEvent(ev229);
+      await new Promise((r) => setTimeout(r, 60));
+      cIme = inp.value === 'ime-draft-stay';
+      inp.value = prevVal;
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    const beforeTask = document.querySelector('.task-h[data-seat]') || document.querySelector('.tl-cell[data-n]');
+    const targetSeat = beforeTask?.dataset?.seat || s.root;
+    window.__HB.ui.stage.hint(targetSeat);
+    const afterTask = document.querySelector('.task-h[data-seat]') || document.querySelector('.tl-cell[data-n]');
+    const hintedOn = !!beforeTask && (!beforeTask.dataset.seat || beforeTask.dataset.seat !== targetSeat || afterTask.classList.contains('hint'));
+    window.__HB.ui.stage.hint(null);
+    const hintedOff = !!afterTask && !afterTask.classList.contains('hint');
+    const dHint = !!(beforeTask && beforeTask === afterTask && hintedOn && hintedOff);
+
+    const origSid = s.sid;
+    window.__HB_NO_RELOAD = 1;
+    const tmp = await s.api.createSession({ title: 'selftest-switch', cwd: s.session.cwd });
+    const switchedTo = await s.switchSession(tmp.id);
+    const atTmp = s.sid === tmp.id && window.__HB_NO_RELOAD === 1;
+    const switchedBack = await s.switchSession(origSid);
+    const atOrig = s.sid === origSid && window.__HB_NO_RELOAD === 1;
+    await s.api.archive(tmp.id, true);
+    await s.api.destroy(tmp.id);
+    const eSwitch = !!(switchedTo && atTmp && switchedBack && atOrig);
+
+    return { aSplit, bCursors, cIme, dHint, eSwitch, tmp: tmp.id };
+  })()`);
+  c.check('8a split composer stop button separate from send button', c2Res && c2Res.aSplit);
+  c.check('8b native cursors (no ngo-cursors class)', c2Res && c2Res.bCursors);
+  c.check('8c IME composing Enter guard keeps draft intact', c2Res && c2Res.cIme);
+  c.check('8d in-place stage.hint preserves .art DOM identity', c2Res && c2Res.dHint);
+  c.check('8e zero-reload switchSession switches and returns cleanly', c2Res && c2Res.eSwitch, c2Res?.tmp);
+
   c.check('elapsed', true, Math.round((Date.now() - t0) / 1000) + 's');
   return c.done();
 }

@@ -95,7 +95,7 @@ def issue_turn_token(hub_dir, session_id, seat_id, turn_id, attempt_id=None, *, 
                 WHERE session_id=OLD.session_id AND turn_id=OLD.id AND revoked=0;
             END
             """)
-        token = secrets.token_urlsafe(32)
+        token = "hbt_" + secrets.token_hex(24)
         allowed = _grants(row["mcp_tools"], _preset(defaults, row["preset"]))
         store._insert(db, "turn_tokens", {
             "token": token, "hub_id": _hub_id(root), "session_id": session_id, "seat_id": seat_id,

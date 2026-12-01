@@ -133,6 +133,7 @@ def actor_adapters():
     fork = [['--model', '{model}'], ['--effort', '{effort}'], '--resume', '{handle}', '--fork-session', '--session-id', '{new_handle}']
     access = {'read': {'args': [], 'lock': 'shared'}, 'write': {'args': []}, 'full': {'args': []}}
     one = {'exe': [ACTOR], 'new': new, 'resume': resume, 'fork': fork, 'access': access, 'handle': 'uuid', 'parser': 'claude-stream',
+           'dispatch': {'access': {'read': ['local-read'], 'coord': ['local-read'], 'write': ['local-read', 'local-write'], 'full': ['local-read', 'local-write']}},
            'clear_env': [], 'timeout_sec': 900, 'model_discovery': None,
            # HUB/adapters.json merges over the kit's entry key by key: what only a real CLI does (read stdin while it
            # works, keep a session record, report running totals, be nudged after a denial) is switched off here, or
@@ -380,7 +381,7 @@ def seed_orchestra():
         t0 = time.time()
         while time.time() - t0 < 60:
             ts = [t for t in state(sid).get('turns') or [] if t.get('seat') == 'neon' and int(str(t['id'])[2:]) > n1]
-            if ts and all(t.get('status') not in ('running', 'queued') for t in ts):
+            if ts and all(t.get('status') not in INFLIGHT for t in ts):
                 break
             time.sleep(0.3)
         H.patch(sp(sid, '/session'), {'auto': {'relay': True, 'max_hops': 8}})

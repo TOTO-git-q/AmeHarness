@@ -1,39 +1,75 @@
 ## CLI
 
-- _exec: --help sid (required) tid (required)
-- _inline: --help n (required) sid (required)
+- _exec: --help sid tid
+- _inline: --help n sid
+- _mcp: --help --token
+- approval approve: --approval-id --help --session approval_id
+- approval list: --help --session --status
+- approval reject: --approval-id --help --session approval_id
+- approval: --help --session
 - archive: --help --session --stop
-- delete: --confirm (required) --help --session
-- fork: --access --cwd --effort --harness --help --id (required) --json --label --model --preset --scope --seat (required) --session
+- browser abandon-takeover: --help --instance-id --reason --session
+- browser bind: --conversation-id --help --instance-id --seat-id --session --target-id --url
+- browser: --help --session
+- delete: --confirm --help --session
+- fork: --access --cwd --effort --harness --help --id --json --label --model --no-worktree --preset --receipt --scope --seat --session
+- health-hooks: --help --json --session
+- heartbeat: --help --once --session
 - hub: --help --migrate --set
 - init: --cwd --help --roots --session --title
-- mark: --help --op (required) --re (required) --run --session --text --text-file
+- mark: --help --op --re --run --session --text --text-file
+- meta run: --help --session role
+- meta: --help --session
 - post: --data --from --help --kind --re --refs --session --text --text-file --to
-- preview: --fresh --help --seat (required) --session --show --text
+- preview: --fresh --help --seat --session --show --text
+- project cancel-continuation: --continuation-id --help --project-id --session continuation_id project_id
+- project checkpoint: --checkpoint --expected-version --help --json --owner-seat --project-id --session --stage project_id
+- project close: --force --help --project-id --session project_id
+- project continuations: --help --project-id --session --status project_id
+- project create: --acceptance --goal --help --json --owner-seat --project-id --session --stage
+- project event: --data --event --event-id --help --project-id --session project_id
+- project gate-run: --command --criterion-id --cwd --help --input-paths --project-id --session --timeout-sec project_id
+- project gate: --attempt-id --command --criterion-id --cwd --exit-code --help --inputs --json --project-id --session project_id
+- project pause: --help --project-id --session project_id
+- project resume: --help --project-id --session project_id
+- project show: --help --project-id --session project_id
+- project: --help --session
+- quota: --help --refresh
 - recover: --help --session
-- release: --help --reason --seat (required) --session
-- restore: --help --paths --session n (required)
-- run: --allow-prose --detach --effort --fresh --help --model --re --refs --seat (required) --session --text --text-file --timeout --wait
-- seat: --access --clear-queue --cwd --delete --effort --harness --help --id --json --label --model --preset --scope --seat --session id
+- release: --help --reason --seat --session
+- restore: --help --paths --session n
+- run: --allow-prose --attempt-id --detach --effort --fresh --help --model --project-id --re --refs --seat --session --text --text-file --timeout --wait
+- seat: --access --clear-queue --cwd --delete --effort --force --harness --help --id --json --label --model --no-worktree --preset --receipt --scope --seat --session id
 - serve: --help --port
+- session: --help --lead-seat --no-confirm-dispatch --session
 - sessions: --help
 - state: --help --session
 - step: --help --label --session
 - stop: --help --seat --session --turn
+- subtask conflicts: --help --parent-turn-id --session
+- subtask event: --attempt --event --help --json --session --task-id
+- subtask import: --help --json --parent-turn-id --session --summaries
+- subtask list: --help --parent-turn-id --project-id --session --task-id
+- subtask register: --attempt --help --json --parent-turn-id --project-id --session --task-id
+- subtask replay: --after-hub-seq --help --session --task-id
+- subtask: --help --session
 - topology: --help --session
 - unarchive: --help --session
-- upload: --help --name --session file (required)
-- wake: --at --cancel --help --in --seat --session --text --text-file
+- upload: --help --name --session file
+- wake: --at --attempt-id --cancel --help --in --project-id --seat --session --text --text-file
 - watch: --after --help --session
 
 ## HTTP
 
 - /api/
 - /api/adapters
+- /api/browser/
 - /api/health
 - /api/hub
 - /api/kit
 - /api/lenses
+- /api/mcp/([A-Za-z0-9_-]+)
+- /api/quota
 - /api/sessions
 - /api/sessions/([^/]+)(/.*)?$
 
@@ -46,9 +82,20 @@
 - HARNESS_BOARD_SCRIPT
 - HARNESS_BOARD_SEAT
 - HARNESS_BOARD_SESSION
+- HARNESS_BOARD_TOKEN
 - HARNESS_BOARD_TURN
+- HARNESS_BOARD_URL
 - HARNESS_HUB_DIR
 - HARNESS_HUB_LOCATION
+- HARNESS_HUB_POINTER
+- HARNESS_JOB_ID
+- HARNESS_MCP_TOKEN
+- HARNESS_MCP_TURN_TOKEN
+- HARNESS_MCP_URL
+- HARNESS_SEAT
+- HARNESS_SESSION
+- HARNESS_TURN
+- HARNESS_TURN_ID
 
 ## KIT
 
@@ -56,6 +103,7 @@
 - adapters: agy.access
 - adapters: agy.access_meta
 - adapters: agy.cache_ttl_sec
+- adapters: agy.capabilities
 - adapters: agy.clear_env
 - adapters: agy.ctx_window
 - adapters: agy.default_access
@@ -71,6 +119,7 @@
 - adapters: agy.parser
 - adapters: agy.resume
 - adapters: agy.resume_handle_check
+- adapters: agy.seat_presets
 - adapters: agy.stdin_json
 - adapters: agy.timeout_sec
 - adapters: agy.vendor
@@ -78,6 +127,7 @@
 - adapters: claude.access
 - adapters: claude.access_meta
 - adapters: claude.cache_ttl_sec
+- adapters: claude.capabilities
 - adapters: claude.clear_env
 - adapters: claude.ctx_window
 - adapters: claude.default_access
@@ -88,12 +138,14 @@
 - adapters: claude.handle
 - adapters: claude.label
 - adapters: claude.live_input
+- adapters: claude.mcp
 - adapters: claude.model_discovery
 - adapters: claude.new
 - adapters: claude.parser
 - adapters: claude.resume
 - adapters: claude.resume_fail
 - adapters: claude.resume_partial
+- adapters: claude.seat_presets
 - adapters: claude.stdin_json
 - adapters: claude.timeout_sec
 - adapters: claude.vendor
@@ -101,6 +153,7 @@
 - adapters: codex.access
 - adapters: codex.access_meta
 - adapters: codex.cache_ttl_sec
+- adapters: codex.capabilities
 - adapters: codex.clear_env
 - adapters: codex.ctx_window
 - adapters: codex.default_access
@@ -108,17 +161,21 @@
 - adapters: codex.exe
 - adapters: codex.handle
 - adapters: codex.label
+- adapters: codex.mcp
 - adapters: codex.model_discovery
+- adapters: codex.model_effort_defaults
 - adapters: codex.new
 - adapters: codex.parser
 - adapters: codex.resume
 - adapters: codex.resume_fail
+- adapters: codex.seat_presets
 - adapters: codex.session_log
 - adapters: codex.timeout_sec
 - adapters: codex.usage_cumulative
 - adapters: codex.vendor
 - adapters: gemini-web
 - adapters: gemini-web.access
+- adapters: gemini-web.capabilities
 - adapters: gemini-web.clear_env
 - adapters: gemini-web.default_access
 - adapters: gemini-web.dispatch
@@ -154,8 +211,14 @@
 - defaults: act.words.unlabeled
 - defaults: act.words.withheld
 - defaults: auto
+- defaults: auto.confirm_dispatch
 - defaults: auto.max_hops
 - defaults: auto.relay
+- defaults: heartbeat
+- defaults: heartbeat.auto_wake
+- defaults: heartbeat.enabled
+- defaults: heartbeat.interval_sec
+- defaults: heartbeat.quiet_hours
 - defaults: lead_mounts
 - defaults: lead_seat
 - defaults: lead_seat.access_prefer
@@ -163,7 +226,9 @@
 - defaults: lead_seat.id
 - defaults: lead_seat.label
 - defaults: lead_seat.lease_policy
+- defaults: lead_seat.lease_policy.max_ctx_ratio
 - defaults: lead_seat.lease_policy.rotate_on_compact
+- defaults: lead_seat.preset
 - defaults: lead_seat.scope
 - defaults: markers
 - defaults: markers.ask
@@ -177,6 +242,15 @@
 - defaults: markers.propose.propose
 - defaults: markers.worklog
 - defaults: markers.worklog.kind
+- defaults: meta_seats
+- defaults: meta_seats.critic
+- defaults: meta_seats.critic.cooldown_sec
+- defaults: meta_seats.critic.max_per_day
+- defaults: meta_seats.critic.max_quota_ratio
+- defaults: meta_seats.curator
+- defaults: meta_seats.curator.cooldown_sec
+- defaults: meta_seats.curator.max_per_day
+- defaults: meta_seats.curator.max_quota_ratio
 - defaults: probe
 - defaults: probe.ignore
 - defaults: probe.inline_budget_bytes
@@ -240,6 +314,11 @@
 - defaults: seat_presets.analyst.capabilities
 - defaults: seat_presets.analyst.mcp_tools
 - defaults: seat_presets.analyst.receipt
+- defaults: seat_presets.auditor
+- defaults: seat_presets.auditor.access
+- defaults: seat_presets.auditor.harness
+- defaults: seat_presets.auditor.mcp_tools
+- defaults: seat_presets.auditor.receipt
 - defaults: seat_presets.critic
 - defaults: seat_presets.critic.access
 - defaults: seat_presets.critic.auto_policy
@@ -260,10 +339,22 @@
 - defaults: seat_presets.lead.capabilities
 - defaults: seat_presets.lead.mcp_tools
 - defaults: seat_presets.lead.receipt
+- defaults: seat_presets.measure
+- defaults: seat_presets.measure.access
+- defaults: seat_presets.measure.harness
+- defaults: seat_presets.measure.mcp_tools
+- defaults: seat_presets.measure.receipt
+- defaults: seat_presets.ui-worker
+- defaults: seat_presets.ui-worker.access
+- defaults: seat_presets.ui-worker.capabilities
+- defaults: seat_presets.ui-worker.harness
+- defaults: seat_presets.ui-worker.mcp_tools
+- defaults: seat_presets.ui-worker.receipt
 - defaults: seat_presets.worker
 - defaults: seat_presets.worker.access
 - defaults: seat_presets.worker.auto_policy
 - defaults: seat_presets.worker.capabilities
+- defaults: seat_presets.worker.harness
 - defaults: seat_presets.worker.mcp_tools
 - defaults: seat_presets.worker.receipt
 - defaults: server
@@ -296,6 +387,7 @@
 - defaults: words.pin.ops
 - defaults: words.pin.states
 - defaults: words.propose
+- defaults: words.propose.ops
 - defaults: words.propose.states
 - defaults: words.seat
 - defaults: words.seat.unknown_preset
@@ -305,52 +397,46 @@
 
 ## ENTRY KINDS
 
-- file
+- ask
 - mark
+- meta_report
 - msg
+- note
 - pin
-- url
 - wake
+- worklog
 
 ## SESSION FILES
 
-- .busy.lock
-- .fills.lock
-- .guard.lock
-- .inbox.lock
-- .launch.lock
-- .log.lock
-- .probe.lock
+- .freeze.lock
+- .live.lock
+- .projection.lock
+- .runner-launch.lock
 - .scan.lock
-- .seats.lock
-- .session.lock
-- .settle.lock
-- .settling.lock
 - .trash.lock
-- .turn.lock
 - adapters.json
-- busy.json
+- browser-automation.lock
+- candidate.patch
 - defaults.json
 - diff.patch
 - events.jsonl
-- fills.jsonl
+- health_hook_tick.json
+- health_hook_tick.lock
+- health_hooks.json
+- health_hooks.lock
+- hub.json
 - hub_location.json
-- inbox.jsonl
-- inline.log
 - lens.json
 - live.jsonl
 - log.jsonl
-- probe.json
+- mcp.json
 - prompt.md
+- prompt.{role}.md
+- raw_reply.txt
 - receipt.schema.json
 - runner.log
-- seats.json
-- session.json
-- settle.json
-- settling.json
+- server.json
 - state.json
 - stderr.log
-- steps.jsonl
 - trash.jsonl
-- turn.json
-- worktrees.log
+- {path.stem}.result.json
