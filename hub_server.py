@@ -599,8 +599,11 @@ class Handler(BaseHTTPRequestHandler):
             fields = ('id', 'title', 'lead_seat', 'auto', 'relay', 'archived', 'status', 'archived_at')
             approvals = store._select_all(db, 'SELECT * FROM approvals WHERE session_id=? ORDER BY created_at,id', sid)
             subtasks = store._select_all(db, 'SELECT * FROM subtasks WHERE session_id=? ORDER BY task_id,attempt', sid)
+            projects = store._select_all(db, 'SELECT * FROM projects WHERE session_id=? ORDER BY created_at,id', sid)
+            browsers = store._select_all(db, 'SELECT * FROM browser_bindings WHERE session_id=? ORDER BY id', sid)
             return ({key: view.get(key) for key in fields}, {row['id']: row for row in approvals},
-                    {(row['task_id'], row['attempt']): row for row in subtasks})
+                    {(row['task_id'], row['attempt']): row for row in subtasks},
+                    {row['id']: row for row in projects}, {row['id']: row for row in browsers})
 
         with store._read_snapshot(root) as db:
             head = db.execute('SELECT COALESCE(MAX(seq),0) FROM entries WHERE session_id=?', (sid,)).fetchone()[0]
@@ -608,7 +611,7 @@ class Handler(BaseHTTPRequestHandler):
             step = db.execute('SELECT COALESCE(MAX(n),-1) FROM steps WHERE session_id=?', (sid,)).fetchone()[0]
             subtask_seq = db.execute('SELECT COALESCE(MAX(hub_seq),0) FROM subtask_events WHERE session_id=?',
                                      (sid,)).fetchone()[0]
-            session_sig, approvals_sig, subtasks_sig = revisions(db, B._session(db, sid))
+            session_sig, approvals_sig, subtasks_sig, projects_sig, browsers_sig = revisions(db, B._session(db, sid))
         session_rev = 0
         seq = int(after) if after not in (None, '') else head
         lens_every = float(config.dflt('server', 'lens_scan_sec', 10, hub_dir=root) or 10)
@@ -644,7 +647,7 @@ class Handler(BaseHTTPRequestHandler):
                     entries = store.get_log(root, sid, seq, conn=db)
                     events = store._select_all(db, 'SELECT * FROM turn_live_events WHERE session_id=? AND id>? '
                                               'ORDER BY id', sid, live)
-                    updated, approvals, subtasks = revisions(db, session)
+                    updated, approvals, subtasks, projects, browsers = revisions(db, session)
                     subtask_events = store._select_all(db, 'SELECT * FROM subtask_events WHERE session_id=? '
                                                        'AND hub_seq>? ORDER BY hub_seq', sid, subtask_seq)
                 for entry in entries:
@@ -661,6 +664,14 @@ class Handler(BaseHTTPRequestHandler):
                 for key, row in approvals.items():
                     if approvals_sig.get(key) != row:
                         emit('approval', row, seq)
+                for key, row in projects.items():
+                    if projects_sig.get(key) != row:
+                        emit('project', row, seq)
+                for key, row in browsers.items():
+                    if browsers_sig.get(key) != row:
+                        emit('browser', row, seq)
+                for key in browsers_sig.keys() - browsers.keys():
+                    emit('browser', {'id': key, 'removed': True}, seq)
                 changed_tasks = set()
                 for row in subtask_events:
                     subtask_seq = row['hub_seq']
@@ -670,7 +681,7 @@ class Handler(BaseHTTPRequestHandler):
                 for key, row in subtasks.items():
                     if key not in changed_tasks and subtasks_sig.get(key) != row:
                         emit('subtask', row, seq)
-                approvals_sig, subtasks_sig = approvals, subtasks
+                approvals_sig, subtasks_sig, projects_sig, browsers_sig = approvals, subtasks, projects, browsers
                 for item in files.load_steps(sid, step):
                     step = item['n']
                     emit('step', item, seq)

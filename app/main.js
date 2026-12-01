@@ -348,10 +348,6 @@ function startTray(win) {
     if (tray.quitting) return;
     e.preventDefault();
     win.hide();
-    if (!prefs().hiddenHint) { // once: say where the window went
-      savePrefs({ hiddenHint: true });
-      try { tray.icon.displayBalloon({ iconType: 'custom', icon: nativeImage.createFromPath(ICON_PNG), title: W('tray'), content: W('hidden') || ' ' }); } catch {}
-    }
   });
 }
 

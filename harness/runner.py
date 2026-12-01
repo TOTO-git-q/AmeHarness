@@ -559,6 +559,19 @@ def _ctx_window(ad, model, observed):
     return effective(ad, model=model, observed=observed) if effective else observed or ad.get("ctx_window")
 
 
+def _golden_head_valid(golden, turn, seat):
+    expected = golden.get("git_head")
+    if not expected:
+        return True, None
+    cwd = turn.get("cwd") or seat.get("worktree_dir") or seat.get("cwd") or golden.get("cwd")
+    if not cwd:
+        return True, None
+    cur_head = workspace.git_state_capsule(cwd).get("head_commit")
+    if cur_head and cur_head != expected:
+        return False, cur_head
+    return True, cur_head
+
+
 def _lease_plan(turn, seat, ad, *, hub_dir=None):
     lease = seat.get("lease") or {}
     fork = seat.get("forked_from") or {}
@@ -566,7 +579,8 @@ def _lease_plan(turn, seat, ad, *, hub_dir=None):
     golden = extra.get("golden_lease") or {}
     golden_handle = golden.get("handle") if ad.get("fork") and golden.get("harness") in (None, seat["harness"]) else None
     if golden_handle and (turn.get("extra") or turn).get("fork_from_golden"):
-        return "fork", golden_handle, None
+        ok, _ = _golden_head_valid(golden, turn, seat)
+        return ("fork", golden_handle, None) if ok else ("new", None, "golden_head_drift")
     if not turn.get("fresh"):
         if lease.get("handle") and ad.get("resume") and lease.get("harness") in (None, seat["harness"]):
             policy = {**(config.dflt("seat", "lease_policy", hub_dir=hub_dir) or {}), **(seat.get("lease_policy") or {})}
@@ -577,7 +591,10 @@ def _lease_plan(turn, seat, ad, *, hub_dir=None):
                 if type(window) in (int, float) and window > 0 and ctx / window >= ratio:
                     reason = "ctx_limit"
             if reason:
-                return ("fork", golden_handle, reason) if golden_handle and extra.get("use_golden_fork") else ("new", None, reason)
+                if golden_handle and extra.get("use_golden_fork"):
+                    ok, _ = _golden_head_valid(golden, turn, seat)
+                    return ("fork", golden_handle, reason) if ok else ("new", None, "golden_head_drift")
+                return "new", None, reason
             return "resume", lease["handle"], None
         if (fork.get("handle") and ad.get("fork") and not lease and not seat.get("past_leases")
                 and fork.get("harness") in (None, seat["harness"])):
@@ -932,7 +949,10 @@ def execute_turn(hub_dir, session_id, turn_id, *, synchronous=True):
                 cli_mode, handle, rotation_reason = _lease_plan(turn, seat, adapter, hub_dir=root)
                 if rotation_reason:
                     with store.write_transaction(root) as db:
-                        _extend_turn(db, sid, tid, rotation_reason=rotation_reason)
+                        extra_rot = {"rotation_reason": rotation_reason}
+                        if rotation_reason == "golden_head_drift":
+                            extra_rot["golden_invalidated"] = True
+                        _extend_turn(db, sid, tid, **extra_rot)
                 result = _run_attempt(root, sid, turn, session, seat, adapter, scope, cli_mode, handle, stopped, deadline)
                 if result["lost"] and cli_mode != "new" and not stopped() and time.monotonic() < deadline:
                     result = _run_attempt(root, sid, turn, session, seat, adapter, scope, "new", None, stopped, deadline)
@@ -1465,11 +1485,27 @@ def _finish_turn(sid, turn, plan, db):
     _extend_turn(db, sid, tid, **verdict)
 
 
+def _promote_concurrency(root, sid, db):
+    promoted = []
+    if _session(db, sid)["status"] != "active":
+        return promoted
+    rows = db.execute(
+        "SELECT DISTINCT q.seat_id FROM turn_queue q JOIN seats s ON s.session_id=q.session_id AND s.id=q.seat_id "
+        "WHERE q.session_id=? AND q.blocked_reason='concurrency_limit' AND s.running_turn IS NULL ORDER BY q.id",
+        (sid,),
+    ).fetchall()
+    for (other,) in rows:
+        if pid := _promote(root, sid, other, db):
+            promoted.append(pid)
+    return promoted
+
+
 def _next_step(root, sid, turn, plan, db):
     tid, seat_id, status = turn["id"], turn["seat_id"], turn["status"]
     released = db.execute("UPDATE seats SET running_turn=NULL WHERE session_id=? AND id=? AND running_turn=?",
                           (sid, seat_id, tid)).rowcount
     child = None
+    extra_turns = []
     if released and status != "stopped" and _session(db, sid)["status"] == "active":
         if plan["nudge"]:
             try:
@@ -1484,6 +1520,9 @@ def _next_step(root, sid, turn, plan, db):
                     raise
         if child is None:
             child = _promote(root, sid, seat_id, db)
+        extra_turns = _promote_concurrency(root, sid, db)
+        if extra_turns:
+            _extend_turn(db, sid, tid, concurrency_turns=extra_turns)
     _add_live(db, sid, tid, seat_id, "end", status, {"status": status, "exit_code": plan["rc"],
               "reply_seq": turn["reply_seq"], "delivery_status": turn["delivery_status"], "signals": turn["signals"],
               **{key: plan[key] for key in ("claimed_receipt_status", "process_exit_code", "effective_delivery_status")},
@@ -1566,7 +1605,7 @@ def settle(hub_dir, session_id, turn_id, outcome=None, *, roots=()):
             if child_turn.get("id"):
                 act_children.append(child_turn["id"])
         for target in dict.fromkeys([*children, *act_children, *(turn.get("engine_turns") or []),
-                                     *([child] if child else [])]):
+                                     *(turn.get("concurrency_turns") or []), *([child] if child else [])]):
             spawn_runner(root, sid, target)
         for action in stop_actions:
             for target in (action or {}).get("stopped", []):
@@ -1737,6 +1776,11 @@ def recover(hub_dir, session_id):
         else:
             continue
         recovered.append(tid)
+    with store.write_transaction(root) as db:
+        concurrency_turns = _promote_concurrency(root, sid, db)
+    for target in concurrency_turns:
+        if spawn_runner(root, sid, target) is not None:
+            recovered.append(target)
     return recovered
 
 

@@ -39,11 +39,23 @@
     }
   },
   "auto": {"relay": true, "max_hops": 8, "confirm_dispatch": false},
+  "approval_policy": {
+    "mode": "effect",
+    "require_for_effects": ["external_side_effect", "destructive", "force_close"],
+    "require_for_full_access": false
+  },
+  "dispatch": {"max_concurrent_workers": null},
   "heartbeat": {
     "enabled": true,
     "interval_sec": 60,
     "auto_wake": false,
-    "quiet_hours": [22, 7]
+    "quiet_hours": [22, 7],
+    "digest_hour": 7,
+    "notice_tiers": {
+      "os_tray_alert": ["auth_or_captcha_needed", "protocol_error", "approval_pending", "budget_exhausted"],
+      "in_app_toast": ["stall_warning", "rate_limit_backoff", "quota_warn", "hook_failed"],
+      "silent_badge": ["consensus_overflow", "waiting_workspace", "lease_rotated"]
+    }
   },
   "meta_seats": {
     "curator": {"cooldown_sec": 7200, "max_per_day": 4, "max_quota_ratio": 0.95},
@@ -121,7 +133,7 @@
     "_doc": "What the workbench calls each entry state and which marks it offers as buttons, per entry kind. states: state -> word; states sharing a word read as one to the person, and the first listed state's word needs no tag. ops: op -> button {label, tip, icon (pin | veto | check), run (the seat that wrote the entry redoes its work), reason (ask why first), on (only in these states)}; an op not listed is never a button (the lead can still use it). A button appears only where the kernel's transitions allow that op from the entry's state.",
     "seat": {"unknown_preset": "unknown seat preset {preset}"},
     "msg": {
-      "states": {"queued": "排队中", "injected": "已送达"}
+      "states": {"queued": "排队中", "written": "已写入", "injected": "已送达", "requeued": "已退回排队"}
     },
     "worklog": {
       "states": {

@@ -40,6 +40,7 @@ export class Store extends Bus {
     this.browser = null;
     this._drafts = loadSavedDrafts();
     this.ready = false;
+    this._switchGen = 0;
     this._refreshState = debounce(() => this.refreshState(), 120);
     this._refreshTargets = debounce(() => this.refreshTargets(), 300);
   }
@@ -108,27 +109,30 @@ export class Store extends Bus {
   /* ------------------------------------------------------------ boot */
   async boot() {
     const gen = (this._bootGen = (this._bootGen || 0) + 1);
+    const sw = this._switchGen;
+    const api = this.api;
     const sid = this.sid;
-    await this.api.health().catch(() => null);
+    await api.health().catch(() => null);
     const [st, entries, steps, lenses, adapters, targets, topo, approvals, projects, quotas, subtasks, subConflicts, hb, browser] = await Promise.all([
-      this.api.state(), this.api.logAll(0), this.api.steps(), this.api.lenses(), this.api.adapters(),
-      this.api.targets().catch(() => []),
-      this.api.caps.topology === false ? Promise.resolve(null) : this.api.topology(sid).catch(() => null),
-      this.api.approvals('pending').catch(() => []),
-      this.api.projects().catch(() => []),
-      this.api.quotas(false).catch(() => null),
-      this.api.subtasks().catch(() => []),
-      this.api.subtaskConflicts().catch(() => []),
-      this.api.heartbeat(false).catch(() => null),
-      this.api.browserStatus().catch(() => null),
+      api.state(), api.logAll(0), api.steps(), api.lenses(), api.adapters(),
+      api.targets().catch(() => []),
+      api.caps.topology === false ? Promise.resolve(null) : api.topology(sid).catch(() => null),
+      api.approvals('pending').catch(() => []),
+      api.projects().catch(() => []),
+      api.quotas(false).catch(() => null),
+      api.subtasks().catch(() => []),
+      api.subtaskConflicts().catch(() => []),
+      api.heartbeat(false).catch(() => null),
+      api.browserStatus().catch(() => null),
     ]);
-    if (gen !== this._bootGen || this.sid !== sid) return;
+    if (gen !== this._bootGen || sw !== this._switchGen || this.sid !== sid || this.api !== api) return;
     this.state = st; this.entries = entries; this.steps = steps;
     assignSeatColors((st.seats || []).map((x) => x.id));
     this.lenses = { rev: lenses.rev, list: lenses.lenses }; this.adapters = adapters;
-    this.api.lastSeq = entries.length ? entries[entries.length - 1].seq : st.seq || 0;
+    api.lastSeq = entries.length ? entries[entries.length - 1].seq : st.seq || 0;
     this.targets = targets || [];
-    this.topology = topo || await this.api.topology(sid, { state: st, steps }).catch(() => this.topology);
+    this.topology = topo || await api.topology(sid, { state: st, steps }).catch(() => this.topology);
+    if (gen !== this._bootGen || sw !== this._switchGen || this.sid !== sid || this.api !== api) return;
     this.approvals = approvals || [];
     this.projects = projects || [];
     if (Array.isArray(quotas)) this.quotas = quotas;
@@ -138,12 +142,12 @@ export class Store extends Bus {
     // replay in-flight turns so a reload mid-turn shows the stream so far
     const inflight = inFlight(st);
     for (const t of st.turns || []) if (inflight.has(t.id)) await this.replayTurn(t);
-    if (gen !== this._bootGen || this.sid !== sid) return;
+    if (gen !== this._bootGen || sw !== this._switchGen || this.sid !== sid || this.api !== api) return;
     if (!this._apiBound) {
       this._apiBound = true;
-      this.api.on((type, data) => this.onEvent(type, data));
+      api.on((type, data) => { if (this.api === api) this.onEvent(type, data); });
     }
-    this.api.connect();
+    api.connect();
     this.ready = true;
     this._catchUp = false;
     this.refreshSessions();
@@ -151,6 +155,7 @@ export class Store extends Bus {
   async switchSession(newSid) {
     if (!newSid || newSid === this.sid) return false;
     this.api.close();
+    this._switchGen = (this._switchGen || 0) + 1;
     this._stateGen = (this._stateGen || 0) + 1;
     const prevCaps = { ...this.api.caps };
     const prevHub = this.api.hub;
@@ -167,6 +172,7 @@ export class Store extends Bus {
     this.approvals = [];
     this.projects = [];
     this.heartbeat = null;
+    this.browser = null;
     this.subtasks = { tasks: [], events: [], lastSeq: 0, conflicts: [] };
     this.topology = { root: null, seats: [], edges: [], artifacts: [] };
     if (typeof history !== 'undefined' && typeof location !== 'undefined') {
@@ -187,8 +193,10 @@ export class Store extends Bus {
   /** Bring a turn's live record up to date from the kernel's own event file: only events after the last one we
    *  hold are fetched, so it is safe to call again and again. */
   async replayTurn(t) {
+    const sw = this._switchGen, sid = this.sid, api = this.api;
     const L = this.liveFor(t.id, t.seat, t);
-    const evs = await this.api.turnLive(t.id, L.lastI).catch(() => []);
+    const evs = await api.turnLive(t.id, L.lastI).catch(() => []);
+    if (sw !== this._switchGen || sid !== this.sid || api !== this.api) return L;
     let changed = false;
     for (const ev of evs) changed = this.applyLive(L, ev) || changed;
     if (changed) this.emit('live', L, null);
@@ -200,13 +208,20 @@ export class Store extends Bus {
     if (status) L.status = status;
     if (L._ending) return;
     L._ending = true;
-    setTimeout(() => { if (this.live.get(L.id) === L) this.live.delete(L.id); this.emit('live', L, null); }, 1500);
+    const sw = this._switchGen, sid = this.sid, liveMap = this.live;
+    setTimeout(() => {
+      if (sw !== this._switchGen || sid !== this.sid || this.live !== liveMap) return;
+      if (this.live.get(L.id) === L) this.live.delete(L.id);
+      this.emit('live', L, null);
+    }, 1500);
   }
   liveFor(tid, seat, meta) {
     let L = this.live.get(tid);
     if (!L) {
       L = { id: tid, seat, events: [], text: '', error: '', thinking: '', tools: [], status: 'running',
         currentAction: '', lastEventAt: Date.now(), stall: null, protocolError: '',
+        authNeeded: null, rateLimit: null, plan: null, callUsage: null, cmdTail: [], tabNavigated: null,
+        injections: new Map(), injected: [],
         trigger_from: meta?.trigger_from ?? null, trigger: meta?.trigger ?? null,
         reply_to: meta?.reply_to ?? null, started: meta?.started || new Date().toISOString(), lastI: 0 };
       this.live.set(tid, L);
@@ -214,20 +229,30 @@ export class Store extends Bus {
     if (meta) { L.trigger_from = meta.trigger_from ?? L.trigger_from; L.trigger = meta.trigger ?? L.trigger; L.reply_to = meta.reply_to ?? L.reply_to; }
     return L;
   }
+  _setInject(L, seq, state, ver) {
+    if (seq == null) return;
+    const prev = L.injections.get(seq);
+    if (prev && prev.version > ver) return;
+    L.injections.set(seq, { state, version: ver });
+    if (state === 'injected' && !(L.injected || []).includes(seq)) (L.injected ||= []).push(seq);
+  }
   applyLive(L, ev) {
     if (ev.i && ev.i <= L.lastI) return false;
     if (ev.i) L.lastI = ev.i;
     L.events.push(ev);
     L.lastEventAt = ev.ts ? (Date.parse(ev.ts) || Date.now()) : Date.now();
     const d = ev.data || {};
+    const ver = ev.i || L.events.length;
     switch (ev.ev) {
       // a streamed delta continues the same paragraph; a whole line gets one break; a whole block gets a blank line
       case 'thinking':
+        L.rateLimit = null;
         L.currentAction = L.currentAction || '思考中';
         if (d.delta) L.thinking += ev.text || '';
         else L.thinking += (L.thinking && !L.thinking.endsWith('\n') ? '\n' : '') + (ev.text || '');
         break;
       case 'text':
+        L.rateLimit = null;
         if (!d.kernel && !d.error) {
           L.stall = null;
           if (d.delta) L.text += (ev.text || '');
@@ -239,6 +264,7 @@ export class Store extends Bus {
         break;
       case 'tool':
         L.stall = null;
+        L.rateLimit = null;
         L.currentAction = d.name || d.tool || ev.text || '工具';
         L.tools.push({ id: d.id ?? L.tools.length, name: d.name || d.tool || '', text: ev.text || '', done: false });
         break;
@@ -247,6 +273,43 @@ export class Store extends Bus {
         if (t) t.done = true;
         break;
       }
+      case 'subagent': {
+        L.stall = null;
+        L.rateLimit = null;
+        const tid = d.task_id ?? d.id ?? L.tools.length;
+        const done = ['done', 'completed', 'failed'].includes(d.status);
+        const existing = L.tools.find((x) => x.subagent && x.id === tid);
+        const label = d.summary || d.name || ev.text || '子任务';
+        if (existing) { existing.done = done; if (label) existing.name = label; if (ev.text || d.summary) existing.text = ev.text || d.summary; }
+        else L.tools.push({ id: tid, name: label, text: ev.text || d.summary || '', done, subagent: true });
+        break;
+      }
+      case 'plan_update': {
+        const steps = Array.isArray(d.plan) ? d.plan : Array.isArray(d.steps) ? d.steps : null;
+        const done = d.done ?? d.completed ?? (steps ? steps.filter((s) => s && (s.status === 'completed' || s.status === 'done')).length : null);
+        const total = d.total ?? (steps ? steps.length : null);
+        const active = steps ? steps.find((s) => s && (s.status === 'in_progress' || s.status === 'running')) : null;
+        L.plan = { done, total, current: d.current || active?.step || active?.title || ev.text || '', steps };
+        break;
+      }
+      case 'usage':
+        L.rateLimit = null;
+        L.callUsage = { ...d };
+        break;
+      case 'cmd_tail': {
+        const line = String(ev.text || d.output || '').trim().slice(-240);
+        if (line) L.cmdTail = [...(L.cmdTail || []), line].slice(-12);
+        break;
+      }
+      case 'auth_or_captcha_needed':
+        L.authNeeded = { ...d, text: ev.text || d.reason || '待人工验证', ts: ev.ts };
+        break;
+      case 'rate_limit_backoff':
+        L.rateLimit = { ...d, text: ev.text || d.reason || '限流退避', retry_after_sec: d.retry_after_sec ?? d.delay_sec ?? null, ts: ev.ts };
+        break;
+      case 'tab_navigated':
+        L.tabNavigated = { url: d.url || ev.text || '', needs_reconciliation: d.needs_reconciliation !== false, ts: ev.ts };
+        break;
       case 'wait':
         L.status = d.status || 'queued';
         L.waiting_on = d.waiting_on || d;
@@ -263,10 +326,23 @@ export class Store extends Bus {
       case 'protocol_error':
         L.protocolError = ev.text || d.reason || '协议解析错误';
         break;
-      case 'inject': (L.injected ||= []).push(d.seq); break;
+      case 'inject':
+        this._setInject(L, d.seq, d.state === 'consumed' ? 'injected' : d.state === 'written' ? 'written' : d.state, ver);
+        break;
+      case 'inject_written':
+        this._setInject(L, d.seq, 'written', ver);
+        break;
+      case 'inject_acked':
+        this._setInject(L, d.seq, 'injected', ver);
+        break;
+      case 'inject_requeued':
+        this._setInject(L, d.seq, 'requeued', ver);
+        break;
       case 'start':
         L.status = 'running';
         L.stall = null;
+        L.authNeeded = null;
+        L.rateLimit = null;
         L.currentAction = '启动中';
         break;
       case 'end':
@@ -279,18 +355,98 @@ export class Store extends Bus {
     return true;
   }
 
+  deliveryState(seq) {
+    if (seq == null) return null;
+    const seqOf = (q) => (q && typeof q === 'object' ? q.seq : q);
+    const inQueue = (this.seats || []).some((s) => (s.queue || []).some((q) => seqOf(q) === seq));
+    let best = null;
+    for (const L of this.live?.values?.() || []) {
+      if (!BUSY.has(L.status) && !inQueue) continue;
+      const rec = L.injections?.get(seq);
+      if (rec && (!best || rec.version >= best.version)) best = rec;
+    }
+    if (best) {
+      if (best.state === 'requeued') return inQueue ? 'requeued' : null;
+      return best.state;
+    }
+    for (const t of this.state?.turns || []) {
+      if (!BUSY.has(t.status)) continue;
+      for (const item of t.injected || []) {
+        if (typeof item === 'number' && item === seq) return 'injected';
+        if (item && typeof item === 'object' && item.seq === seq) {
+          if (item.consumed || item.state === 'consumed') return 'injected';
+          if (item.written || item.state === 'written') return 'written';
+        }
+      }
+    }
+    return inQueue ? 'queued' : null;
+  }
+
+  seatSlotStatus(seatId) {
+    const candidates = [];
+    const t = this.topoSeat(seatId);
+    const lives = [...(this.live?.values?.() || [])].filter((L) => L.seat === seatId && BUSY.has(L.status));
+    const bindings = (this.browser?.bindings || []).filter((b) => b.seat_id === seatId && (!b.session_id || b.session_id === this.sid));
+    for (const b of bindings) {
+      if (b.submission_state === 'auth_or_captcha_needed') {
+        candidates.push({ rank: 10, kind: 'auth_or_captcha_needed', tone: 'bad', text: '待验证', detail: '浏览器会话需要人工验证 / 登录' });
+      } else if (b.needs_reconciliation || b.submission_state === 'needs_reconciliation') {
+        candidates.push({ rank: 10, kind: 'needs_reconciliation', tone: 'bad', text: '待核对', detail: '浏览器发生页面跳转，待核对结果' });
+      }
+    }
+    for (const L of lives) {
+      if (L.authNeeded) candidates.push({ rank: 10, kind: 'auth_or_captcha_needed', tone: 'bad', text: '待验证', detail: L.authNeeded.text || '需要人工验证' });
+      if (L.tabNavigated?.needs_reconciliation) candidates.push({ rank: 10, kind: 'needs_reconciliation', tone: 'bad', text: '待核对', detail: L.tabNavigated.url || '标签页已跳转' });
+      if (L.protocolError) candidates.push({ rank: 20, kind: 'protocol_error', tone: 'bad', text: '协议错误', detail: L.protocolError });
+      if (L.status === 'waiting_workspace') candidates.push({ rank: 30, kind: 'waiting_workspace', tone: 'warn', text: '等待工作区锁', detail: '等待其它回合释放工作区锁' });
+      if (L.stall) candidates.push({ rank: 40, kind: 'stall_warning', tone: 'warn', text: L.stall.reason === 'repeated_tool_error' ? '工具反复失败' : '长时间静默', detail: L.stall.text });
+      if (L.rateLimit) candidates.push({ rank: 50, kind: 'rate_limit_backoff', tone: 'warn', text: L.rateLimit.retry_after_sec != null ? `限流退避 ${Math.round(L.rateLimit.retry_after_sec)}s` : '限流退避', detail: L.rateLimit.text });
+    }
+    if (t?.status === 'waiting_workspace' || t?.waiting_on) {
+      candidates.push({ rank: 30, kind: 'waiting_workspace', tone: 'warn', text: '等待工作区锁', detail: '等待工作区锁' });
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => a.rank - b.rank);
+    return candidates[0];
+  }
+
+  blockedItems() {
+    const items = [];
+    for (const s of this.seats || []) {
+      const slot = this.seatSlotStatus(s.id);
+      if (slot && slot.rank <= 40) items.push({ kind: 'seat', seat: s.id, label: this.label(s.id), text: slot.text, detail: slot.detail, tone: slot.tone });
+    }
+    for (const p of this.projects || []) {
+      if (p.status === 'active' && (p.paused || p.blocked_reason)) {
+        items.push({ kind: 'project', project: p.id, label: p.id, text: p.paused ? '已暂停' : p.blocked_reason, detail: p.goal || p.blocked_reason || '', tone: 'warn' });
+      }
+    }
+    for (const b of this.browser?.bindings || []) {
+      if (b.session_id && b.session_id !== this.sid) continue;
+      if (b.takeover_active) items.push({ kind: 'browser', seat: b.seat_id, label: this.label(b.seat_id), text: '人工接管中', detail: b.page_url || '', tone: 'warn' });
+    }
+    return items;
+  }
+  blockedCount() { return this.blockedItems().length; }
+
   /* ------------------------------------------------------------ SSE */
   onEvent(type, data) {
     switch (type) {
       case 'entry':
         if (data && !this.entries.some((e) => e.seq === data.seq)) { this.entries.push(data); this.emit('entry', data); }
+        if (data?.data?.turn && !data.data.live && this.live.has(data.data.turn)) {
+          const L = this.live.get(data.data.turn);
+          this.live.delete(data.data.turn);
+          this.emit('live', L, data);
+        }
         this._refreshState();
         break;
       case 'turn': {
         if (!data || !data.turn) break;
         const L = this.liveFor(data.turn, data.seat);
         if (this.applyLive(L, data)) this.emit('live', L, data);
-        if (['start', 'end', 'wait', 'waiting_workspace', 'stall_warning', 'protocol_error'].includes(data.ev)) this._refreshState();
+        if (['start', 'end', 'wait', 'waiting_workspace', 'stall_warning', 'protocol_error',
+          'auth_or_captcha_needed', 'rate_limit_backoff', 'tab_navigated', 'inject_requeued', 'inject_acked'].includes(data.ev)) this._refreshState();
         if (data.ev === 'end') this.endLive(L);
         break;
       }
@@ -300,9 +456,10 @@ export class Store extends Bus {
         this._refreshTargets();
         this._refreshState();
         break;
-      case 'seats': case 'session': case 'topology': this._refreshState(); break;
+      case 'seats': case 'session': case 'topology': case 'project': this._refreshState(); break;
       case 'approval': this.refreshApprovals(); break;
       case 'subtask': this.refreshSubtasks(); break;
+      case 'browser': this.refreshBrowser(); break;
       case 'lenses': this.refreshLenses(); break; // re-read with ?session= so session-private lenses merge in
       case '_conn': this.emit('conn', data.connected); break;
       case '_reconnect': this.refreshAll(); break;
@@ -313,15 +470,18 @@ export class Store extends Bus {
    *  into what is already here (never a re-read capped at some first N) — then converge everything else. */
   async refreshAll() {
     this._catchUp = true;
+    const sw = this._switchGen, sid = this.sid, api = this.api;
     try {
       const since = this.entries.length ? this.entries[this.entries.length - 1].seq : 0;
-      const [more, steps] = await Promise.all([this.api.logAll(since), this.api.steps()]);
+      const [more, steps] = await Promise.all([api.logAll(since), api.steps()]);
+      if (sw !== this._switchGen || sid !== this.sid || api !== this.api) return;
       const have = new Set(this.entries.map((e) => e.seq));
       for (const e of more) if (!have.has(e.seq)) this.entries.push(e);
       this.entries.sort((a, b) => a.seq - b.seq);
       this.steps = steps;
-      if (this.entries.length) this.api.lastSeq = Math.max(this.api.lastSeq, this.entries[this.entries.length - 1].seq);
+      if (this.entries.length) api.lastSeq = Math.max(api.lastSeq, this.entries[this.entries.length - 1].seq);
     } catch (e) { console.warn('[store] catch-up', e); } // keep what is shown; the next reconnect tries again
+    if (sw !== this._switchGen || sid !== this.sid || api !== this.api) return;
     this.emit('entries');
     this.emit('steps', null);
     await this.refreshState();
@@ -329,18 +489,18 @@ export class Store extends Bus {
   }
   async refreshState() {
     const gen = (this._stateGen = (this._stateGen || 0) + 1);
-    const sid = this.sid;
+    const sw = this._switchGen, sid = this.sid, api = this.api;
     try {
       const catchUp = !!this._catchUp;
       this._catchUp = false;
-      const canTopo = this.api.caps.topology !== false;
+      const canTopo = api.caps.topology !== false;
       const [st, topoPre, approvals, projects] = await Promise.all([
-        this.api.state(),
-        canTopo ? this.api.topology(sid).catch(() => null) : Promise.resolve(null),
-        this.api.approvals('pending').catch(() => null),
-        this.api.projects().catch(() => null),
+        api.state(),
+        canTopo ? api.topology(sid).catch(() => null) : Promise.resolve(null),
+        api.approvals('pending').catch(() => null),
+        api.projects().catch(() => null),
       ]);
-      if (gen !== this._stateGen || this.sid !== sid) return;
+      if (gen !== this._stateGen || sw !== this._switchGen || this.sid !== sid || this.api !== api) return;
       this.state = st;
       if (Array.isArray(approvals)) this.approvals = approvals;
       if (Array.isArray(projects)) this.projects = projects;
@@ -352,42 +512,42 @@ export class Store extends Bus {
         if (L) { L.trigger_from = t.trigger_from ?? L.trigger_from; L.trigger = t.trigger ?? L.trigger; L.reply_to = t.reply_to ?? L.reply_to; }
         // a turn in flight we hold nothing for — or, after a gap in the stream, any turn in flight: replay what we miss
         if (inflight.has(t.id) && (!L || catchUp)) await this.replayTurn(t);
-        if (gen !== this._stateGen || this.sid !== sid) return;
+        if (gen !== this._stateGen || sw !== this._switchGen || this.sid !== sid || this.api !== api) return;
       }
       // a live record whose turn the kernel already holds as finished (its `end` passed while we were not listening)
       // is settled from the turn itself, so no bubble stays "running" for ever
       for (const L of [...this.live.values()]) {
         if (!BUSY.has(L.status)) { this.endLive(L); continue; }
         let t = byId.get(L.id);
-        if (!t && catchUp) t = await this.api.turn(L.id).catch(() => null);
-        if (gen !== this._stateGen || this.sid !== sid) return;
+        if (!t && catchUp) t = await api.turn(L.id).catch(() => null);
+        if (gen !== this._stateGen || sw !== this._switchGen || this.sid !== sid || this.api !== api) return;
         if (t?.status && (st.inflight_turns ? !inflight.has(t.id) : !BUSY.has(t.status))) {
           this.endLive(L, t.status);
           this.emit('live', L, null);
         }
       }
-      const topo = topoPre || await this.api.topology(sid, { state: st, steps: this.steps });
-      if (gen !== this._stateGen || this.sid !== sid) return;
+      const topo = topoPre || await api.topology(sid, { state: st, steps: this.steps });
+      if (gen !== this._stateGen || sw !== this._switchGen || this.sid !== sid || this.api !== api) return;
       this.topology = topo;
       this.emit('state');
     } catch (e) { console.warn('[store] state', e); }
   }
   async refreshApprovals() {
-    const sid = this.sid;
-    const rows = await this.api.approvals('pending').catch(() => null);
-    if (sid !== this.sid || !Array.isArray(rows)) return;
+    const sw = this._switchGen, sid = this.sid, api = this.api;
+    const rows = await api.approvals('pending').catch(() => null);
+    if (sw !== this._switchGen || sid !== this.sid || api !== this.api || !Array.isArray(rows)) return;
     this.approvals = rows;
     this.emit('approvals');
     this.emit('v2');
   }
   async refreshSubtasks() {
-    const sid = this.sid;
+    const sw = this._switchGen, sid = this.sid, api = this.api;
     const [tasks, events, conflicts] = await Promise.all([
-      this.api.subtasks().catch(() => null),
-      this.api.subtaskEvents(this.subtasks.lastSeq || 0).catch(() => []),
-      this.api.subtaskConflicts().catch(() => null),
+      api.subtasks().catch(() => null),
+      api.subtaskEvents(this.subtasks.lastSeq || 0).catch(() => []),
+      api.subtaskConflicts().catch(() => null),
     ]);
-    if (sid !== this.sid) return;
+    if (sw !== this._switchGen || sid !== this.sid || api !== this.api) return;
     const curEvents = this.subtasks.events || [];
     const seen = new Set(curEvents.map((e) => e.hub_seq));
     for (const ev of events || []) if (!seen.has(ev.hub_seq)) curEvents.push(ev);
@@ -402,27 +562,38 @@ export class Store extends Bus {
     this.emit('v2');
   }
   async refreshQuotas(refresh = false) {
-    const rows = await this.api.quotas(refresh).catch(() => null);
+    const sw = this._switchGen, sid = this.sid, api = this.api;
+    const rows = refresh ? await api.quotas(true) : await api.quotas(false).catch(() => null);
+    if (sw !== this._switchGen || sid !== this.sid || api !== this.api) return this.quotas;
     if (Array.isArray(rows)) { this.quotas = rows; this.emit('quotas'); this.emit('v2'); }
     return this.quotas;
   }
   async refreshBrowser() {
-    const b = await this.api.browserStatus().catch(() => null);
+    const sw = this._switchGen, sid = this.sid, api = this.api;
+    const b = await api.browserStatus().catch(() => null);
+    if (sw !== this._switchGen || sid !== this.sid || api !== this.api) return this.browser;
     if (b) { this.browser = b; this.emit('browser'); this.emit('v2'); }
     return this.browser;
   }
   async refreshTargets() {
-    this.targets = await this.api.targets().catch(() => this.targets);
+    const sw = this._switchGen, sid = this.sid, api = this.api;
+    const targets = await api.targets().catch(() => null);
+    if (sw !== this._switchGen || sid !== this.sid || api !== this.api || !targets) return;
+    this.targets = targets;
     this.emit('targets');
   }
   async refreshLenses() {
-    const r = await this.api.lenses().catch(() => null);
-    if (!r) return;
+    const sw = this._switchGen, sid = this.sid, api = this.api;
+    const r = await api.lenses().catch(() => null);
+    if (sw !== this._switchGen || sid !== this.sid || api !== this.api || !r) return;
     this.lenses = { rev: r.rev, list: r.lenses };
     this.emit('lenses');
   }
   async refreshSessions() {
-    this.sessions = await this.api.sessions().catch(() => this.sessions);
+    const sw = this._switchGen, api = this.api;
+    const rows = await api.sessions().catch(() => null);
+    if (sw !== this._switchGen || api !== this.api || !rows) return;
+    this.sessions = rows;
     this.emit('sessions');
   }
 }

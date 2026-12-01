@@ -820,3 +820,39 @@ def test_heartbeat_reports_only_silence_past_ninety_seconds(board):
     assert not engine.rules(engine.collect(hub, "main", NOW))
     event, = engine.rules(engine.collect(hub, "main", NOW + 1))
     assert (event["rule"], event["scope"], event["role"]) == ("turn_silence", turn["id"], None)
+
+
+def test_effect_admission_concurrency_cap_and_notice_tiers(board):
+    hub, _ = board
+    store.add_seat(hub, "main", "w2", "claude")
+    store.add_seat(hub, "main", "w3", "codex")
+    with store.write_transaction(hub) as db:
+        db.execute("UPDATE sessions SET auto_cfg_json=? WHERE id='main'",
+                   (store.dumps({"max_concurrent_workers": 2}),))
+
+    ordinary = store.admit_turn(hub, "main", "worker", from_seat="lead", text="safe task")
+    assert ordinary["turn"]["seat_id"] == "worker" and not ordinary.get("approval_pending")
+    risky = store.admit_turn(hub, "main", "worker", from_seat="lead", text="publish release",
+                             effect_tier="external_side_effect")
+    assert risky["approval_pending"] and risky["approval"]["payload"]["effect_tier"] == "external_side_effect"
+
+    second = store.admit_turn(hub, "main", "w2", from_seat="lead", text="second task")
+    assert second["turn"]["seat_id"] == "w2"
+    third = store.admit_turn(hub, "main", "w3", from_seat="lead", text="third task")
+    assert third["queued"] and third["queued_item"]["blocked_reason"] == "concurrency_limit"
+
+    quiet_tick = engine.run_heartbeat_once(
+        hub, "main", datetime(2026, 12, 1, 23, 0, tzinfo=timezone.utc).timestamp(),
+        cfg={"quiet_hours": [22, 7], "utc_offset_min": 0, "notice_cooldown_sec": 0,
+             "notice_tiers": {"os_tray_alert": ["silence", "stall_warning", "turn_silence"],
+                              "in_app_toast": [], "silent_badge": []}})
+    with store.write_transaction(hub) as db:
+        db.execute("UPDATE turns SET status='running', started_at=? WHERE id=?",
+                   (engine._stamp(datetime(2026, 12, 1, 22, 50, tzinfo=timezone.utc).timestamp()), ordinary["turn"]["id"]))
+    quiet_tick = engine.run_heartbeat_once(
+        hub, "main", datetime(2026, 12, 1, 23, 0, tzinfo=timezone.utc).timestamp(),
+        cfg={"quiet_hours": [22, 7], "utc_offset_min": 0, "notice_cooldown_sec": 0,
+             "notice_tiers": {"os_tray_alert": ["silence", "stall_warning", "turn_silence"],
+                              "in_app_toast": [], "silent_badge": []}})
+    assert any(n["data"]["tier"] == "os_tray_alert" and n["data"]["quiet_suppressed"] for n in quiet_tick["notices"])
+

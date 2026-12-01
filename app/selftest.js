@@ -272,6 +272,66 @@ async function run(c) {
   c.check('8d in-place stage.hint preserves .art DOM identity', c2Res && c2Res.dHint);
   c.check('8e zero-reload switchSession switches and returns cleanly', c2Res && c2Res.eSwitch, c2Res?.tmp);
 
+  /* 9 ------------------------------------------------------------------ Wave E2 UX & slot arbitration */
+  const e2Res = await c.js(`(async () => {
+    const s = window.__HB.store;
+    const { cacheTemp, thermo } = await import('/ui/seatviz.js');
+    const apprBtn = document.querySelector('.tb-approvals');
+    const aBtnVis = !!(apprBtn && !apprBtn.hidden);
+    if (apprBtn) apprBtn.click();
+    await new Promise((r) => setTimeout(r, 80));
+    const ovWin = !!document.querySelector('.hb-win[data-win="approvals"]');
+    if (ovWin) window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await new Promise((r) => setTimeout(r, 60));
+
+    const testSeat = s.topology.seats.find((x) => x.id !== s.root)?.id || s.root;
+    const L = s.liveFor('t-selftest-slot', testSeat);
+    s.applyLive(L, { i: 1, ev: 'rate_limit_backoff', data: { retry_after_sec: 12 } });
+    const r50 = s.seatSlotStatus(testSeat)?.rank;
+    s.applyLive(L, { i: 2, ev: 'stall_warning', text: 'stalled', data: {} });
+    const r40 = s.seatSlotStatus(testSeat)?.rank;
+    s.applyLive(L, { i: 3, ev: 'waiting_workspace', data: {} });
+    const r30 = s.seatSlotStatus(testSeat)?.rank;
+    s.applyLive(L, { i: 4, ev: 'protocol_error', text: 'bad frame', data: {} });
+    const r20 = s.seatSlotStatus(testSeat)?.rank;
+    s.applyLive(L, { i: 5, ev: 'auth_or_captcha_needed', text: 'captcha', data: {} });
+    s.emit('live', L, null);
+    await new Promise((r) => setTimeout(r, 40));
+    const r10 = s.seatSlotStatus(testSeat)?.rank;
+    const nSubTxt = document.querySelector('.node[data-seat="' + testSeat + '"] .n-sub')?.textContent || '';
+    s.live.delete('t-selftest-slot');
+    s.emit('live', L, null);
+
+    const Linj = s.liveFor('t-selftest-inj', testSeat);
+    s.applyLive(Linj, { i: 1, ev: 'inject_written', data: { seq: 999991 } });
+    const dWritten = s.deliveryState(999991);
+    s.applyLive(Linj, { i: 2, ev: 'inject_acked', data: { seq: 999991 } });
+    const dInjected = s.deliveryState(999991);
+    const origSeats = s.state.seats;
+    const seatObj = origSeats.find((x) => x.id === testSeat);
+    if (seatObj) seatObj.queue = [...(seatObj.queue || []), { seq: 999992 }];
+    s.applyLive(Linj, { i: 3, ev: 'inject_requeued', data: { seq: 999992 } });
+    const dRequeued = s.deliveryState(999992);
+    if (seatObj) seatObj.queue = (seatObj.queue || []).filter((x) => x.seq !== 999992);
+    s.live.delete('t-selftest-inj');
+
+    const ct = cacheTemp({ harness: 'codex', cache: 'unknown', lease: { handle: 'h-x' } }, s.adapters);
+    const th = thermo(ct);
+
+    return {
+      a: aBtnVis && ovWin,
+      b: r50 === 50 && r40 === 40 && r30 === 30 && r20 === 20 && r10 === 10 && (!document.querySelector('.node[data-seat="' + testSeat + '"]') || nSubTxt.includes('待验证')),
+      c: dWritten === 'written' && dInjected === 'injected' && dRequeued === 'requeued',
+      d: ct.bucket === 'unknown' && th === null,
+    };
+  })()`);
+  const shellJson = JSON.parse(fs.readFileSync(path.join(__dirname, 'shell.json'), 'utf8'));
+  c.check('9a topbar approvals/overview always reachable when pending == 0', e2Res && e2Res.a);
+  c.check('9b seatSlotStatus 4-layer priority arbitration and topo .n-sub slot', e2Res && e2Res.b);
+  c.check('9c deliveryState handles written / injected / requeued 3-state transitions', e2Res && e2Res.c);
+  c.check('9d unknown cache TTL avoids cold snowflake rendering', e2Res && e2Res.d);
+  c.check('9e app/shell.json contains no tutorial hidden copy', !('hidden' in (shellJson.words || {})));
+
   c.check('elapsed', true, Math.round((Date.now() - t0) / 1000) + 's');
   return c.done();
 }

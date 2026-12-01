@@ -1,6 +1,6 @@
 # Harness v2 最终施工 SSOT
 
-**当前施工位置（2026-12-01）**　生产参照为 `master@8145c9e`（[legacy](E:/dev/harness-board) 未改动）。**Route B 留壳换核重写**已在 `E:\dev\harness-board-v2` 的 `v2-arch` 分支完成全部构建、双路易用性收敛（K1+K2）、Wave C2 前端/Electron 收敛与 Wave D 全栈验收（Windows `tests/v2` `225 passed`、WSL Ubuntu `tests/v2` `225 passed`、真实 Electron `--selftest` `60/60 passed`、真机 `board.py quota --refresh`、真实 `orchestra` 全功能冒烟 `skipped: []`、`CONTRACT.md` 已刷新）。生产切换 R7 待阿P裁定。[本轮证据总表](construction/r6-acceptance/README.md)
+**当前施工位置（2026-12-01）**　生产参照为 `master@8145c9e`（[legacy](E:/dev/harness-board) 未改动）。**Route B 留壳换核重写**已在 `E:\dev\harness-board-v2` 的 `v2-arch` 分支完成 Wave A–E 全栈构建与验收：Wave D 全栈验收之后合入 Wave E1（实证缓存遥测/按压缩与上下文阈值自动换班/git-diff 状态胶囊/`golden_lease` 前缀分叉/实时 `plan_update`、`subagent`、`rate_limit_backoff`、`cmd_tail`、P6b 分层测试与反凑数守门、Gemini Web 早诊）及 Wave E2（`1A/2A/3A/4A` 四层槽位仲裁、三态 `inject`、effect 级审批与 3 级心跳通知分级、`golden_lease` HEAD 漂移自动退回 `fresh`、前端异步隔离与原子气泡切换）。Windows `tests/v2` `273 passed`、WSL Ubuntu `tests/v2` `273 passed`、真实 Electron `--selftest` `65/65 passed`、`--check-diff-padding` 0 违例、`board.py quota --refresh` 正常、`CONTRACT.md` 已同步。生产切换 R7 待阿P裁定。[本轮证据总表](construction/r6-acceptance/README.md)
 
 本仓根目录的 `SSOT.md` 是主控、施工席、复核席和 gate 共用的施工正本。阿P通过主对话作决定。[产品规矩](PRODUCT_RULES.md)约束实现。旧计划、黑板记录和评审提供设计细节与证据。范围、决定、队列或验收有变化时，主控先更新本页相应条目，再更新有关工单。README 和旧计划入口只放链接。
 
@@ -44,7 +44,7 @@
 | R3–R5 合并卡 R2b | `b57ec3a`，gate 记录 266 项 pytest 和 12/12 对拍。七步结算、临时目录与推送已有实现 | R6 复验 Daybreak 六项和文件归属，沿正常、停止、重试、恢复四条路径核查责任 |
 | 使用体验补丁 | `deb7988`，274 项 pytest（125+89+60），12/12 对拍。增加派活能力、Web 预设、包身份与换班摘要 | R6-01 对账四家的 `dispatch` 键、Web 预设、权限校验、状态输出及夹具变动。P2 接手真实能力探测 |
 | R6 / R7、P2–P8 | R6 已完成固定候选签收。R7 尚未合并或更新桌面包。P2 仅部分起步 | 以第四节队列推进。历史上的时间估算、额度快照不作为开工条件 |
-| Route B `v2-arch` | `7effd60`（Wave A）→ `c714689`（Wave B）→ `e9cef57`（Wave C1 删旧 `kernel/`）→ `c657ead`/`153bdeb`（K1+K2 内核易用性收敛）→ `044308d`/`7704e53`（Wave C2 前端手感与多会话收敛）→ Wave D 全栈验收 | Windows `225 passed`、WSL Ubuntu `225 passed`、Electron `--selftest` `60/60 passed`（零错误无残留）、`quota --refresh` 三家可用、`orchestra` `skipped: []`、`CONTRACT.md` 已同步。等待阿P确认 R7 合入 `E:\dev\harness-board` |
+| Route B `v2-arch` | `7effd60`（Wave A）→ `c714689`（Wave B）→ `e9cef57`（Wave C1）→ `c657ead`/`153bdeb`（K1+K2）→ `044308d`/`7704e53`（Wave C2）→ `e446a70`/`cef89e5`（Wave D）→ Wave E1+E2（`1A/2A/3A/4A` + 缓存调度 + P6b + UX 槽位收敛） | Windows `273 passed`、WSL Ubuntu `273 passed`、Electron `--selftest` `65/65 passed`（0 错误无残留）、`--check-diff-padding` `[]`、`quota --refresh` 三家可用、`CONTRACT.md` 已同步。等待阿P确认 R7 合入 `E:\dev\harness-board` |
 
 [R2b 工单和验收](<../../claude workspace/harness-overhaul/tasks/R2b.md>) · [席位回归](tests/test_dispatch.py) · [Web 回归](tests/test_gemini_web.py)
 

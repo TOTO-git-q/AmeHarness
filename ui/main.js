@@ -123,14 +123,18 @@ async function boot() {
   // the wires read no live data; a live event only matters to them when a turn starts or ends (nodes and the rail can
   // move then). Redrawing them on every streamed chunk re-measured the whole page each frame (2026-11-30: 84% CPU)
   let liveTurns = '';
+  let liveBlocked = -1;
   store.on('live', () => {
     const sig = [...store.live.values()].map((L) => L.id + ':' + L.status).join(',');
     if (sig !== liveTurns) { liveTurns = sig; ui.wires(); }
+    const blk = store.blockedCount?.() ?? 0;
+    if (blk !== liveBlocked) { liveBlocked = blk; titlebar.paint(store); }
     titlebar.paintStop(store);
   });
   store.on('targets', () => { ui.layout.sync(); titlebar.paint(store); });
   store.on('sessions', () => titlebar.paint(store));
   store.on('approvals', () => titlebar.paint(store));
+  store.on('browser', () => titlebar.paint(store));
   store.on('v2', () => titlebar.paint(store));
   store.on('session-switched', () => {
     document.body.classList.toggle('archived', store.archived);
@@ -247,8 +251,10 @@ function buildTitlebar(ui) {
   const openN = h('i.tb-open.tb-open-n', { hidden: true });
   const pinsN = h('span.tb-count', { hidden: true });
   const ledgerBtn = h('button.tb-btn.tb-ledger', icon('bookmark', 16), h('span.tb-l', '共识'), pinsN, openN);
-  const apprN = h('span.tb-count.has-prop');
-  const apprBtn = h('button.tb-btn.tb-approvals', { hidden: true }, icon('bell', 16), h('span.tb-l', '待批'), apprN);
+  const apprLabel = h('span.tb-l', '总览');
+  const apprN = h('span.tb-count.has-prop', { hidden: true });
+  const blkN = h('span.tb-count.blocked', { hidden: true });
+  const apprBtn = h('button.tb-btn.tb-approvals', { hidden: true }, icon('bell', 16), apprLabel, apprN, blkN);
   const stopAll = h('button.tb-btn.tb-stop-all', { hidden: true }, h('i.sq'), h('span.tb-l', '全部停止'));
   const topoBtn = h('button.tb-btn.topo-toggle-btn', { hidden: true }, h('span.tb-l', '协作'));
   const stageCount = h('span.tb-count', { hidden: true });
@@ -277,6 +283,13 @@ function buildTitlebar(ui) {
     return kv([...lines('pin', pins, '共识 · '), ...lines('worklog', worklog, '决策 · ')], '共识');
   });
   tip(stopAll, () => h('div.tip-text', '停止本会话里所有正在运行的回合'));
+  tip(apprBtn, () => {
+    const s = ui.store;
+    const pending = (s?.approvals || []).filter((a) => !a.status || a.status === 'pending').length;
+    const blocked = s?.blockedCount?.() ?? 0;
+    const activeProj = (s?.projects || []).filter((p) => p.status === 'active').length;
+    return kv([['待审批', pending], ['受阻项', blocked], ['长任务项目', activeProj]], '调度与运行总览');
+  });
   stopAll.onclick = async () => {
     const store = ui.store;
     if (!store?.api?.stopAll) return;
@@ -308,8 +321,25 @@ function buildTitlebar(ui) {
     relaySw.disabled = !!store?.archived;
     relayBtn.classList.toggle('off', !!auto && !auto.relay);
     const pendingAppr = (store?.approvals || []).filter((a) => !a.status || a.status === 'pending').length;
-    apprBtn.hidden = !store?.state || pendingAppr === 0;
-    apprN.textContent = String(pendingAppr);
+    const blocked = store?.blockedCount?.() ?? 0;
+    apprBtn.hidden = !store?.state;
+    if (pendingAppr > 0 && blocked > 0) {
+      apprLabel.textContent = '待批';
+      apprN.hidden = false; apprN.textContent = String(pendingAppr);
+      blkN.hidden = false; blkN.textContent = `阻 ${blocked}`;
+    } else if (pendingAppr > 0) {
+      apprLabel.textContent = '待批';
+      apprN.hidden = false; apprN.textContent = String(pendingAppr);
+      blkN.hidden = true;
+    } else if (blocked > 0) {
+      apprLabel.textContent = '受阻';
+      apprN.hidden = true;
+      blkN.hidden = false; blkN.textContent = String(blocked);
+    } else {
+      apprLabel.textContent = '总览';
+      apprN.hidden = true;
+      blkN.hidden = true;
+    }
     const pins = store?.state?.pins || [];
     const n = pins.filter((p) => p.state === 'active').length;
     ledgerBtn.hidden = !store?.state;

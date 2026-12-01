@@ -6,7 +6,7 @@
 // The same column has a second reading of the same log, one click away: 黑板 = the whole board as it really is, every
 // entry in seq order (who -> whom, delegations and reports between seats, decisions with their state and keys, pins,
 // asks). 沟通 is the filtered view (what concerns `you`); 黑板 is the log itself minus the bookkeeping `mark` entries.
-import { h, fill, HUMAN, seatColor, fmtTime, icon, rafThrottle, basename } from './util.js';
+import { h, fill, HUMAN, seatColor, fmtTime, fmtNum, icon, rafThrottle, basename } from './util.js';
 import { avatar, meters, typing, envelopes, seatTip, kv, asksForYou, toolCells } from './seatviz.js';
 import { modelDisplay, modelName, modelOf, effortsOf, effortOfModel, openModelPickerPopover, labelFollowsModel } from './modelpicker.js';
 import { renderMarkdown } from './md.js';
@@ -313,12 +313,7 @@ export function initChat(root, store, ui) {
    *  (queued), or already handed to the running turn (injected). What each is called is data (words.msg). */
   function deliveryOf(e) {
     if (e.from !== HUMAN) return null;
-    const seqOf = (q) => (q && typeof q === 'object' ? q.seq : q);
-    if ((store.seats || []).some((s) => (s.queue || []).some((q) => seqOf(q) === e.seq))) return 'queued';
-    const running = (x) => x.status === 'running' || x.status === 'queued';
-    if ([...(store.live?.values?.() || [])].some((L) => running(L) && (L.injected || []).includes(e.seq))) return 'injected';
-    if ((store.state?.turns || []).some((t) => running(t) && (t.injected || []).includes(e.seq))) return 'injected';
-    return null;
+    return store.deliveryState?.(e.seq) || null;
   }
   // A seat that asks the very same question again (it re-asks when the first went unanswered) shows it once: only
   // the newest copy is open here, and answering it closes the older copies too.
@@ -338,19 +333,24 @@ export function initChat(root, store, ui) {
       placeholder: '回答…', dataset: { seq: e.seq } });
     const sendBtnA = h('button.ngo-btn.primary.ask-send', { type: 'button', disabled: store.archived }, icon('send', 16), h('span', '回答'));
     let submitting = false;
+    const sid = store.sid, api = store.api;
     const go = async () => {
-      if (submitting || store.archived) return;
+      if (submitting || store.archived || store.sid !== sid) return;
       const text = inp.value.trim();
       if (!text) { inp.focus(); return; }
       submitting = true;
       inp.disabled = true; sendBtnA.disabled = true;
       try {
-        await store.api.say({ to: [e.from], text, re: e.seq });
+        await api.say({ to: [e.from], text, re: e.seq });
+        if (store.sid !== sid) return;
         S.askDrafts.delete(e.seq); inp.value = '';
-        for (const old of openAsksToYou()) if (old.seq < e.seq && askKey(old) === askKey(e)) await store.api.mark({ re: old.seq, op: 'dismiss' });
+        for (const old of openAsksToYou()) if (old.seq < e.seq && askKey(old) === askKey(e)) await api.mark({ re: old.seq, op: 'dismiss' });
       }
-      catch (err) { toast(err.message, 'bad'); }
-      finally { submitting = false; inp.disabled = store.archived; sendBtnA.disabled = store.archived; }
+      catch (err) { if (store.sid === sid) toast(err.message, 'bad'); }
+      finally {
+        submitting = false;
+        if (store.sid === sid) { inp.disabled = store.archived; sendBtnA.disabled = store.archived; }
+      }
     };
     sendBtnA.onclick = go;
     inp.addEventListener('input', () => { if (inp.value) S.askDrafts.set(e.seq, inp.value); else S.askDrafts.delete(e.seq); });
@@ -551,10 +551,11 @@ export function initChat(root, store, ui) {
   function paintLive() {
     const want = [];
     const active = recipient();
+    const settledTurns = new Set((store.entries || []).filter((e) => e.data?.turn && !e.data?.live).map((e) => e.data.turn));
     for (const L of store.live.values()) {
       // 沟通 shows the turns that answer me (or the seat I am talking to); 黑板 shows every turn in flight
       const toMe = S.mode === 'board' || (L.reply_to || []).includes(HUMAN) || L.trigger_from === HUMAN || L.seat === active || (L.trigger_from == null && L.seat === store.root);
-      if (!toMe || ['done', 'failed', 'stopped', 'timeout'].includes(L.status)) continue;
+      if (!toMe || settledTurns.has(L.id) || ['done', 'failed', 'stopped', 'timeout'].includes(L.status)) continue;
       const R = liveRow(L);
       const body = store.shown(L.text, L.seat);
       const queued = L.status === 'queued';
@@ -565,25 +566,38 @@ export function initChat(root, store, ui) {
         R.textHost.hidden = !body;
       }
       if (R.err !== (L.error || '')) { R.err = L.error || ''; R.errHost.textContent = R.err; R.errHost.hidden = !R.err; }
-      const stallTxt = L.protocolError || L.stall?.text || '';
-      const stallSig = (L.protocolError ? 'bad:' : 'warn:') + stallTxt;
+      const slot = store.seatSlotStatus?.(L.seat) || null;
+      const blockTxt = slot && slot.rank <= 40 ? (slot.detail || slot.text) : '';
+      const stallSig = (slot && slot.rank <= 20 ? 'bad:' : 'warn:') + blockTxt;
       if (R.stallSig !== stallSig) {
         R.stallSig = stallSig;
-        R.stallHost.hidden = !stallTxt;
-        R.stallHost.classList.toggle('bad', !!L.protocolError);
-        R.stallHost.textContent = stallTxt;
+        R.stallHost.hidden = !blockTxt;
+        R.stallHost.classList.toggle('bad', !!(slot && slot.rank <= 20));
+        R.stallHost.textContent = blockTxt;
+      }
+      let metaText = '';
+      if (!slot || slot.rank > 40) {
+        if (slot && slot.rank === 50) metaText = slot.text;
+        else if (L.plan && (L.plan.total || L.plan.current)) {
+          metaText = L.plan.total ? `计划 ${L.plan.done ?? 0}/${L.plan.total}` : `计划 ${String(L.plan.current).slice(0, 24)}`;
+        } else if (L.callUsage) {
+          const u = L.callUsage;
+          const ctx = Number(u.ctx_tokens ?? (Number(u.input || u.input_tokens || 0) + Number(u.cache_read || u.cache_read_tokens || 0) + Number(u.cache_write || u.cache_write_tokens || 0)));
+          const cr = Number(u.cache_read ?? u.cache_read_tokens ?? 0);
+          if (ctx > 0) metaText = cr > 0 ? `${fmtNum(ctx)} · 命中 ${Math.round((cr / ctx) * 100)}%` : fmtNum(ctx);
+        }
       }
       const avKey = queued || waitWs ? 'q' : 'r';
       if (R.av !== avKey) { R.av = avKey; fill(R.avHost, avatar(L.seat, whoOf(L.seat, L.id), { size: 28, running: !queued && !waitWs })); }
       R.strip.style.setProperty('--seat', seatColor(L.seat));
-      const stripSig = `${L.status}|${L.tools.length}|${L.tools.length && L.tools[L.tools.length - 1].done}|${L.currentAction || ''}`;
+      const stripSig = `${L.status}|${L.tools.length}|${L.tools.length && L.tools[L.tools.length - 1].done}|${L.tools.some((x) => x.subagent)}|${L.currentAction || ''}|${metaText}`;
       if (R.stripSig !== stripSig) {
         R.stripSig = stripSig;
         fill(R.strip,
           queued || waitWs ? null : toolCells(L.tools, { ahead: Math.max(2, 6 - L.tools.length), tipFor: (t) => kv([['tool', t.name || '—'], ['', t.text || '']]) }),
           queued ? [icon('hourglass', 16), h('span.ws-wait', '排队等待中')]
             : waitWs ? [icon('hourglass', 16), h('span.ws-wait', '等待工作区锁')]
-              : [typing(), L.currentAction ? h('span.ws-wait', L.currentAction) : null]);
+              : [typing(), L.currentAction ? h('span.ws-wait', L.currentAction) : null, metaText ? h('span.ws-meta', metaText) : null]);
       }
       R.stop.disabled = store.archived;
       want.push(R.el);
@@ -726,20 +740,24 @@ export function initChat(root, store, ui) {
   async function attachFiles(files) {
     const list = [...(files || [])].filter(Boolean);
     if (!list.length || store.archived) return;
+    const sid = store.sid, api = store.api;
     for (const f of list) {
+      if (store.sid !== sid) return;
       const isImg = /^image\//.test(f.type || '');
       const name = f.name && f.name !== 'image.png' ? f.name : `paste-${Date.now()}.${(f.type || 'image/png').split('/')[1] || 'png'}`;
       try {
         const bytes = new Uint8Array(await f.arrayBuffer());
-        const up = await store.api.upload(name, bytes, f.type || 'application/octet-stream');
+        if (store.sid !== sid) return;
+        const up = await api.upload(name, bytes, f.type || 'application/octet-stream');
+        if (store.sid !== sid) return;
         if (!up?.path) { toast('这个内核不支持上传附件', 'warn'); return; }
         const ref = { path: up.path, _name: name };
         if (isImg) { ref.image = up.path; ref._thumb = URL.createObjectURL(f); }
         S.refs.push(ref);
         paintComposer();
-      } catch (e) { toast(`附件上传失败：${e.message}`, 'bad'); }
+      } catch (e) { if (store.sid === sid) toast(`附件上传失败：${e.message}`, 'bad'); }
     }
-    input.focus();
+    if (store.sid === sid) input.focus();
   }
   addBtn.onclick = () => fileIn.click();
   fileIn.onchange = () => { const fs = [...fileIn.files]; fileIn.value = ''; attachFiles(fs); };
@@ -758,6 +776,7 @@ export function initChat(root, store, ui) {
     const draft = input.value;
     const text = draft.trim();
     if (!text && !S.refs.length) { input.focus(); return; }
+    const sid = store.sid, api = store.api;
     const to = recipient();
     if (!to || !store.seat(to)) return;
     const sent = S.refs.slice();
@@ -765,25 +784,31 @@ export function initChat(root, store, ui) {
     S.sending = true;
     S.optSend = { id: 'opt-' + Date.now(), text };
     input.value = '';
-    store.setDraft(to, '');
+    store.setDraft(to, '', sid);
     S.refs = S.refs.filter((x) => !sent.includes(x));
     autosize(); paintComposer(); paintFlow(); stick(true);
     try {
-      const r = await store.api.say({ to: [to], text, refs });
+      const r = await api.say({ to: [to], text, refs });
+      if (store.sid !== sid) return;
       S.optSend = null;
       paintFlow();
       const errs = (r.turns || []).filter((t) => t && t.error);
       if (errs.length) toast(errs.map((t) => t.error).join('；'), 'warn');
       stick(true);
     } catch (err) {
+      if (store.sid !== sid) {
+        const prevSaved = store.getDraft(to, sid);
+        store.setDraft(to, prevSaved ? draft + '\n' + prevSaved : draft, sid);
+        return;
+      }
       S.optSend = null;
       if (!input.value) input.value = draft;
       else input.value = draft + (input.value ? '\n' + input.value : '');
-      store.setDraft(to, input.value);
+      store.setDraft(to, input.value, sid);
       for (const r of sent) if (!S.refs.includes(r)) S.refs.push(r);
       autosize(); paintComposer(); paintFlow();
       toast(`发送失败：${err.message}`, 'bad');
-    } finally { S.sending = false; paintSendBtn(); }
+    } finally { S.sending = false; if (store.sid === sid) paintSendBtn(); }
   }
   sendBtn.onclick = () => send();
   input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229) { ev.preventDefault(); send(); } });
@@ -831,7 +856,7 @@ export function initChat(root, store, ui) {
   // stand (queued / handed to the running turn), so it repaints only when that changed: running the flow's checks
   // on every chunk kept a busy 1000-entry session's window at 84% CPU (2026-11-30).
   let liveSig = '';
-  const flowLiveSig = () => [...(store.live?.values?.() || [])].map((L) => L.id + ':' + L.status + ':' + (L.injected || []).join('.')).join(',');
+  const flowLiveSig = () => [...(store.live?.values?.() || [])].map((L) => L.id + ':' + L.status + ':' + [...(L.injections || [])].map(([k, v]) => k + '=' + v.state).join('.')).join(',');
   store.on('live', rafThrottle(() => {
     paintLive(); paintHead(); paintSendBtn();
     const sig = flowLiveSig();

@@ -56,6 +56,7 @@ button, .md-code-bar { -webkit-user-select: none; user-select: none; }
 .tb-relay.off .px-ico { filter: grayscale(1); }
 .tb-count { min-width: 16px; padding: 0 4px; border: 1px solid var(--ngo-ink-purple); background: var(--ngo-body); color: var(--ngo-ink-purple); font-size: 12px; line-height: 14px; text-align: center; }
 .tb-count.has-prop { background: var(--ngo-mark); }
+.tb-count.blocked { background: var(--ngo-danger); color: var(--ngo-on-dark); border-color: var(--ngo-ink-purple); }
 .tb-open-n { min-width: 16px; padding: 0 4px; background: var(--ngo-mark); border: 1px solid var(--ngo-ink-purple); color: var(--ngo-ink-purple); font: 12px/14px var(--ngo-font-pixel); font-style: normal; text-align: center; animation: ngo-pop .2s steps(8, end) both; }
 .tb-stop-all { color: var(--ngo-danger); }
 i.sq { flex: none; display: inline-block; width: 8px; height: 8px; background: var(--ngo-danger); border: 1px solid var(--ngo-ink-purple); }
@@ -230,6 +231,8 @@ body.offline #board { filter: grayscale(.6); }
 .ws-cells i { display: block; width: 6px; height: 10px; background: var(--ngo-line-soft); }
 .ws-cells i.done { background: var(--seat); }
 .ws-cells i.run { background: var(--seat); animation: ngo-blink 1s steps(2, end) infinite; }
+.ws-cells i.sub { outline: 1px solid var(--ngo-ink-purple); border-radius: 1px; }
+.ws-meta { font: 11.5px/14px var(--hb-mono); color: var(--ngo-ink-purple); white-space: nowrap; }
 .chat-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 220px; margin: auto; padding: 24px 12px; }
 .ce-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .ce-name { display: flex; align-items: center; gap: 6px; font-size: 16px; color: var(--ngo-ink-purple); }
@@ -367,7 +370,10 @@ body.offline #board { filter: grayscale(.6); }
 .n-top .meters { margin-left: 2px; }
 .n-name { min-width: 0; font: 600 13px/18px var(--ngo-font-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .n-tag { flex: none; padding: 0 4px; border: 1px solid var(--ngo-ink-purple); background: var(--ngo-ice); color: var(--ngo-ink-purple); font-size: 12px; line-height: 14px; }
-.n-sub { min-width: 0; font: 12px/14px var(--hb-mono); color: var(--ngo-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.n-sub { min-width: 0; height: 14px; font: 12px/14px var(--hb-mono); color: var(--ngo-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.n-sub.slot-bad { color: var(--ngo-danger); font-weight: 600; }
+.n-sub.slot-warn { color: var(--ngo-amber); font-weight: 600; }
+.node.blocked { border-color: var(--ngo-danger); }
 .node.talking { outline: 3px solid var(--seat); outline-offset: 1px; }
 .n-glyphs { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 .lease-stack { position: absolute; left: 0; top: 0; right: var(--gutter); height: 52px; pointer-events: auto; }
@@ -648,6 +654,7 @@ body.offline #board { filter: grayscale(.6); }
 .tt-id { min-height: 20px; padding: 0 4px; font-family: var(--hb-mono); font-size: 12px; }
 .tt-reply { padding-left: 26px; font: 14px/1.5 var(--ngo-font-pixel); white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .tt-reply.reading { font: 12.5px/1.55 var(--ngo-font-text); color: var(--ngo-ink); }
+.tt-cmd-tail { margin: 2px 0 0 26px; padding: 3px 6px; border-left: 2px solid var(--ngo-ink-purple); background: var(--ngo-panel); font: 11px/1.35 var(--hb-mono); color: var(--ngo-ink); white-space: pre-wrap; overflow: hidden; max-height: 48px; }
 /* 班次: a handover chain, one section per lease, cells = its turns, the reason riding the arrow between sections */
 .shifts { position: relative; padding: 18px 4px 10px; }
 .shifts.has-fork { padding-top: 64px; }
@@ -920,7 +927,7 @@ body.offline #board { filter: grayscale(.6); }
 .v2-badge.warn { background: var(--ngo-mark); }
 .v2-badge.bad { border-color: var(--ngo-danger); color: var(--ngo-danger); }
 .browser-view { display: flex; flex-direction: column; gap: 8px; }
-.browser-frame { width: 100%; max-height: 320px; object-fit: contain; border: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-panel); cursor: crosshair; }
+.browser-frame { width: 100%; max-height: 320px; object-fit: contain; border: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-panel); }
 .in-bar { flex: none; display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 6px 0 10px; background: var(--ngo-title-a); border-bottom: var(--ngo-bw) solid var(--ngo-ink-purple); }
 .in-crumbs { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 14px; white-space: nowrap; overflow: hidden; }
 .in-sep { color: var(--ngo-ink-purple); }
@@ -957,6 +964,8 @@ html.still .bb-row.ngo-shake, html.still .ngo-open, html.still .ngo-pop, html.st
 /* a message of yours the seat has not answered yet: waiting for its turn to end, or already in the running turn */
 .b-deliv { align-self: flex-end; padding-right: 2px; font-size: 12px; line-height: 14px; margin-top: 2px; color: var(--ngo-muted); }
 .b-deliv.injected { color: var(--ngo-ink-purple); }
+.b-deliv.written { color: var(--ngo-ok); }
+.b-deliv.requeued { color: var(--ngo-amber); }
 
 /* file rail: a search box over everything, then the files by the work that made them (任务) or by folder (目录) */
 .rail-head { flex: none; display: flex; flex-direction: column; gap: 6px; position: sticky; top: -8px; z-index: 2; margin: -8px -6px 0; padding: 8px 6px 6px; background: var(--ngo-body); border-bottom: var(--ngo-bw) solid var(--ngo-ink-purple); }

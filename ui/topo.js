@@ -91,13 +91,18 @@ export function initTopo(root, store, ui) {
       running ? typing() : null);
     if (t.waiting_on) tip(glyphs, () => kv(Object.entries(t.waiting_on).map(([k, v]) => [k, String(v)]), 'waiting_on'));
     else if ((t.queue || []).length) tip(glyphs, () => kv((t.queue || []).map((q, i) => [`#${i + 1}`, 'seq ' + q]), 'queue'));
-    const c = h(`div.node${running ? '.running' : ''}${t.status === 'queued' ? '.queued' : ''}${S.selected === item.id ? '.selected' : ''}`,
+    const slot = store.seatSlotStatus?.(item.id) || null;
+    const sub = slot
+      ? h(`div.n-sub.slot-${slot.tone}`, slot.text)
+      : h('div.n-sub', modelDisplay(store.adapters, s.harness, s.model, s.effort));
+    if (slot) tip(sub, () => h('div.tip-text', slot.detail || slot.text));
+    const c = h(`div.node${running ? '.running' : ''}${t.status === 'queued' ? '.queued' : ''}${slot && slot.rank <= 40 ? '.blocked' : ''}${S.selected === item.id ? '.selected' : ''}`,
       { dataset: { seat: item.id, depth: item.depth, via: item.via }, style: { '--seat': seatColor(item.id) } },
       h('div.n-av', av, asksForYou(store, item.id).length ? h('span.bang', '!') : null),
       h('div.n-body',
         h('div.n-top', nickname, s.worktree ? h('span.n-tag', '独立分支') : null, h('span.grow'), glyphs,
           seat ? meters(seat, store.adapters) : null),
-        h('div.n-sub', modelDisplay(store.adapters, s.harness, s.model, s.effort))));
+        sub));
     c.addEventListener('mouseenter', () => { S.hover = item.id; applyFocus(); ui.wires(); ui.stageHint(item.id); });
     c.addEventListener('mouseleave', () => { if (S.hover === item.id) { S.hover = null; applyFocus(); ui.wires(); ui.stageHint(S.selected); } });
     c.addEventListener('click', (e) => {
@@ -301,9 +306,17 @@ export function initTopo(root, store, ui) {
   function select(id) { S.selected = id || null; tree.querySelectorAll('.node').forEach((n) => n.classList.toggle('selected', n.dataset.seat === id)); applyFocus(); ui.wires(); ui.stageHint(S.selected); }
   scroll.addEventListener('scroll', () => ui.wires());
   pinsStrip.addEventListener('wheel', (e) => { if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) { pinsStrip.scrollLeft += e.deltaY; e.preventDefault(); } }, { passive: false });
-  store.on('state', paint);
+  let slotSig = '';
+  const curSlotSig = () => S.order.map((it) => {
+    const slot = store.seatSlotStatus?.(it.id);
+    return it.id + ':' + (slot ? slot.kind + ':' + slot.text : '');
+  }).join('|');
+  store.on('state', () => { slotSig = curSlotSig(); paint(); });
+  store.on('live', () => { const sig = curSlotSig(); if (sig !== slotSig) { slotSig = sig; paint(); } });
+  store.on('browser', () => { const sig = curSlotSig(); if (sig !== slotSig) { slotSig = sig; paint(); } });
   store.on('session-switched', () => {
     S.hover = null; S.selected = null; S.popped.clear(); S.poppedPins.clear(); S.expanded.clear(); S.firstPaint = true;
+    slotSig = '';
     paint();
   });
   paint();

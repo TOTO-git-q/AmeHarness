@@ -1016,7 +1016,7 @@ def admit_turn(hub_dir, session_id, seat_id, *, text=None, from_seat=None, refs=
                model=None, effort=None, fresh=False, timeout_sec=None, allow_prose=False, eta_min=None,
                project_id=None, attempt_id=None, delivery_id=None, separate=False, relay=False,
                parent_turn=None, hop=0, retry_of=None, reply_to=None, allow_approval_bypass=False,
-               conn=None, now=None) -> dict:
+               effect_tier=None, conn=None, now=None) -> dict:
     root = config.hub(hub_dir)
     config.path_component(session_id)
     sender = from_seat or HUMAN
@@ -1062,14 +1062,23 @@ def admit_turn(hub_dir, session_id, seat_id, *, text=None, from_seat=None, refs=
 
         options = {"relay": bool(relay), "parent_turn": parent_turn, "hop": hop, "retry_of": retry_of,
                    "reply_to": reply_to, "eta_min": eta_min}
-        if ((session["auto_cfg"] or {}).get("confirm_dispatch") and from_seat is not None
-                and from_seat == session["lead_seat"] and not allow_approval_bypass):
+        auto_cfg = session["auto_cfg"] or {}
+        policy = auto_cfg.get("approval_policy")
+        if policy is None:
+            policy = config.dflt("approval_policy", fallback={}, hub_dir=root) or {}
+        require_effect = (policy.get("mode") == "effect"
+                          and (effect_tier in (policy.get("require_for_effects") or [])
+                               or (policy.get("require_for_full_access") and seat.get("access") == "full")))
+        if (from_seat is not None and from_seat == session["lead_seat"] and not allow_approval_bypass
+                and (auto_cfg.get("confirm_dispatch") or require_effect)):
             delivery_id = delivery_id if delivery_id is not None else f"dispatch-{uuid4().hex}"
             approval_id = f"a-{uuid4().hex}"
             payload = {"seat_id": seat_id, "text": text, "from_seat": sender, "refs": refs,
                        "re_seq": re_seq, "model": model, "effort": effort, "fresh": bool(fresh),
                        "timeout_sec": timeout_sec, "allow_prose": bool(allow_prose), "separate": bool(separate),
                        "project_id": project_id, "attempt_id": attempt_id, "delivery_id": delivery_id, **options}
+            if effect_tier is not None:
+                payload["effect_tier"] = effect_tier
             _insert(db, "approvals", {"id": approval_id, "session_id": session_id, "project_id": project_id,
                                       "requester_seat": sender, "delivery_id": delivery_id, "action": "dispatch",
                                       "payload_json": dumps(payload), "status": "pending", "created_at": stamp})
@@ -1081,6 +1090,18 @@ def admit_turn(hub_dir, session_id, seat_id, *, text=None, from_seat=None, refs=
         inflight = db.execute(f"SELECT 1 FROM turns WHERE session_id=? AND seat_id=? "
                               f"AND status IN ({INFLIGHT_SQL}) LIMIT 1", (session_id, seat_id, *INFLIGHT)).fetchone()
         busy = bool(seat["running_turn"] or inflight)
+        cap = auto_cfg.get("max_concurrent_workers") if "max_concurrent_workers" in auto_cfg else config.dflt(
+            "dispatch", "max_concurrent_workers", hub_dir=root)
+        concurrency_limited = False
+        if (not busy and isinstance(cap, int) and cap > 0 and automatic
+                and seat_id != session["lead_seat"]):
+            active_workers = db.execute(
+                f"SELECT COUNT(DISTINCT seat_id) FROM turns WHERE session_id=? AND seat_id!=? AND status IN ({INFLIGHT_SQL})",
+                (session_id, session["lead_seat"], *INFLIGHT),
+            ).fetchone()[0]
+            if active_workers >= cap:
+                busy = True
+                concurrency_limited = True
         trigger_seq = re_seq
         if text or refs:
             entry = append_entry(root, session_id, from_seat=sender, to=[seat_id], re=re_seq, text=text,
@@ -1094,6 +1115,7 @@ def admit_turn(hub_dir, session_id, seat_id, *, text=None, from_seat=None, refs=
             queue_id = _insert(db, "turn_queue", {**common, "seq": trigger_seq, "from_seat": sender,
                                                  "text": text, "refs_json": dumps(refs or []), "re_seq": re_seq,
                                                  "delivery_id": delivery_id, "separate": int(bool(separate)),
+                                                 **({"blocked_reason": "concurrency_limit"} if concurrency_limited else {}),
                                                  "created_at": stamp}).lastrowid
             item = _queue_view(_select_one(db, "SELECT * FROM turn_queue WHERE id=?", queue_id))
             item.update(options)

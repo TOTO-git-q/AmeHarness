@@ -1358,14 +1358,21 @@ def run_heartbeat_once(hub_dir, session_id, now=None, *, cfg=None):
         guard = _guard(db, session_id, "heartbeat")
         last_notice = guard["last_notice_by_rule"] or {}
         role_events = defaultdict(list)
+        tiers = settings.get("notice_tiers") or {}
         for event in events:
             rule = event["rule"]
+            tier = next((name for name, names in tiers.items() if isinstance(names, (list, tuple)) and rule in names),
+                        "in_app_toast" if event.get("severity") == "critical" else "silent_badge")
+            quiet_suppressed = bool(_quiet_hour(now, settings) and tier == "os_tray_alert")
             key = store.dumps([rule, event["scope"], event["severity"]])
             cooldown = settings.get("notice_cooldown_by_rule", {}).get(rule, settings.get("notice_cooldown_sec", 3600))
             if key not in last_notice or now - last_notice[key] >= cooldown:
-                notices.append(store.append_entry(hub_dir, session_id, kind="note", from_seat=_SYSTEM,
-                                                  to=[session["lead_seat"]], text=event["text"],
-                                                  data={**event, "kind": "heartbeat_notice", "no_trigger_meta": True}, conn=db))
+                notices.append(store.append_entry(
+                    hub_dir, session_id, kind="note", from_seat=_SYSTEM, to=[session["lead_seat"]],
+                    text=event["text"],
+                    data={**event, "kind": "heartbeat_notice", "tier": tier,
+                          "quiet_suppressed": quiet_suppressed, "no_trigger_meta": True},
+                    conn=db))
                 last_notice[key] = now
             role = event["role"]
             if role in prepared and not (role == "critic" and event["severity"] == "critical" and _quiet_hour(now, settings)):

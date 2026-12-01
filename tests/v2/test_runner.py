@@ -934,3 +934,33 @@ def test_live_telemetry_is_persisted_while_adapter_is_running(board, monkeypatch
     assert turn["status"] == "done" and turn["lease_after"]["compacted"]
     assert [args[-1]["input"] for args in calls] == [12, 14]
 
+
+def test_golden_lease_head_drift_invalidates_to_fresh(board):
+    hub, tree, sid = board
+    try:
+        subprocess.run(["git", "-C", str(tree), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(tree), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(tree), "config", "user.name", "T"], check=True, capture_output=True)
+        (tree / "app.txt").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(tree), "add", "app.txt"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(tree), "commit", "-m", "v1"], check=True, capture_output=True)
+        head_v1 = workspace.git_state_capsule(tree)["head_commit"]
+
+        ad = {"fork": ["--fork", "{handle}"], "resume": ["--resume", "{handle}"]}
+        seat = {"id": "coder", "harness": "fake", "cwd": str(tree), "lease": {"handle": "l-1", "compacted": True, "harness": "fake"},
+                "extra": {"use_golden_fork": True, "golden_lease": {"handle": "g-1", "harness": "fake", "cwd": str(tree), "git_head": head_v1}}}
+        assert runner._lease_plan({"fresh": False}, seat, ad, hub_dir=hub) == ("fork", "g-1", "compact")
+        assert runner._lease_plan({"fresh": False, "extra": {"fork_from_golden": True}}, seat, ad, hub_dir=hub) == ("fork", "g-1", None)
+
+        (tree / "app.txt").write_text("v2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(tree), "add", "app.txt"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(tree), "commit", "-m", "v2"], check=True, capture_output=True)
+        assert runner._lease_plan({"fresh": False}, seat, ad, hub_dir=hub) == ("new", None, "golden_head_drift")
+        assert runner._lease_plan({"fresh": False, "extra": {"fork_from_golden": True}}, seat, ad, hub_dir=hub) == (
+            "new", None, "golden_head_drift")
+    finally:
+        git_dir = tree / ".git"
+        if git_dir.exists():
+            shutil.rmtree(git_dir, onexc=lambda fn, p, _: (os.chmod(p, 0o700), fn(p)))
+
+

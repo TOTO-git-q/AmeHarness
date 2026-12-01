@@ -110,9 +110,9 @@ function statusPanel(store, ui, id) {
   const ctxRow = statusRow(pxImg('/ui/img/database.png', 32), '上下文', ctxVal, cap ? ' / ' + fmtNum(cap) : null,
     barGraph(turns.map((x) => (x.usage ? turnLoad(x) : null)), { tips: (k) => turnTip(k, (x) => [['tokens', fmtNum(turnLoad(x))]])(), onClick: inspect, hot: running }));
   const left = T.left ?? null;
-  const cacheVal = T.bucket === 'none' ? '—' : seatBusy ? '热' : left != null ? fmtDur(left) : s.cache === 'hot' ? '热' : '冷';
+  const cacheVal = T.bucket === 'none' ? '—' : T.bucket === 'unknown' ? '未知' : seatBusy ? '热' : left != null ? fmtDur(left) : s.cache === 'hot' ? '热' : '冷';
   // the row's own clock icon already says "cache"; the bar alone shows how much warmth is left
-  const countdown = T.bucket === 'none' ? null : h('div.st-count', h('div.ngo-progress.st-bar', h('i', { style: { width: Math.round((T.warm || 0) * 100) + '%', background: `var(${tempVar(T.bucket)})` } })));
+  const countdown = T.bucket === 'none' || T.bucket === 'unknown' ? null : h('div.st-count', h('div.ngo-progress.st-bar', h('i', { style: { width: Math.round((T.warm || 0) * 100) + '%', background: `var(${tempVar(T.bucket)})` } })));
   const cacheRow = statusRow(icon('clock', 32), '缓存 · 距变冷', cacheVal, T.ttl ? ' / ' + fmtDur(T.ttl) : null,
     barGraph(turns.map((x) => turnHit(x)), { max: 1, tips: (k) => turnTip(k, (x) => [['命中', turnHit(x) == null ? '—' : (turnHit(x) * 100).toFixed(1) + '%']])(), onClick: inspect, hot: running }), countdown);
   const q = t.queue || [];
@@ -162,7 +162,7 @@ function trackTab(page, store, ui, id, scrollToBottom = false) {
     const repBody = rep ? store.shown(rep.text, rep.from) || rep.text : '';
     const liveBody = L ? (store.shown(L.text, L.seat).split(/\n{2,}/).filter((x) => x.trim()).pop() || '') : '';
     const steps = (t.steps || []).map((n) => store.steps.find((s) => s.n === n)).filter(Boolean);
-    const sig = JSON.stringify([t.status, rep?.seq || null, repBody.length, L ? liveBody.length + ':' + L.tools.length : '', steps.length, (tools || []).length]);
+    const sig = JSON.stringify([t.status, rep?.seq || null, repBody.length, L ? liveBody.length + ':' + L.tools.length + ':' + (L.cmdTail?.length || 0) + ':' + (L.tabNavigated?.url || '') : '', steps.length, (tools || []).length]);
     const prev = existing.get(t.id);
     if (prev && prev.dataset.sig === sig) return prev;
     const card = h(`div.tt${t.status === 'running' ? '.running' : ''}${t.status === 'queued' ? '.queued' : ''}`, { dataset: { turn: t.id, sig } },
@@ -172,7 +172,8 @@ function trackTab(page, store, ui, id, scrollToBottom = false) {
         diamonds(steps, id, ui),
         h('span.grow'),
         h('button.ngo-btn.text.tt-id', { onclick: () => ui.inspectTurn(t.id, 'prompt') }, t.id)),
-      rep ? h('div.tt-reply.reading', repBody) : L ? h('div.tt-reply.live', liveBody || h('span.typing', h('i'), h('i'), h('i'))) : null);
+      rep ? h('div.tt-reply.reading', repBody) : L ? h('div.tt-reply.live', liveBody || h('span.typing', h('i'), h('i'), h('i'))) : null,
+      L?.cmdTail?.length ? h('pre.tt-cmd-tail', L.cmdTail.slice(-3).join('\n')) : null);
     tip(card.querySelector('.tt-id'), () => kv([['status', t.status], ['model', t.model], ['effort', t.effort], ['mode', t.mode], ['trigger', t.trigger != null ? '#' + t.trigger : '—'], ['trigger_from', t.trigger_from], t.parent_turn ? ['parent_turn', t.parent_turn] : null, t.hop != null ? ['hop', t.hop] : null, ['signals', (t.signals || []).join(' ') || '—'], ['started', fmtTime(t.started)], ['ended', fmtTime(t.ended)]]));
     if (!tools && !L) loadTools(store, t, card);
     return card;
@@ -186,7 +187,7 @@ async function loadTools(store, t, card) {
   t._loadingTools = true;
   try {
     const evs = await store.api.turnLive(t.id).catch(() => []);
-    t._tools = evs.filter((e) => e.ev === 'tool').map((e) => ({ name: e.data?.name, text: e.text, done: true }));
+    t._tools = evs.filter((e) => e.ev === 'tool' || e.ev === 'subagent').map((e) => ({ name: e.data?.name || e.data?.summary || e.text, text: e.text, done: true, subagent: e.ev === 'subagent' }));
     const row = card.querySelector('.ws-cells');
     if (row) row.replaceWith(toolCells(t._tools, { tipFor: toolTip }));
   } finally { t._loadingTools = false; }
@@ -304,7 +305,7 @@ function opsTab(page, store, ui, id, win) {
       h('div.ops-row', runBtn)),
     sec('运行', h('div.ops-row', stopBtn, contBtn, clearBtn)),
     wt ? sec('独立分支', wt) : null,
-    browserBox ? sec('BrowserOS 预览与接管', browserBox) : null,
+    browserBox ? sec('浏览器预览与接管', browserBox) : null,
     sec('换班', h('div.form-grid', h('label.ngo-label', '原因'), reasonIn), h('div.ops-row', confirmBtn('换班', '', () => store.api.release(id, reasonIn.value.trim() || undefined), '确认换班'))),
     sec('分叉', h('div.form-grid', h('label.ngo-label', '新席位 ID'), forkId, h('label.ngo-label', '昵称'), forkLabel),
       h('div.ops-row', forkBtn)),
@@ -333,9 +334,16 @@ async function browserPanel(box, store, seatId) {
   const st = await store.refreshBrowser().catch(() => null);
   if (!box.isConnected) return;
   const instances = st?.instances || [];
-  const bindings = (st?.bindings || []).filter((b) => b.seat_id === seatId);
-  const b = bindings[0] || st?.bindings?.[0] || null;
-  const inst = instances[0] || null;
+  const bindings = (st?.bindings || []).filter((b) => b.seat_id === seatId && (!b.session_id || b.session_id === store.sid));
+  const b = bindings[0] || null;
+  const inst = (b ? instances.find((i) => i.id === b.instance_id) : null) || instances[0] || null;
+  const liveNav = [...(store.live?.values?.() || [])].find((L) => L.seat === seatId && L.tabNavigated)?.tabNavigated || null;
+  const stateLabel = !b ? '未绑定'
+    : b.takeover_active ? '人工接管中'
+      : b.submission_state === 'auth_or_captcha_needed' ? '待人工验证'
+        : (b.needs_reconciliation || b.submission_state === 'needs_reconciliation' || liveNav?.needs_reconciliation) ? '待核对'
+          : '自动托管';
+  const warnBadge = !!(b && (b.takeover_active || b.submission_state === 'auth_or_captcha_needed' || b.needs_reconciliation || b.submission_state === 'needs_reconciliation' || liveNav?.needs_reconciliation));
   const frameImg = h('img.browser-frame', { hidden: true, alt: '' });
   const loadFrame = async () => {
     if (!b) return;
@@ -347,23 +355,17 @@ async function browserPanel(box, store, seatId) {
       }
     } catch (e) { toast(e.message, 'bad'); }
   };
-  if (b) frameImg.onclick = async (ev) => {
-    const r = frameImg.getBoundingClientRect();
-    if (!r.width || !r.height) return;
-    const x = Math.round(((ev.clientX - r.left) / r.width) * (frameImg.naturalWidth || r.width));
-    const y = Math.round(((ev.clientY - r.top) / r.height) * (frameImg.naturalHeight || r.height));
-    await guard(store.api.browserInput(b.id, 'click', { x, y }, true).then(loadFrame));
-  };
+  const pageUrl = liveNav?.url || b?.page_url || '';
   fill(box,
     h('div.v2-row',
       h('span.v2-badge', inst ? `实例 ${inst.id}` : '未启动'),
-      b ? h(`span.v2-badge${b.takeover_active ? '.warn' : ''}`, b.takeover_active ? '人工接管中' : '自动托管') : null,
-      b?.page_url ? h('span', String(b.page_url).slice(0, 60)) : null),
+      h(`span.v2-badge${warnBadge ? '.warn' : ''}`, stateLabel),
+      pageUrl ? h('span', String(pageUrl).slice(0, 60)) : null),
     h('div.ops-row',
       !inst ? h('button.ngo-btn.primary', { onclick: () => guard(store.api.browserStart().then(() => browserPanel(box, store, seatId))) }, '启动浏览器')
         : h('button.ngo-btn.danger', { onclick: () => guard(store.api.browserStop(inst.id).then(() => browserPanel(box, store, seatId))) }, '关闭浏览器'),
       b ? h('button.ngo-btn', { onclick: loadFrame }, icon('refresh', 16), '刷新画面') : null,
-      b && !b.takeover_active ? h('button.ngo-btn', { onclick: () => guard(store.api.browserTakeoverBegin(b.id).then(() => browserPanel(box, store, seatId)), '已接管') }, '人工接管') : null,
+      b && !b.takeover_active ? h('button.ngo-btn', { onclick: () => guard(store.api.browserTakeoverBegin(b.id).then(() => browserPanel(box, store, seatId)), '已接管，请直接在原浏览器标签页操作') }, '人工接管') : null,
       b && b.takeover_active ? h('button.ngo-btn.primary', { onclick: () => guard(store.api.browserTakeoverEnd(b.id).then(() => browserPanel(box, store, seatId)), '已交回') }, '交回托管') : null,
       inst ? h('button.ngo-btn.danger', { onclick: () => guard(store.api.browserTakeoverAbandon(inst.id).then(() => browserPanel(box, store, seatId)), '已放弃接管') }, '放弃接管') : null),
     frameImg);
@@ -375,8 +377,14 @@ async function worktreePanel(box, store, ui, id) {
   try { st = await store.api.worktreeStatus(id); }
   catch (e) { fill(box, h('div.wt-line.bad', `读取分支状态失败：${e.message}`), h('div.ops-row', h('button.ngo-btn', { onclick: () => worktreePanel(box, store, ui, id) }, '重试'))); return; }
   if (!box.isConnected) return;
-  const pending = !!st.patch && !st.merged;
-  const state = !st.dir ? '分支尚未创建（第一回合开始时创建）' : st.merged ? '已全部合并回主工作区' : pending ? '有待合并的改动' : '与主线一致，没有改动';
+  const hasAhead = Number(st.ahead || 0) > 0;
+  const hasUncommitted = (st.uncommitted || []).length > 0;
+  const pending = (!!st.patch || hasAhead || hasUncommitted) && !st.merged;
+  const state = !st.dir ? '分支尚未创建（第一回合开始时创建）'
+    : st.merged ? '已全部合并回主工作区'
+      : hasAhead && !hasUncommitted && !st.patch ? '有待合并的提交'
+        : pending ? '有待合并的改动'
+          : '与主线一致，没有改动';
   const merge = async () => {
     try {
       const r = await store.api.worktreeMerge(id);
@@ -1130,12 +1138,25 @@ function openOpsOverviewWin(store, ui, origin) {
   const paint = () => {
     if (!body.isConnected) return;
     const approvals = store.approvals || [];
+    const blocked = store.blockedItems?.() || [];
+    const quietNotices = (store.entries || []).filter((e) => e.data?.kind === 'heartbeat_notice' && e.data?.quiet_suppressed).slice(-8);
     const projects = store.projects || [];
     const quotas = store.quotas || [];
     const tasks = store.subtasks?.tasks || [];
     const conflicts = store.subtasks?.conflicts || [];
-    const hb = store.heartbeat;
+    const hbRow = store.heartbeat?.heartbeat || store.heartbeat;
     fill(body,
+      (blocked.length || quietNotices.length) ? sec(`受阻与夜间摘要 (${blocked.length + quietNotices.length})`,
+        ...blocked.map((it) => h('div.v2-row',
+          h(`span.v2-badge.${it.tone === 'bad' ? 'bad' : 'warn'}`, it.text),
+          h('span', `${it.label}${it.detail ? ' · ' + String(it.detail).slice(0, 72) : ''}`),
+          h('span.grow'),
+          it.seat ? h('button.ngo-btn', { onclick: (ev) => ui.openSeat(it.seat, ev.currentTarget, 'ops') }, '打开席位') : null)),
+        ...quietNotices.map((n) => h('div.v2-row',
+          h('span.v2-badge.warn', '夜间汇总'),
+          h('span', String(n.text || '').slice(0, 96)),
+          h('span.grow'),
+          h('button.ngo-btn', { onclick: () => ui.flashEntry?.(n.seq) }, '#' + n.seq)))) : null,
       sec(`待审批 (${approvals.length})`, approvals.length ? approvals.map((a) => {
         const approveBtn = h('button.ngo-btn.primary', { onclick: async () => {
           approveBtn.disabled = true; rejectBtn.disabled = true;
@@ -1150,6 +1171,7 @@ function openOpsOverviewWin(store, ui, origin) {
         return h('div.v2-row',
           h('span.v2-badge.warn', a.requester_seat || '—'),
           h('span', `${a.action || 'dispatch'} · ${a.payload?.seat_id || ''} ${(a.payload?.text || '').slice(0, 80)}`),
+          a.payload?.effect_tier ? h('span.v2-badge', a.payload.effect_tier) : null,
           h('span.grow'), approveBtn, rejectBtn);
       }) : h('div.v2-row', '无待批项')),
       sec(`长任务项目 (${projects.length})`, projects.length ? projects.map((p) => {
@@ -1174,7 +1196,7 @@ function openOpsOverviewWin(store, ui, origin) {
           const pct = q.status_state === 'unknown' || q.used_ratio == null ? '统计中' : `${Math.round(Number(q.used_ratio) * 100)}%`;
           return h('div.v2-row', h('span.v2-badge', q.vendor || '—'), h('span', `状态: ${q.status_state || 'unknown'}`), h('span.v2-badge', pct), q.source ? h('span', q.source) : null);
         })) : null,
-        hb ? h('div.v2-row', h('span.v2-badge', '心跳'), h('span', `轮次 ${hb.metrics?.inflight_turns ?? 0} · 静默 ${Math.round(hb.metrics?.max_silence_sec ?? 0)}s`)) : null),
+        hbRow ? h('div.v2-row', h('span.v2-badge', '心跳'), h('span', `轮次 ${hbRow.metrics?.inflight_turns ?? 0} · 静默 ${Math.round(hbRow.metrics?.max_silence_sec ?? 0)}s`)) : null),
       sec(`子任务 (${tasks.length}${conflicts.length ? ` · 冲突 ${conflicts.length}` : ''})`,
         tasks.length ? tasks.slice(-12).map((t) => h('div.v2-row', h('span.v2-badge', t.task_id), h('span.v2-badge', t.status || '—'), h('span', t.assignee || t.parent_turn_id || ''))) : h('div.v2-row', '无')));
   };
@@ -1184,6 +1206,8 @@ function openOpsOverviewWin(store, ui, origin) {
   w.own(store.on('approvals', paint));
   w.own(store.on('quotas', paint));
   w.own(store.on('subtasks', paint));
+  w.own(store.on('browser', paint));
+  w.own(store.on('live', rafThrottle(paint)));
   return w;
 }
 export { menu, findWin, glyph };

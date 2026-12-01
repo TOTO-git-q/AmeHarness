@@ -200,7 +200,8 @@ export class Api {
   }
   cancelContinuation(cid) { return this._s('POST', `/continuations/${encodeURIComponent(cid)}/cancel`, {}); }
   heartbeat(once = false) {
-    return once ? this._s('POST', '/heartbeat/once', {}) : this._s('GET', '/heartbeat', undefined, { quiet404: true });
+    return once ? this._s('POST', '/heartbeat/once', {})
+      : this._s('GET', '/heartbeat', undefined, { quiet404: true }).then((r) => (r && typeof r === 'object' && 'heartbeat' in r ? r.heartbeat : r));
   }
   runMeta(role) { return this._s('POST', `/meta/${encodeURIComponent(role)}`, {}); }
   async subtasks() {
@@ -288,7 +289,7 @@ export class Api {
       this._retry = 0; this._status(true);
       this._emit(type, data, ev.lastEventId ? Number(ev.lastEventId) : null);
     };
-    for (const t of ['entry', 'turn', 'step', 'seats', 'lenses', 'session', 'topology', 'approval', 'subtask', 'ping']) es.addEventListener(t, handle(t));
+    for (const t of ['entry', 'turn', 'step', 'seats', 'lenses', 'session', 'topology', 'approval', 'subtask', 'project', 'browser', 'ping']) es.addEventListener(t, handle(t));
     es.onopen = () => { this._retry = 0; this._status(true); };
     es.onerror = () => {
       // We own reconnection so the resume point is always our own `after=<seq>`.
