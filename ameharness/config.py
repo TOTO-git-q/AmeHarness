@@ -25,7 +25,9 @@ def hub(hub_dir=None) -> Path:
         return Path(selected).expanduser().resolve()
     pointer = os.environ.get("HARNESS_HUB_POINTER")
     if not pointer and os.name == "nt" and os.environ.get("APPDATA"):
-        pointer = Path(os.environ["APPDATA"]) / "HarnessBoard" / "hub.json"
+        ame = Path(os.environ["APPDATA"]) / "AmeHarness" / "hub.json"
+        legacy = Path(os.environ["APPDATA"]) / "HarnessBoard" / "hub.json"
+        pointer = ame if ame.is_file() or not legacy.is_file() else legacy
     if pointer:
         try:
             value = read_json(pointer)

@@ -53,9 +53,10 @@ def _hub_location():
     if pointer:
         return Path(pointer)
     if os.name == "nt" and os.environ.get("APPDATA"):
-        shared = Path(os.environ["APPDATA"]) / "HarnessBoard" / "hub.json"
-        if shared.is_file():
-            return shared
+        for app_dir in ("AmeHarness", "HarnessBoard"):
+            shared = Path(os.environ["APPDATA"]) / app_dir / "hub.json"
+            if shared.is_file():
+                return shared
     return Path(os.environ.get("HARNESS_HUB_LOCATION") or ROOT / "hub_location.json")
 
 

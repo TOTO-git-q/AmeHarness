@@ -1,4 +1,4 @@
-# harness-board 内核速查（board.py / hub_server.py）
+# AmeHarness 内核速查（board.py / hub_server.py）
 
 契约见 `ARCHITECTURE.md`（§8 优先）。数据根 `HUB`：`$HARNESS_HUB_DIR` → `hub_location.json`（其盘符在本机存在才算）→ 缺省 `~/.gemini/harness_hub`。纯标准库。
 代码里只有机制；一切策略在 `kit/`（`HUB/` 下同名文件覆盖）与 `session.json` / `seats.json`。

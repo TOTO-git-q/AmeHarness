@@ -1,4 +1,4 @@
-' Double-click launcher for harness-board: runs start.ps1 with no console window.
+' Double-click launcher for AmeHarness: runs start.ps1 with no console window.
 Dim fso, shell, here
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")

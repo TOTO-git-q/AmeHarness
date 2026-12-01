@@ -1,5 +1,5 @@
 <#
-  harness-board launcher (ASCII only).
+  AmeHarness launcher (ASCII only).
     .\start.ps1                      attach to a running facade (HUB\server.json) or start `python board.py serve`
     .\start.ps1 -Session s-xxxx      open a specific session
     .\start.ps1 -Port 47800          if a kernel has to be started, bind it to this port

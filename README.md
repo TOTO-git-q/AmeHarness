@@ -1,4 +1,4 @@
-# harness-board
+# AmeHarness
 
 > 后续工作从[Harness v2 最终施工 SSOT](SSOT.md)取项、派单与签收。
 
@@ -9,7 +9,7 @@
 
 | 想做什么 | 命令 |
 |---|---|
-| 打开工作台（便携版） | 解压后双击 `Harness.exe`。所用 CLI 须已安装并登录。数据目录默认为 `<home>/.gemini/harness_hub`，可在应用内修改。 |
+| 打开工作台（便携版） | 解压后双击 `AmeHarness.exe`。所用 CLI 须已安装并登录。数据目录默认为 `<home>/.gemini/harness_hub`，可在应用内修改。 |
 | 先看演示（独立的 `.demo_hub`，首次自动播种编排总台） | `.\start.ps1 -Demo [-Scene docx]` |
 | 只起内核，用浏览器看 | `python board.py serve`，打开它打印的 URL |
 | 命令行操作黑板 | `python board.py init|post|mark|seat|run|stop|release|step|restore|preview|watch …`（见 [README_KERNEL.md](README_KERNEL.md)） |

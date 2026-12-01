@@ -1,4 +1,4 @@
-# harness-board · 工作台与 Electron 壳（ui/ · app/ · demo/）
+# AmeHarness · 工作台与 Electron 壳（ui/ · app/ · demo/）
 
 > 这份说明写于第二阶段，之后作者又定了一批界面规矩（共识和决策合进一个便签窗、没有单独的决策账本、开局只有主控、舞台默认收起、不写说明文字等），见 [PRODUCT_RULES.md](PRODUCT_RULES.md)；冲突处以那一页为准。
 

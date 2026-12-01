@@ -1,4 +1,4 @@
-// harness-board workbench · boot + layout. One window chrome (our title bar under the native caption buttons),
+// AmeHarness workbench · boot + layout. One window chrome (our title bar under the native caption buttons),
 // one first-level view read left to right: 沟通 → 编排拓扑 → 舞台, tied together by real wires. The three columns can
 // be resized with the two purple splitters (remembered per machine); the stage can fold into a narrow dock on the
 // right, or widen to take most of the board.
@@ -312,7 +312,7 @@ function buildTitlebar(ui) {
   function paintStop(store) { stopAll.hidden = !store?.state || !!store.archived || !busy(store); }
   function paint(store) {
     const s = store?.session;
-    document.title = `${s ? s.title || s.id : 'harness-board'} · harness-board`;
+    document.title = `${s ? s.title || s.id : 'AmeHarness'} · AmeHarness`;
     sessBtn.querySelector('.tb-title').textContent = s ? s.title || s.id : '未打开会话';
     sessBtn.classList.toggle('archived', !!store?.archived);
     const auto = store?.topology?.auto || s?.auto;

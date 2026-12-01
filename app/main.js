@@ -1,4 +1,4 @@
-// harness-board Electron shell.
+// AmeHarness Electron shell.
 //   electron .                                    attach to a live facade (HUB/server.json + /api/health) or spawn `python board.py serve --port 0`
 //   electron . -- --session <sid> [--port N]      open a specific session / spawn the kernel on a fixed port
 //   electron . -- --shot <scene> <out.png> [--size 1680x1000] [--query "a=b&c=d"] [--drive <name>] [--keep-hub]
@@ -17,11 +17,11 @@ const http = require('node:http');
 const { spawn, spawnSync } = require('node:child_process');
 
 const ROOT = path.resolve(__dirname, '..');
-const TMP = path.join(os.tmpdir(), 'harness-board');
+const TMP = path.join(os.tmpdir(), 'ameharness');
 const bundledPython = path.join(ROOT, 'runtime', 'python', 'python.exe');
 const PY = process.env.HB_PYTHON || (fs.existsSync(bundledPython) ? bundledPython : 'python');
 if (app.isPackaged && !process.env.HARNESS_HUB_LOCATION) {
-  process.env.HARNESS_HUB_LOCATION = path.join(app.getPath('appData'), 'harness-board', 'hub_location.json');
+  process.env.HARNESS_HUB_LOCATION = path.join(app.getPath('appData'), 'ameharness', 'hub_location.json');
 }
 const TITLE_H = 32;
 const ICON = path.join(__dirname, 'icon', 'harness.ico');
@@ -66,8 +66,8 @@ if (HEADLESS) {
 // profile a headless run makes for itself is cleaned up afterwards.
 const ownProfile = HEADLESS && !args.userData;
 // The interactive profile (window layout, panel widths) must survive temp cleanup: the packaged app keeps it under
-// %APPDATA%\harness-board, a source checkout under the temp folder as before.
-const uiProfile = app.isPackaged ? path.join(app.getPath('appData'), 'harness-board', 'profile-ui') : path.join(TMP, 'profile-ui');
+// %APPDATA%\ameharness, a source checkout under the temp folder as before.
+const uiProfile = app.isPackaged ? path.join(app.getPath('appData'), 'ameharness', 'profile-ui') : path.join(TMP, 'profile-ui');
 const userData = args.userData || (HEADLESS ? fs.mkdtempSync(path.join(TMP, 'profile-shot-')) : uiProfile);
 app.setPath('userData', userData);
 if (!app.requestSingleInstanceLock()) {
@@ -101,7 +101,12 @@ function killOwned() {
 function hubDir(env = process.env) {
   if (env.HARNESS_HUB_DIR) return env.HARNESS_HUB_DIR;
   try {
-    const pointer = env.HARNESS_HUB_POINTER || (process.platform === 'win32' && env.APPDATA ? path.join(env.APPDATA, 'HarnessBoard', 'hub.json') : null);
+    let pointer = env.HARNESS_HUB_POINTER;
+    if (!pointer && process.platform === 'win32' && env.APPDATA) {
+      const preferred = path.join(env.APPDATA, 'AmeHarness', 'hub.json');
+      const legacy = path.join(env.APPDATA, 'HarnessBoard', 'hub.json');
+      pointer = !fs.existsSync(preferred) && fs.existsSync(legacy) ? legacy : preferred;
+    }
     if (pointer) {
       const val = JSON.parse(fs.readFileSync(path.resolve(ROOT, pointer), 'utf8'));
       const sel = val && typeof val === 'object' ? (val.hub_dir || val.hubDir) : val;
@@ -266,7 +271,7 @@ function makeWindow({ width, height, show, persist = false }) {
     ...(box.x != null ? { x: box.x, y: box.y } : {}),
     useContentSize: true, show,
     backgroundColor: '#fff8ff',
-    title: 'Harness',
+    title: 'AmeHarness',
     icon: ICON,
     // Our title bar is the only window chrome; Windows draws the caption buttons over it. Offscreen runs have no
     // caption at all (nothing native is captured), and a hidden window with a custom hit-test would swallow input.

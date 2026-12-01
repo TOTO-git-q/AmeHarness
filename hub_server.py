@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from harness import adapters, browser, config, engine, facade as B, files, inbox, mcp_bridge, runner, store
+from ameharness import adapters, browser, config, engine, facade as B, files, inbox, mcp_bridge, runner, store
 
 LOOPBACK = {'127.0.0.1', 'localhost', '::1', '[::1]'}
 WRITE_METHODS = {'POST', 'PUT', 'PATCH', 'DELETE'}
@@ -68,7 +68,7 @@ def mime_for(name: str) -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'harness-board'
+    server_version = 'ameharness'
     protocol_version = 'HTTP/1.1'
 
     def log_message(self, fmt, *args):  # quiet: stdout's first line is the machine-readable handshake

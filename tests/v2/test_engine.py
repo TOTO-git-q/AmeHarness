@@ -12,8 +12,8 @@ from uuid import uuid4
 
 import pytest
 
-from harness import adapters, engine, facade, runner, store, workspace
-from harness.contracts import BoardError, HUMAN
+from ameharness import adapters, engine, facade, runner, store, workspace
+from ameharness.contracts import BoardError, HUMAN
 
 
 NOW = datetime(2026, 12, 1, 12, tzinfo=timezone.utc).timestamp()

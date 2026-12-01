@@ -768,7 +768,7 @@ def _rpc_method(root, token, method, params):
             raise BoardError("protocolVersion must be a string")
         return {"protocolVersion": version if version in _PROTOCOLS else _PROTOCOLS[-1],
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "harness-board", "version": "2"}}
+                "serverInfo": {"name": "ameharness", "version": "2"}}
     if method == "tools/list":
         tools = [_TOOLS[name].descriptor(name) for name in auth["allowed_tools"] if name in _TOOLS]
         for tool in tools:

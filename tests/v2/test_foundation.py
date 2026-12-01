@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import pytest
 
-from harness import adapters, config, contracts, inbox, store, workspace
+from ameharness import adapters, config, contracts, inbox, store, workspace
 
 
 @pytest.fixture
@@ -85,7 +85,7 @@ def test_schema_and_runtime_pragmas(tmp_path):
 
 
 def test_simultaneous_process_bootstrap(tmp_path):
-    code = ("from contextlib import closing\nfrom harness import store\nimport sys\n"
+    code = ("from contextlib import closing\nfrom ameharness import store\nimport sys\n"
             "with closing(store.connect(sys.argv[1])) as c:\n"
             " print(c.execute('SELECT COUNT(*) FROM schema_migrations').fetchone()[0])\n")
     procs = [subprocess.Popen([sys.executable, "-B", "-c", code, str(tmp_path)],
@@ -788,12 +788,17 @@ def test_hub_pointer_precedence(tmp_path, monkeypatch):
     monkeypatch.delenv("HARNESS_HUB_DIR", raising=False)
     monkeypatch.delenv("HARNESS_HUB_POINTER", raising=False)
     monkeypatch.setenv("APPDATA", str(tmp_path))
-    pointer = tmp_path / "HarnessBoard" / "hub.json"
-    pointer.parent.mkdir()
-    pointer.write_text(json.dumps({"hub_dir": str(tmp_path / "shared")}), encoding="utf-8")
+    legacy = tmp_path / "HarnessBoard" / "hub.json"
+    legacy.parent.mkdir()
+    legacy.write_text(json.dumps({"hub_dir": str(tmp_path / "shared")}), encoding="utf-8")
     if os.name == "nt":
         assert config.hub() == tmp_path / "shared"
-    monkeypatch.setenv("HARNESS_HUB_POINTER", str(pointer))
+    pointer = tmp_path / "AmeHarness" / "hub.json"
+    pointer.parent.mkdir()
+    pointer.write_text(json.dumps({"hub_dir": str(tmp_path / "preferred")}), encoding="utf-8")
+    if os.name == "nt":
+        assert config.hub() == tmp_path / "preferred"
+    monkeypatch.setenv("HARNESS_HUB_POINTER", str(legacy))
     assert config.hub() == tmp_path / "shared"
     monkeypatch.setenv("HARNESS_HUB_DIR", str(tmp_path / "isolated"))
     assert config.hub() == tmp_path / "isolated"

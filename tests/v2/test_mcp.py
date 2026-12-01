@@ -15,8 +15,8 @@ from uuid import uuid4
 
 import pytest
 
-from harness import browser, config, engine, mcp_bridge as mcp, receipt as receipts, runner, store, workspace
-from harness.contracts import BoardError, HUMAN, now_iso
+from ameharness import browser, config, engine, mcp_bridge as mcp, receipt as receipts, runner, store, workspace
+from ameharness.contracts import BoardError, HUMAN, now_iso
 
 
 TOOLS = (
@@ -214,7 +214,7 @@ def test_stdio_actual_entrypoint_keeps_stdout_protocol_only(hub, lead):
     batch = [initialized, request("ping", request_id=2)]
     messages = [init, initialized, no_reply_post, batch, post]
     raw = b"\n".join(json.dumps(msg, ensure_ascii=False).encode() for msg in messages) + b"\n{\n"
-    child = subprocess.run([sys.executable, "-B", "-m", "harness.mcp_bridge"], input=raw, capture_output=True,
+    child = subprocess.run([sys.executable, "-B", "-m", "ameharness.mcp_bridge"], input=raw, capture_output=True,
                            env={**os.environ, "HARNESS_MCP_TURN_TOKEN": token}, timeout=15, check=True)
     assert child.stderr == b""
     assert token.encode() not in child.stdout

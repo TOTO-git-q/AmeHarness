@@ -7,7 +7,7 @@ import board as B
 
 def test_hub_switch_uses_env_pointer(tmp_path, monkeypatch):
     program = tmp_path / 'program'
-    pointer = tmp_path / 'appdata' / 'harness-board' / 'hub_location.json'
+    pointer = tmp_path / 'appdata' / 'ameharness' / 'hub_location.json'
     default = tmp_path / 'default'
     new_hub = tmp_path / 'chosen'
     monkeypatch.setattr(B, 'ROOT', program)

@@ -17,8 +17,8 @@ from uuid import uuid4
 import pytest
 
 import hub_server
-from harness import browser, config, engine, facade, store, worktrees
-from harness.contracts import BoardError, HUMAN, now_iso
+from ameharness import browser, config, engine, facade, store, worktrees
+from ameharness.contracts import BoardError, HUMAN, now_iso
 
 
 ROOT = Path(__file__).resolve().parents[2]

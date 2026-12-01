@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import pytest
 
-from harness import browser, config, engine, inbox, markers, mcp_bridge, prompt, receipt, runner, store, workspace
+from ameharness import browser, config, engine, inbox, markers, mcp_bridge, prompt, receipt, runner, store, workspace
 
 
 @pytest.fixture

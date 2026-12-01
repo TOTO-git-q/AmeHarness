@@ -36,9 +36,9 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tool_proxy import ToolProxy, run_loop  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from harness import browser as hub_browser, config, store  # noqa: E402
-from harness.browser import BrowserPaused, automation_guard  # noqa: E402
-from harness.contracts import BoardError  # noqa: E402
+from ameharness import browser as hub_browser, config, store  # noqa: E402
+from ameharness.browser import BrowserPaused, automation_guard  # noqa: E402
+from ameharness.contracts import BoardError  # noqa: E402
 
 CFG = json.loads(Path(__file__).with_name('gemini_web.json').read_text(encoding='utf-8'))
 MARKERS = re.compile(r'^\[(?:END_)?UNTRUSTED_PAGE_CONTENT[^\]]*\].*$', re.M)

@@ -1626,7 +1626,7 @@ def spawn_runner(hub_dir, session_id, turn_id):
             return None
         config.native_path(td).mkdir(parents=True, exist_ok=True)
         with config.native_path(td / "runner.log").open("ab") as log:
-            process = subprocess.Popen([sys.executable, "-B", "-m", "harness.runner", str(root), sid, tid],
+            process = subprocess.Popen([sys.executable, "-B", "-m", "ameharness.runner", str(root), sid, tid],
                                        cwd=config.ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                        creationflags=(subprocess.DETACHED_PROCESS if os.name == "nt" else 0),
                                        start_new_session=os.name != "nt")

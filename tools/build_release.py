@@ -1,4 +1,4 @@
-"""Build the portable Windows release from local Electron and Python installations."""
+"""Build the portable AmeHarness Windows release from local Electron and Python installations."""
 import argparse
 import json
 import os
@@ -12,7 +12,7 @@ import zipfile
 
 APP_FILES = ('package.json', 'board.py', 'hub_server.py', 'hb', 'hb.cmd', 'hb.exe', 'PRODUCT_RULES.md',
              'ARCHITECTURE.md', 'README.md')
-APP_DIRS = ('app', 'ui', 'lenses', 'kit', 'demo', 'samples', 'drivers', 'harness')
+APP_DIRS = ('app', 'ui', 'lenses', 'kit', 'demo', 'samples', 'drivers', 'ameharness')
 APP_EXCLUDED = ('node_modules', 'tests', '_attic', 'shots', 'tools', '.git', '__pycache__', '*.pyc',
                 'release', 'hub_location.json', '.tmp')
 STDLIB_EXCLUDED = {'site-packages', 'test', 'tests', 'idlelib', 'tkinter', 'turtledemo',
@@ -72,8 +72,10 @@ def smoke_check(app: Path, runtime: Path) -> None:
         with tempfile.TemporaryDirectory(prefix='hb-pointer-smoke-') as scratch:
             scratch = Path(scratch).resolve()
             env['APPDATA'] = str(scratch / 'appdata')
-            shared = Path(env['APPDATA']) / 'HarnessBoard' / 'hub.json'
+            shared = Path(env['APPDATA']) / 'AmeHarness' / 'hub.json'
+            legacy = Path(env['APPDATA']) / 'HarnessBoard' / 'hub.json'
             shared.parent.mkdir(parents=True)
+            legacy.parent.mkdir(parents=True)
             location = scratch / 'location.json'
             env['HARNESS_HUB_LOCATION'] = str(location)
             location.write_text(json.dumps({'hub_dir': str(scratch / 'fallback')}), encoding='utf-8')
@@ -84,16 +86,18 @@ def smoke_check(app: Path, runtime: Path) -> None:
                     raise SystemExit(f'Bundled CLI selected {result["hub"]!r}, expected {str(expected)!r}')
 
             first, second = scratch / 'first-hub', scratch / 'second-hub'
-            shared.write_text(json.dumps({'hubDir': str(first)}), encoding='utf-8')
+            legacy.write_text(json.dumps({'hubDir': str(first)}), encoding='utf-8')
             verify(first)
-            run('-B', 'board.py', 'hub', '--set', str(second))
+            shared.write_text(json.dumps({'hubDir': str(second)}), encoding='utf-8')
             verify(second)
-            if Path(json.loads(shared.read_text(encoding='utf-8'))['hub_dir']) != second:
+            run('-B', 'board.py', 'hub', '--set', str(first))
+            verify(first)
+            if Path(json.loads(shared.read_text(encoding='utf-8'))['hub_dir']) != first:
                 raise SystemExit('Bundled CLI did not update the shared AppData hub pointer')
             override = scratch / 'pointer.json'
-            override.write_text(json.dumps({'hub_dir': str(first)}), encoding='utf-8')
+            override.write_text(json.dumps({'hub_dir': str(second)}), encoding='utf-8')
             env['HARNESS_HUB_POINTER'] = str(override)
-            verify(first)
+            verify(second)
     finally:
         cache = app / '__pycache__'
         if cache.is_dir():
@@ -103,13 +107,13 @@ def smoke_check(app: Path, runtime: Path) -> None:
 
 
 def set_exe_icon(exe: Path, rcedit: str, icon: Path, version: str) -> None:
-    """Harness.exe is electron.exe renamed: give it the Harness icon and name (Explorer, taskbar, Alt+Tab)."""
+    """AmeHarness.exe is electron.exe renamed: give it the AmeHarness icon and name (Explorer, taskbar, Alt+Tab)."""
     tool = rcedit or os.environ.get('HB_RCEDIT') or shutil.which('rcedit-x64') or shutil.which('rcedit')
     if not tool or not Path(tool).is_file():
-        print('rcedit not found (--rcedit / HB_RCEDIT): Harness.exe keeps the Electron icon', flush=True)
+        print('rcedit not found (--rcedit / HB_RCEDIT): AmeHarness.exe keeps the Electron icon', flush=True)
         return
-    subprocess.run([tool, str(exe), '--set-icon', str(icon), '--set-version-string', 'FileDescription', 'Harness',
-                    '--set-version-string', 'ProductName', 'Harness', '--set-file-version', version,
+    subprocess.run([tool, str(exe), '--set-icon', str(icon), '--set-version-string', 'FileDescription', 'AmeHarness',
+                    '--set-version-string', 'ProductName', 'AmeHarness', '--set-file-version', version,
                     '--set-product-version', version], check=True)
 
 
@@ -121,8 +125,8 @@ def main() -> None:
                         help='Chromium UI locales to keep (comma-separated); the others are dropped to save ~40 MB')
     parser.add_argument('--out', default='',
                         help='sub-folder of release/ to build into (default: release/ itself). Use it while a '
-                             'Harness.exe from release/Harness is running: its folder is locked and would be torn down')
-    parser.add_argument('--rcedit', default='', help='rcedit(-x64).exe that stamps the icon into Harness.exe')
+                             'AmeHarness.exe from release/AmeHarness is running: its folder is locked and would be torn down')
+    parser.add_argument('--rcedit', default='', help='rcedit(-x64).exe that stamps the icon into AmeHarness.exe')
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parent.parent
@@ -131,8 +135,8 @@ def main() -> None:
     release = (base / args.out).resolve() if args.out else base
     if release != base and base not in release.parents:
         raise SystemExit(f'--out must stay under {base}')
-    target = release / 'Harness'
-    archive = release / f'Harness-{version}-win-x64.zip'
+    target = release / 'AmeHarness'
+    archive = release / f'AmeHarness-{version}-win-x64.zip'
     if target.resolve() != target or archive.parent != release or archive.resolve() != archive:
         raise SystemExit(f'Release output must stay under {release}')
     release.mkdir(parents=True, exist_ok=True)
@@ -152,8 +156,8 @@ def main() -> None:
     if target.exists():
         shutil.rmtree(target)
     shutil.copytree(electron, target)
-    (target / 'electron.exe').rename(target / 'Harness.exe')
-    set_exe_icon(target / 'Harness.exe', args.rcedit, root / 'app' / 'icon' / 'harness.ico', version)
+    (target / 'electron.exe').rename(target / 'AmeHarness.exe')
+    set_exe_icon(target / 'AmeHarness.exe', args.rcedit, root / 'app' / 'icon' / 'harness.ico', version)
     resources = target / 'resources'
     (resources / 'default_app.asar').unlink()
     keep = {f'{name.strip()}.pak' for name in args.locales.split(',') if name.strip()}
@@ -162,7 +166,7 @@ def main() -> None:
             pak.unlink()
     app = resources / 'app'
     copy_app(root, app)
-    shutil.copy2(root / 'kit' / 'README_PORTABLE.txt', target / '使用说明.txt')  # next to Harness.exe, for whoever unzips it
+    shutil.copy2(root / 'kit' / 'README_PORTABLE.txt', target / '使用说明.txt')  # next to AmeHarness.exe, for whoever unzips it
     runtime = app / 'runtime' / 'python'
     bundle_python(source_python, runtime, abi)
     smoke_check(app, runtime)

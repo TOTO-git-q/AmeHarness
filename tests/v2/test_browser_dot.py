@@ -17,8 +17,8 @@ from uuid import uuid4
 import pytest
 
 from drivers import gemini_web
-from harness import browser, config, store
-from harness.browser import (
+from ameharness import browser, config, store
+from ameharness.browser import (
     BrowserManager,
     BrowserPaused,
     abandon_takeover,
@@ -30,7 +30,7 @@ from harness.browser import (
     register_subtask,
     replay_subtask_events,
 )
-from harness.contracts import BoardError
+from ameharness.contracts import BoardError
 
 
 HOME = "https://gemini.google.com/app"

@@ -34,7 +34,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
 plt.rcParams["axes.unicode_minus"] = False
-plt.rcParams["svg.hashsalt"] = "harness-board"
+plt.rcParams["svg.hashsalt"] = "ameharness"
 plt.rcParams["svg.fonttype"] = "none"
 
 
@@ -1064,7 +1064,7 @@ def make_chair_glb() -> bytes:
         blob.append(0)
     nodes.append({"name": "Chair", "children": list(range(len(parts)))})
     gltf = {
-        "asset": {"version": "2.0", "generator": "harness-board make_samples.py"},
+        "asset": {"version": "2.0", "generator": "ameharness make_samples.py"},
         "scene": 0, "scenes": [{"name": "Scene", "nodes": [len(nodes) - 1]}],
         "nodes": nodes, "meshes": meshes, "accessors": accessors, "bufferViews": views,
         "buffers": [{"byteLength": len(blob)}],
@@ -1085,7 +1085,7 @@ def make_chair_glb() -> bytes:
 def make_vase_obj() -> str:
     prof = [(0.0, 0.0), (0.32, 0.0), (0.36, 0.08), (0.42, 0.35), (0.40, 0.62), (0.26, 0.92), (0.18, 1.12), (0.21, 1.3), (0.24, 1.34)]
     seg = 40
-    lines = ["# vase.obj — lathe-generated vase with a separate base ring (harness-board sample)", "mtllib none", "o Vase"]
+    lines = ["# vase.obj — lathe-generated vase with a separate base ring (ameharness sample)", "mtllib none", "o Vase"]
     vid = 0
     for (r, y) in prof:
         for s in range(seg):
@@ -1131,7 +1131,7 @@ def make_media():
         rows = SUBGROUPS_V1 if ver == 1 else SUBGROUPS_V2
         doc = fitz.open()
         doc.set_metadata({"title": "SGLT2i-HF interim tables", "author": "统计分析组", "creationDate": "D:20261120090000",
-                          "modDate": "D:20261120090000", "producer": "harness-board", "creator": "make_samples.py"})
+                          "modDate": "D:20261120090000", "producer": "ameharness", "creator": "make_samples.py"})
         pg = doc.new_page(width=595, height=842)
         pg.insert_font(**FONT)
         pg.insert_text((56, 70), "SGLT2i-HF 中期统计表 Interim tables", **F, fontsize=17, color=(0.12, 0.23, 0.45))

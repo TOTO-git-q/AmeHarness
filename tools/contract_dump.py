@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import board  # noqa: E402
-from harness.contracts import TRANSITIONS  # noqa: E402
+from ameharness.contracts import TRANSITIONS  # noqa: E402
 
 
 def cli_lines():
@@ -45,7 +45,7 @@ def kit_lines():
 
 
 def render():
-    kernel = '\n'.join(p.read_text(encoding='utf-8') for p in sorted((ROOT / 'harness').rglob('*.py')))
+    kernel = '\n'.join(p.read_text(encoding='utf-8') for p in sorted((ROOT / 'ameharness').rglob('*.py')))
     sources = (ROOT / 'board.py').read_text(encoding='utf-8') + '\n' + kernel
     server = (ROOT / 'hub_server.py').read_text(encoding='utf-8')
     drivers = [path.read_text(encoding='utf-8') for path in (ROOT / 'drivers').glob('*.py')]

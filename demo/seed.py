@@ -27,8 +27,8 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from harness import config, facade
-from harness.contracts import BoardError, INFLIGHT
+from ameharness import config, facade
+from ameharness.contracts import BoardError, INFLIGHT
 
 S = ROOT / 'samples'
 ACTOR = [sys.executable, str(ROOT / 'demo' / 'actor.py')]

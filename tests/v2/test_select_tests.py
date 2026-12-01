@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 
-from harness.config import native_path
+from ameharness.config import native_path
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,12 +25,12 @@ def run_selector(*args, cwd=ROOT, exit_code=0):
 
 
 @pytest.mark.parametrize(('files', 'suite'), [
-    (['harness/adapters.py', r'harness\config.py', 'kit/defaults.json'], 'foundation'),
-    (['harness/runner.py', 'harness/prompt.py', 'harness/receipt.py', 'harness/markers.py'], 'runner'),
-    (['harness/mcp_bridge.py'], 'mcp'),
-    (['harness/engine.py'], 'engine'),
-    (['harness/browser.py', 'drivers/gemini_web.py'], 'browser_dot'),
-    (['hub_server.py', 'harness/facade.py', 'board.py'], 'facade_e2e'),
+    (['ameharness/adapters.py', r'ameharness\config.py', 'kit/defaults.json'], 'foundation'),
+    (['ameharness/runner.py', 'ameharness/prompt.py', 'ameharness/receipt.py', 'ameharness/markers.py'], 'runner'),
+    (['ameharness/mcp_bridge.py'], 'mcp'),
+    (['ameharness/engine.py'], 'engine'),
+    (['ameharness/browser.py', 'drivers/gemini_web.py'], 'browser_dot'),
+    (['hub_server.py', 'ameharness/facade.py', 'board.py'], 'facade_e2e'),
 ])
 def test_maps_one_suite_and_deduplicates_targets(files, suite):
     for path in files:
@@ -39,7 +39,7 @@ def test_maps_one_suite_and_deduplicates_targets(files, suite):
 
 
 @pytest.mark.parametrize('files', [
-    ['harness/store.py'], ['harness/contracts.py'], ['harness/new_module.py'],
+    ['ameharness/store.py'], ['ameharness/contracts.py'], ['ameharness/new_module.py'],
     [f'docs/change-{i}.md' for i in range(7)],
 ])
 def test_escalates_to_full_suite(files):
@@ -49,7 +49,7 @@ def test_escalates_to_full_suite(files):
 
 def test_force_full_and_combined_targeted_selection():
     assert run_selector('--full', '--pytest-args').strip() == 'tests/v2'
-    files = ['ui/main.js', 'app/preload.js', 'harness/runner.py', 'harness/runner.py', 'kit/defaults.json',
+    files = ['ui/main.js', 'app/preload.js', 'ameharness/runner.py', 'ameharness/runner.py', 'kit/defaults.json',
              'tests/v2/test_browser_dot.py', 'docs/note.md']
     selection = json.loads(run_selector('--files', *files, '--json'))
     expected = ['tests/v2/test_browser_dot.py', 'tests/v2/test_foundation.py', 'tests/v2/test_runner.py']
@@ -102,25 +102,25 @@ def snapshot(work, *parent_args):
 
 def test_git_selection_includes_staged_unstaged_untracked_and_renamed_files(work):
     git(work, 'init', '-q')
-    write(work, 'harness/engine.py', 'version = 1\n')
-    write(work, 'harness/browser.py', 'version = 1\n')
+    write(work, 'ameharness/engine.py', 'version = 1\n')
+    write(work, 'ameharness/browser.py', 'version = 1\n')
     write(work, 'docs/old name.md', 'docs\n')
     snapshot(work)
-    write(work, 'harness/engine.py', 'version = 2\n')
+    write(work, 'ameharness/engine.py', 'version = 2\n')
     snapshot(work, '-p', 'HEAD')
     git(work, 'mv', 'docs/old name.md', 'docs/new name.md')
-    write(work, 'harness/runner.py', 'version = 2\n')
-    git(work, 'add', 'harness/runner.py')
-    write(work, 'harness/browser.py', 'version = 2\n')
+    write(work, 'ameharness/runner.py', 'version = 2\n')
+    git(work, 'add', 'ameharness/runner.py')
+    write(work, 'ameharness/browser.py', 'version = 2\n')
     write(work, 'tests/v2/test_new space.py', 'def test_case(): assert 1 + 1 == 2\n')
     git_result = json.loads(run_selector('--git-diff', '--json', cwd=work))
-    files = ['docs/new name.md', 'docs/old name.md', 'harness/browser.py', 'harness/runner.py',
+    files = ['ameharness/browser.py', 'ameharness/runner.py', 'docs/new name.md', 'docs/old name.md',
              'tests/v2/test_new space.py']
     assert git_result['files'] == files
     assert git_result['pytest_args'] == ['tests/v2/test_browser_dot.py', 'tests/v2/test_new space.py',
                                         'tests/v2/test_runner.py']
     comparison = json.loads(run_selector('--git-diff', 'HEAD~1', '--json', cwd=work))
-    assert comparison['files'] == sorted([*files, 'harness/engine.py'])
+    assert comparison['files'] == sorted([*files, 'ameharness/engine.py'])
     assert 'tests/v2/test_engine.py' in comparison['pytest_args']
 
 
@@ -245,8 +245,8 @@ def test_diff_padding_preserves_checks_when_a_test_file_is_renamed(work):
 
 def test_git_flags_work_before_the_first_snapshot(work):
     git(work, 'init', '-q')
-    write(work, 'harness/config.py', 'version = 1\n')
+    write(work, 'ameharness/config.py', 'version = 1\n')
     write(work, 'test_new.py', 'def test_new(): assert True\n')
-    assert json.loads(run_selector('--git-diff', '--json', cwd=work))['files'] == ['harness/config.py', 'test_new.py']
+    assert json.loads(run_selector('--git-diff', '--json', cwd=work))['files'] == ['ameharness/config.py', 'test_new.py']
     findings = json.loads(run_selector('--check-diff-padding', cwd=work, exit_code=1))['findings']
     assert findings[0]['kind'] == 'trivial_assertion'

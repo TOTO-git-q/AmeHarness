@@ -11,15 +11,15 @@ import sys
 import time
 import uuid
 
-from harness import browser, facade, mcp_bridge, runner
-from harness.contracts import BoardError, INFLIGHT
-from harness.facade import (
+from ameharness import browser, facade, mcp_bridge, runner
+from ameharness.contracts import BoardError, INFLIGHT
+from ameharness.facade import (
     ROOT, add_seat, archive_session, cancel_wake, clear_queue, create_session, delete_seat, delete_session,
     fork_seat, get_log, get_seat, get_state, get_turn, hub, hub_info, inline_baseline, list_sessions,
     load_session, mark, patch_seat, post_entry, preview, recover, release, schedule_wake, session_ref,
     set_hub_dir, start_turn, stop, stop_all, topology, turn_delivery_status, unarchive_session, wait_for_delivery,
 )
-from harness.files import fs_locate, load_steps, manual_step, resolve, restore, targets, upload
+from ameharness.files import fs_locate, load_steps, manual_step, resolve, restore, targets, upload
 
 
 def out(obj) -> None:
@@ -48,7 +48,7 @@ def _add_seat_fields(parser):
 
 
 def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
-    ap = parser_class(prog='board.py', description='harness-board CLI (outputs JSON)')
+    ap = parser_class(prog='board.py', description='ameharness CLI (outputs JSON)')
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument('-s', '--session', type=session_type)
     sub = ap.add_subparsers(dest='cmd', required=True)

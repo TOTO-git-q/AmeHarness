@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Select Harness tests or statically check Python tests for padding."""
+"""Select AmeHarness tests or statically check Python tests for padding."""
 
 import argparse
 import ast
@@ -16,15 +16,15 @@ import tokenize
 
 
 SUITES = {
-    **dict.fromkeys(('harness/adapters.py', 'harness/config.py', 'kit/defaults.json', 'defaults.json'), 'foundation'),
-    **dict.fromkeys(('harness/runner.py', 'harness/prompt.py', 'harness/receipt.py', 'harness/markers.py'), 'runner'),
-    'harness/mcp_bridge.py': 'mcp',
-    'harness/engine.py': 'engine',
-    'harness/browser.py': 'browser_dot',
+    **dict.fromkeys(('ameharness/adapters.py', 'ameharness/config.py', 'kit/defaults.json', 'defaults.json'), 'foundation'),
+    **dict.fromkeys(('ameharness/runner.py', 'ameharness/prompt.py', 'ameharness/receipt.py', 'ameharness/markers.py'), 'runner'),
+    'ameharness/mcp_bridge.py': 'mcp',
+    'ameharness/engine.py': 'engine',
+    'ameharness/browser.py': 'browser_dot',
     'drivers/gemini_web.py': 'browser_dot',
-    **dict.fromkeys(('hub_server.py', 'harness/facade.py', 'facade.py', 'board.py'), 'facade_e2e'),
+    **dict.fromkeys(('hub_server.py', 'ameharness/facade.py', 'facade.py', 'board.py'), 'facade_e2e'),
 }
-CORE = {'harness/contracts.py', 'harness/store.py'}
+CORE = {'ameharness/contracts.py', 'ameharness/store.py'}
 MOCKS = {'unittest.mock.' + name for name in ('Mock', 'MagicMock', 'AsyncMock', 'NonCallableMock', 'NonCallableMagicMock')}
 PATCHES = {'unittest.mock.patch', 'unittest.mock.patch.object'}
 SKIPS = {'pytest.skip', 'pytest.mark.skip', 'pytest.mark.skipif', 'unittest.skip', 'unittest.skipIf', 'unittest.skipUnless'}

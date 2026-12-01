@@ -1,4 +1,4 @@
-// harness-board workbench · the ONLY module that talks to the kernel (ARCHITECTURE.md §4 / §8).
+// AmeHarness workbench · the ONLY module that talks to the kernel (ARCHITECTURE.md §4 / §8).
 // Every call is a plain contract call. Missing endpoints (404) and missing fields degrade quietly: the caller gets
 // `null` / an empty shape and simply draws less. The /topology fallback reducer below is a permanent path, not a stub.
 import { HUMAN, samePath, basename, tsMs } from './util.js';

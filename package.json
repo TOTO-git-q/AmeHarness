@@ -1,5 +1,5 @@
 {
-  "name": "harness-board",
+  "name": "ameharness",
   "version": "0.1.0",
   "private": true,
   "description": "Multi-harness blackboard + pluggable live stage (Meta-Harness / Session Host)",

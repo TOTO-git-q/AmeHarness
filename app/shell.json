@@ -1,8 +1,8 @@
 {
   "_doc": "Words of the desktop shell's tray (app/main.js): tooltip and menu items.",
   "words": {
-    "tray": "Harness",
-    "open": "打开 Harness",
+    "tray": "AmeHarness",
+    "open": "打开 AmeHarness",
     "autostart": "开机时在后台启动",
     "quit": "退出"
   }

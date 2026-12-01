@@ -1,4 +1,4 @@
-/* harness-board workbench. Built on ui/ngo/ngo.css (read-only): only its variables, square corners, 2px purple
+/* AmeHarness workbench. Built on ui/ngo/ngo.css (read-only): only its variables, square corners, 2px purple
    lines, 4px hard shadows, stepped motion. One content background (--ngo-body); regions are split by purple lines. */
 
 html, body { height: 100%; margin: 0; overflow: hidden; }
