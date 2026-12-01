@@ -15,7 +15,7 @@ from uuid import uuid4
 
 import pytest
 
-from harness import config, inbox, markers, prompt, receipt, runner, store, workspace
+from harness import config, engine, inbox, markers, mcp_bridge, prompt, receipt, runner, store, workspace
 
 
 @pytest.fixture
@@ -144,7 +144,8 @@ def test_marker_container_indent_and_diagnostics():
             "\x60\x60\x60hb\nrun --seat open")
     found = scanner.block(text, collect_acts=True)
     assert found[0] == ("ask", "found")
-    assert [item[1][1:] for item in found[1:]] == [("run --seat worker", "first\n\nlast")]
+    assert found[1][1][1:] == ("run --seat worker", "first\n\nlast")
+    assert found[2] == ("protocol_error", {"reason": "unclosed", "source": "\x60\x60\x60hb\nrun --seat open"})
     assert [kind for kind, _ in scanner.problems(text, {"run"})] == [
         "empty", "double", "malformed", "unlabeled", "malformed", "unclosed"]
     assert scanner.stream("[ask] CR\r") == []
@@ -195,7 +196,11 @@ def test_native_receipt_uses_tool_and_private_evidence(board):
     assert entry["data"]["receipt_source"] == "native"
     assert {item["provenance"] for item in record["files_changed"]} == {"tool_verified", "private_out"}
     assert record["candidate_files"] == []
-    assert record["artifacts"] == ["changed.txt", "proof.txt"]
+    assert record["reported_artifacts"] == ["changed.txt", "proof.txt"]
+    assert record["artifacts"] == {"diff_patch": f"turns/{turn['id']}/diff.patch"}
+    verified_diff = (_td(board, turn["id"]) / "diff.patch").read_text(encoding="utf-8")
+    assert "# tool_verified" in verified_diff and "# private_out" in verified_diff
+    assert "+verified" in verified_diff and "+disk" in verified_diff
     assert record["missing"] == ["missing.txt", "../outside.txt"]
     assert len(record["completed"][0]) == 160 and len(record["commands"][0]["cmd"]) == 200
     assert record["runtime"]["exit_code"] == 0 and record["runtime"]["duration_sec"] >= 0
@@ -217,7 +222,9 @@ def test_mcp_pin_wins_and_is_closed_after_settlement(board):
             with pytest.raises(runner.BoardError):
                 receipt.pin_receipt(hub, sid, tid, {"status": "wrong"})
             assert receipt.pin_receipt(hub, sid, tid, _receipt("pin"))["dedup"] is False
-            assert receipt.pin_receipt(hub, sid, tid, _receipt("duplicate"))["dedup"] is True
+            assert receipt.pin_receipt(hub, sid, tid, _receipt("pin"))["dedup"] is True
+            with pytest.raises(runner.BoardError, match="different receipt"):
+                receipt.pin_receipt(hub, sid, tid, _receipt("duplicate"))
         finally:
             _release(board, "pin")
         turn = future.result(timeout=15)
@@ -244,6 +251,9 @@ def test_receipt_fallback_and_candidate_patch(board):
     assert checked["candidate_files"][0]["provenance"] == "observed_candidate"
     assert checked["artifacts_unverified"] == ["candidate.txt"]
     assert "candidate evidence" in (config.session_dir(hub, sid) / checked["candidate_patch"]).read_text()
+    assert checked["artifacts"] == {"candidate_patch": f"turns/{turn['id']}/candidate.patch",
+                                    "diff_patch": f"turns/{turn['id']}/diff.patch"}
+    assert "No verified file changes" in (_td(board, turn["id"]) / "diff.patch").read_text()
 
 
 def test_raw_markers_and_prose_do_not_leak_in_receipt_mode(board):
@@ -506,7 +516,7 @@ def test_detached_runner_and_scratch_environment(board, monkeypatch):
 
 
 def test_timeout_and_stop_target_exact_process(board):
-    admit = _admit(board, text=_directive(sleep=10), timeout_sec=0.2)
+    admit = _admit(board, text=_directive(sleep=10), timeout_sec=0.6)
     turn = _finish(board, admit)
     assert turn["status"] == "timeout" and turn["harness_pid"]
     with subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(15)"]) as process:
@@ -516,4 +526,242 @@ def test_timeout_and_stop_target_exact_process(board):
             assert process.poll() is None
         finally:
             process.terminate()
+
+
+@pytest.mark.parametrize("status", ["failed", "timeout", "stopped"])
+def test_pinned_done_receipt_cannot_override_failed_process(board, status):
+    hub, _, sid = board
+    tid = _admit(board, "worker", attempt_id="work")["turn"]["id"]
+    with store.write_transaction(hub) as db:
+        db.execute("UPDATE turns SET status='running' WHERE id=?", (tid,))
+    claim = _receipt(host_verified=False, target_env="windows-python3.12")
+    receipt.pin_receipt(hub, sid, tid, claim, attempt_id="work")
+    rc = 19 if status == "failed" else None
+    outcome = {**runner._outcome(status, status), "rc": rc}
+    turn = runner.settle(hub, sid, tid, outcome)
+    data = _reply(board, turn)["data"]
+    assert data["receipt_source"] == "mcp"
+    for value in (turn, turn["frozen_outcome"], data, data["receipt"], _live(board, tid)[-1]["data"]):
+        assert value["claimed_receipt_status"] == "done"
+        assert value["process_exit_code"] == rc
+        assert value["effective_delivery_status"] == "failed"
+    assert turn["status"] == status and turn["delivery_status"] == data["receipt"]["status"] == "failed"
+    assert data["receipt"]["host_verified"] is False and data["receipt"]["target_env"] == "windows-python3.12"
+
+
+def test_native_done_receipt_with_real_nonzero_exit(board):
+    turn = _finish(board, _admit(board, "worker", _directive(reply=json.dumps(_receipt()), exit=27)))
+    assert turn["status"] == "failed" and turn["process_exit_code"] == 27
+    assert turn["claimed_receipt_status"] == "done" and turn["delivery_status"] == "failed"
+
+
+def test_stop_during_settlement_revises_frozen_receipt(board, monkeypatch):
+    hub, _, sid = board
+    turn = _admit(board, "worker", _directive(reply=json.dumps(_receipt())))["turn"]
+    acts = runner._STEPS["acts"]
+
+    def pause(*_):
+        raise RuntimeError("pause after reply")
+
+    monkeypatch.setitem(runner._STEPS, "acts", pause)
+    with pytest.raises(RuntimeError, match="pause after reply"):
+        _finish(board, {"turn": turn})
+    monkeypatch.setitem(runner._STEPS, "acts", acts)
+    runner.stop(hub, sid, turn_id=turn["id"])
+    turn = _row(board, turn["id"])
+    assert turn["status"] == "stopped" and turn["frozen_outcome"]["effective_delivery_status"] == "failed"
+    assert _reply(board, turn)["data"]["receipt"]["status"] == "failed"
+    assert turn["claimed_receipt_status"] == "done"
+    projected = (config.session_dir(hub, sid) / "log.jsonl").read_text(encoding="utf-8").splitlines()
+    assert json.loads(projected[-1])["data"]["receipt"]["effective_delivery_status"] == "failed"
+
+
+def test_board_environment_with_no_mcp_tools(board, monkeypatch):
+    hub, _, sid = board
+    monkeypatch.setenv("HARNESS_MCP_URL", "old-mcp-url")
+    monkeypatch.setenv("HARNESS_BOARD_TOKEN", "old-board-token")
+    (hub / "server.json").write_text('{"port":47992}', encoding="utf-8")
+    (hub / ".hb_token").write_text("local-handshake", encoding="ascii")
+    seat = {"id": "lead", "mcp_tools": []}
+    turn = _admit(board)["turn"]
+    td = _td(board, turn["id"])
+    env = runner._extra_environment(hub, sid, turn["id"], seat, {}, td)
+    assert runner._turn_mcp(hub, sid, turn, seat, {}, td, env) == []
+    assert env["HARNESS_BOARD_TOKEN"] == "local-handshake"
+    assert env["HARNESS_SESSION"] == env["HARNESS_BOARD_SESSION"] == sid
+    assert env["HARNESS_BOARD_SEAT"] == "lead" and env["HARNESS_BOARD_TURN"] == turn["id"]
+    assert env["HARNESS_BOARD_URL"] == "http://127.0.0.1:47992" and "HARNESS_MCP_URL" not in env
+    seat["mcp_tools"] = ["read_entries"]
+    with store.write_transaction(hub) as db:
+        db.execute("UPDATE seats SET mcp_tools_json=? WHERE id='lead'", ('["read_entries"]',))
+    runner._turn_mcp(hub, sid, turn, seat, {}, td, env)
+    assert env["HARNESS_MCP_URL"] == f"{env['HARNESS_BOARD_URL']}/api/mcp/{env['HARNESS_MCP_TURN_TOKEN']}"
+    assert mcp_bridge.verify_turn_token(hub, env["HARNESS_MCP_TURN_TOKEN"])["turn_id"] == turn["id"]
+
+
+def test_marker_seats_expand_presets_validate_access_and_clear_lease(board):
+    hub, _, sid = board
+    (hub / "defaults.json").write_text(json.dumps({"seat_presets": {
+        "custom": {"access": "read", "model": "preset-model", "mcp_tools": ["read_entries"]},
+    }}), encoding="utf-8")
+    reply = ("[hb] seat draft --preset custom --worktree\n"
+             "[hb] seat draft --harness fake-codex --access read\n"
+             "[hb] seat bad --access unknown")
+    _finish(board, _admit(board, text=_directive(reply=reply)))
+    row = _db_rows(board, "SELECT * FROM seats WHERE id='draft'")[0]
+    assert row["harness"] == "fake-codex" and row["access"] == "read"
+    assert json.loads(row["mcp_tools_json"]) == ["read_entries"] and row["worktree_enabled"]
+    assert not _db_rows(board, "SELECT id FROM seats WHERE id='bad'")
+    assert any(e["data"].get("act_diagnostic") == "failed" for e in store.get_log(hub, sid) if e["data"])
+    with store.write_transaction(hub) as db:
+        db.execute("UPDATE seats SET lease_json=? WHERE id='draft'",
+                   ('{"harness":"fake-codex","handle":"before"}',))
+    reply = '[hb] seat draft --harness fake-text --json \'{"worktree":false}\''
+    _finish(board, _admit(board, text=_directive(reply=reply)))
+    row = _db_rows(board, "SELECT * FROM seats WHERE id='draft'")[0]
+    assert row["harness"] == "fake-text" and row["worktree_enabled"] == 0 and row["lease_json"] is None
+    assert json.loads(row["past_leases_json"])[-1]["handle"] == "before"
+
+
+def test_marker_wake_listing_and_run_inherit_bound_attempt(board, monkeypatch):
+    hub, _, sid = board
+    project = store.create_project(hub, sid, "Goal")["id"]
+    monkeypatch.setattr(runner, "spawn_runner", lambda *_: None)
+    reply = "[hb] wake --seat worker --in 10m --text continue\n[hb] wake\n[hb] run --seat worker --text begin"
+    parent = _finish(board, _admit(board, text=_directive(reply=reply), project_id=project, attempt_id="a1"))
+    wake = _db_rows(board, "SELECT * FROM wakes")[0]
+    child = _db_rows(board, "SELECT * FROM turns WHERE parent_turn=?", parent["id"])[0]
+    for row in (wake, child):
+        assert (row["project_id"], row["attempt_id"]) == (project, "a1")
+    note = next(e for e in store.get_log(hub, sid) if e["kind"] == "note" and (e["data"] or {}).get("wakes"))
+    assert note["data"]["wakes"][0]["id"] == wake["id"]
+    assert "continue" in note["text"]
+
+
+def test_unclosed_fence_reports_protocol_error_without_dispatch(board):
+    reply = "\x60\x60\x60hb\nrun --seat worker --text forbidden"
+    protocol = ("protocol_error", {"reason": "unclosed", "source": reply})
+    assert markers.extract_markers(reply) == [protocol]
+    scanner = markers.MarkerScanner({"hb": {"act": True}})
+    assert scanner.stream(reply) == [] and scanner.flush() == [protocol]
+    turn = _finish(board, _admit(board, text=_directive(reply=reply)))
+    assert any(e["ev"] == "protocol_error" for e in _live(board, turn["id"]))
+    assert len(_db_rows(board, "SELECT id FROM turns")) == 1
+
+
+def test_synchronous_child_rejects_overlap_with_ancestor_lock(board):
+    hub, tree, sid = board
+    ancestor = _admit(board)["turn"]["id"]
+    store.add_seat(hub, sid, "middle", "fake-text", access="read")
+    caller = _admit(board, "middle", parent_turn=ancestor)["turn"]["id"]
+    child = _admit(board, "worker", parent_turn=caller)["turn"]["id"]
+    assert workspace.acquire_workspace_lock(hub, sid, ancestor, "lead", tree)["acquired"]
+    try:
+        with pytest.raises(runner.BoardError, match=rf"{ancestor}.*asynchronously"):
+            runner.execute_turn(hub, sid, child)
+        assert _row(board, child)["harness_pid"] is None
+        assert _row(board, child)["status"] == "failed"
+    finally:
+        workspace.release_workspace_lock(hub, sid, ancestor)
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_cli_wait_reports_overlap_and_does_not_leave_dispatch_queued(board, busy):
+    hub, tree, sid = board
+    parent = _admit(board)["turn"]["id"]
+    if busy:
+        _admit(board, "worker")
+    assert workspace.acquire_workspace_lock(hub, sid, parent, "lead", tree)["acquired"]
+    try:
+        env = {**os.environ, "HARNESS_HUB_DIR": str(hub), "HARNESS_BOARD_SESSION": sid,
+               "HARNESS_BOARD_SEAT": "lead", "HARNESS_BOARD_TURN": parent}
+        cli = subprocess.run([sys.executable, "-B", str(config.ROOT / "board.py"), "run", "-s", sid,
+                              "--seat", "worker", "--wait", "--text", "nested work"],
+                             capture_output=True, env=env, timeout=10)
+        assert cli.returncode == 2 and parent.encode() in cli.stdout, (cli.stdout, cli.stderr)
+        assert b"dispatch asynchronously" in cli.stdout
+        assert store.get_queue(hub, sid, "worker") == []
+    finally:
+        workspace.release_workspace_lock(hub, sid, parent)
+
+
+def test_waiting_workspace_is_live_and_respects_turn_deadline(board):
+    hub, tree, sid = board
+    ancestor = _admit(board)["turn"]["id"]
+    assert workspace.acquire_workspace_lock(hub, sid, ancestor, "lead", tree)["acquired"]
+    child = _admit(board, "worker", timeout_sec=0.5, parent_turn=ancestor)["turn"]["id"]
+    started = time.monotonic()
+    try:
+        turn = runner.execute_turn(hub, sid, child, synchronous=False)
+        assert time.monotonic() - started < 5
+        assert turn["status"] == "timeout" and turn["harness_pid"] is None
+        assert turn["effective_delivery_status"] == "failed"
+        event = next(e for e in _live(board, child) if e["ev"] == "waiting_workspace")
+        assert event["data"]["waiting_on"]["turn_id"] == ancestor
+        assert event["data"]["last_event_at"] and event["data"]["current_action"] == "waiting_workspace"
+        assert not _db_rows(board, "SELECT * FROM workspace_waiters")
+    finally:
+        workspace.release_workspace_lock(hub, sid, ancestor)
+
+
+def test_stall_warning_uses_silence_and_repeated_tool_errors(board, monkeypatch):
+    hub, _, sid = board
+    turn = _admit(board)["turn"]
+    clock = [0.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    watch = runner._TurnActivity(lambda ev, value, data: runner._live(hub, sid, turn, ev, value, data))
+    first = watch.observe("tool", "slow action", {"tool": "test_tool"})
+    clock[0] = 90.0
+    watch.check_silence()
+    assert not _db_rows(board, "SELECT * FROM turn_live_events WHERE turn_id=?", turn["id"])
+    clock[0] = 91.0
+    watch.check_silence()
+    watch.check_silence()
+    for i in range(4):
+        watch.observe("tool_end", "command failed", {"tool": "test_tool", "id": i, "exit_code": 1})
+    warnings = _live(board, turn["id"])
+    assert [e["data"]["reason"] for e in warnings] == ["silence", "repeated_tool_error"]
+    assert warnings[0]["data"]["last_event_at"] == first["last_event_at"]
+    assert warnings[0]["data"]["current_action"] == "test_tool"
+    assert warnings[1]["data"]["count"] == 3
+
+
+def test_workspace_baseline_race_reconciles_matching_tool_digest(board):
+    hub, tree, sid = board
+    path = tree / "race.txt"
+    path.write_text("before\n", encoding="utf-8")
+    admission = _admit(board, "worker", _directive(hold="race", reply=json.dumps(_receipt()),
+                                                   write={"path": str(path), "content": "after\n"}))
+    with ThreadPoolExecutor() as pool:
+        pending = pool.submit(_finish, board, admission)
+        try:
+            _wait(lambda: path.read_text(encoding="utf-8") == "after\n")
+            observed = workspace.probe(hub, sid, cause="baseline", own=[tree])
+            assert observed["unknown_files"][0]["path"] == str(path)
+        finally:
+            _release(board, "race")
+        turn = pending.result(timeout=12)
+    checked = _reply(board, turn)["data"]["receipt"]
+    assert checked["files_changed"][0]["provenance"] == "tool_verified"
+    patch = (_td(board, turn["id"]) / "diff.patch").read_text(encoding="utf-8")
+    assert "-before\n+after\n" in patch
+    assert "candidate_patch" not in checked["artifacts"]
+
+
+def test_project_checkpoint_and_failed_gate_survive_fresh_and_resume(board):
+    hub, tree, sid = board
+    pid = store.create_project(hub, sid, "Project objective", owner_seat="worker")["id"]
+    engine.record_checkpoint(hub, pid, {"next_action": "Repair the gate", "constraints": ["keep pin"]}, session_id=sid)
+    with store.write_transaction(hub) as db:
+        store._insert(db, "gate_evidence", {"id": "failed-gate", "project_id": pid, "session_id": sid,
+                      "criterion_id": "gate", "command": "python -m pytest", "cwd": str(tree), "passed": 0,
+                      "exit_code": 2, "output_tail": "The assertion <failed>."})
+    for version, expected_mode in enumerate(("new", "resume"), 1):
+        turn = _finish(board, _admit(board, "worker", _directive(reply=json.dumps(_receipt())), project_id=pid))
+        assert turn["mode"] == expected_mode
+        text = (_td(board, turn["id"]) / "prompt.md").read_text(encoding="utf-8")
+        assert f'"project_id": "{pid}"' in text and f'"checkpoint_version": {version}' in text
+        assert '"next_action": "Repair the gate"' in text
+        assert "python -m pytest" in text and "The assertion &lt;failed&gt;." in text
+        assert "Active [pin] constraints stay binding" in text and "voice independent" in text
 

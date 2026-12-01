@@ -2,6 +2,8 @@
 
 import argparse
 from dataclasses import dataclass
+from functools import partial
+from inspect import signature
 import json
 import logging
 import math
@@ -9,15 +11,16 @@ import os
 import secrets
 import sys
 from uuid import uuid4
+from urllib.parse import quote, unquote
 
-from . import config, store
+from . import browser, config, engine, receipt as receipts, store
 from .contracts import BoardError, HUMAN, INFLIGHT, PROPOSE_OPS, TRANSITIONS, now_iso
 
 
 log = logging.getLogger(__name__)
 _LIVE = tuple(status for status in INFLIGHT if status != "settling")
 _LIVE_SQL = ", ".join(f"'{status}'" for status in _LIVE)
-_RECEIPT_SCHEMA = config.read_json(config.KIT / "receipt.schema.json")
+_RECEIPT_SCHEMA = receipts.submission_schema(config.read_json(config.KIT / "receipt.schema.json"))
 _PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 
 
@@ -231,6 +234,7 @@ class _Call:
     db: object
     auth: dict
     defaults: dict
+    after_commit: list
 
     @property
     def sid(self):
@@ -341,14 +345,38 @@ def mark_entry(call, seq, op, text=None):
     return store.mark_entry(call.root, call.sid, seq, op, from_seat=call.seat, text=text, conn=call.db)
 
 
-@_tool("Record an action proposal for review.", required={"action": _ID},
+def _proposal(kind, label, method, path, body, payload):
+    return {"kind": kind, "label": label, "action": {"method": method, "path": path, "body": body},
+            "payload": payload}
+
+
+@_tool("Record an action proposal for human review.",
+       required={"action": {"type": ["string", "object"], "required": ["path"],
+                             "properties": {"method": _ID, "path": _ID, "body": _OBJECT},
+                             "additionalProperties": False}},
        optional={"label": _STRING, "payload": _OBJECT, "re_seq": _SEQ})
 def propose_action(call, action, label=None, payload=None, re_seq=None):
     if re_seq is not None:
         call.entry(re_seq)
-    return call.append(kind="msg", text=label or action, re_seq=re_seq, data={
-        "turn": call.tid, "propose": {"label": label or action, "action": action, "payload": payload or {}},
-    })
+    payload = payload or {}
+    if isinstance(action, dict):
+        kind = "http"
+        method, path, body = action.get("method", "POST").upper(), action["path"], action.get("body", payload)
+    elif action in ("dispatch", "dispatch_turn", "run"):
+        kind = action
+        seat = config.path_component(payload.get("seat_id") or payload.get("seat"))
+        method, path = "POST", f"/seats/{quote(seat, safe='')}/run"
+        body = {key: value for key, value in payload.items() if key not in ("seat_id", "seat")}
+    else:
+        kind = action
+        method, path, body = payload.get("method", "POST"), payload.get("path", action), payload.get("body", {})
+    if (method not in ("POST", "PUT", "PATCH", "DELETE") or not isinstance(body, dict)
+            or not isinstance(path, str) or not path.startswith("/") or path.startswith("//")
+            or "\\" in unquote(path) or any(part in (".", "..") for part in unquote(path).split("?")[0].split("/"))):
+        raise BoardError("proposal needs a session-relative HTTP action")
+    proposal = _proposal(kind, label or kind, method, path, body, payload)
+    return call.append(kind="msg", text=proposal["label"], to=[HUMAN], re_seq=re_seq,
+                       data={"turn": call.tid, "propose": proposal})
 
 
 _SEAT_FIELDS = {"label": _STRING, "access": _ID, "model": _STRING, "effort": _STRING,
@@ -427,6 +455,15 @@ def manage_seat(call, op, seat_id, harness=None, preset=None, **fields):
                  "fresh": _BOOL, "timeout_sec": _NUMBER, "eta_min": _NUMBER, "allow_prose": _BOOL,
                  "project_id": _ID, "attempt_id": _ID, "delivery_id": _ID, "separate": _BOOL})
 def dispatch_turn(call, seat_id, **options):
+    parent = store.get_turn(call.root, call.sid, call.tid, conn=call.db)
+    options.setdefault("project_id", parent["project_id"])
+    options.setdefault("attempt_id", parent["attempt_id"])
+    if any(value is not None and not value.strip() for value in (options["project_id"], options["attempt_id"])):
+        raise BoardError("project_id and attempt_id must be nonblank")
+    if options["project_id"] is not None:
+        project = engine.get_project(call.root, options["project_id"], session_id=call.sid, conn=call.db)
+        if project["status"] not in ("active", "paused"):
+            raise BoardError("project is not active", 409)
     if "re_seq" in options:
         call.entry(options["re_seq"])
     delivery_id = options.get("delivery_id")
@@ -446,39 +483,34 @@ def dispatch_turn(call, seat_id, **options):
                 owner = approval["requester_seat"] if approval else None
             if owner != call.seat:
                 raise BoardError("delivery ID is already in use", 409)
-    return store.admit_turn(call.root, call.sid, seat_id, from_seat=call.seat, parent_turn=call.tid,
-                            conn=call.db, **options)
+    result = store.admit_turn(call.root, call.sid, seat_id, from_seat=call.seat, parent_turn=call.tid,
+                              hop=parent["hop"] + 1, conn=call.db, **options)
+    if result.get("turn") and not result.get("queued") and not result.get("approval_pending"):
+        from . import runner
+
+        call.after_commit.append(partial(runner.spawn_admitted, call.root, call.sid, result))
+    return result
 
 
 @_tool("Request a stop for this seat's in-flight turns.", required={"seat_id": _ID})
 def stop_seat(call, seat_id):
-    if not call.db.execute("SELECT 1 FROM seats WHERE session_id=? AND id=?", (call.sid, seat_id)).fetchone():
+    from . import runner
+
+    seat = store._select_one(call.db, "SELECT running_turn FROM seats WHERE session_id=? AND id=?", call.sid, seat_id)
+    if seat is None:
         raise BoardError("seat not found", 404)
-    placeholders = ", ".join("?" for _ in INFLIGHT)
-    turns = [row[0] for row in call.db.execute(
-        f"UPDATE turns SET stop_requested=1 WHERE session_id=? AND seat_id=? "
-        f"AND status IN ({placeholders}) AND NOT COALESCE(stop_requested, 0) RETURNING id",
-        (call.sid, seat_id, *INFLIGHT))]
-    if turns:
-        store._defer_projection(call.db, call.root, call.sid)
-    return {"stop_requested": turns}
+    result = {"stop_requested": []}
+    if tid := seat["running_turn"]:
+        def stop_turn():
+            stopped = runner.stop(call.root, call.sid, seat_id=seat_id, turn_id=tid)
+            result["stop_requested"] = stopped["stopped"]
+        call.after_commit.append(stop_turn)
+    return result
 
 
 @_tool("Validate and pin one structured receipt for this turn attempt.", required={"receipt": _RECEIPT_SCHEMA})
 def submit_receipt(call, receipt):
-    attempt = call.auth["attempt_id"]
-    delivery = f"mcp-receipt:{call.tid}:{store.dumps(attempt)}"
-    prior = store._select_one(call.db, "SELECT * FROM entries WHERE session_id=? AND kind='pin' AND delivery_id=?",
-                              call.sid, delivery)
-    if prior:
-        if prior["data"]["receipt"] != receipt:
-            raise BoardError("a different receipt is already pinned for this turn attempt", 409)
-        return {"entry": store._entry_view(prior), "dedup": True}
-    entry = call.append(kind="pin", state="active", to=["*"], delivery_id=delivery, text=store.dumps(receipt), data={
-        "turn": call.tid, "attempt_id": attempt, "receipt": receipt, "receipt_mode": "json",
-        "harness": call.auth["harness"],
-    })
-    return {"entry": entry, "dedup": False}
+    return receipts.pin_receipt(call.root, call.sid, call.tid, receipt, attempt_id=call.auth["attempt_id"], conn=call.db)
 
 
 @_tool("Propose additions and removals to the active pins for review.",
@@ -490,9 +522,17 @@ def submit_pin_diff(call, add=None, remove=None, reason=""):
         entry = call.entry(seq)
         if entry["kind"] != "pin" or entry["state"] != "active":
             raise BoardError(f"entry #{seq} is not an active pin", 409)
-    return call.append(kind="note", text=reason, to=[call.auth["lead_seat"]], data={
-        "turn": call.tid, "pin_diff": {"add": add or [], "remove": remove or []}, "untrusted": True,
-        "propose": {"label": "Pin changes", "action": None},
+    changes = {"add": add or [], "remove": remove or []}
+    if len(changes["add"]) == 1 and not remove:
+        label, path, body = "Add pin", "/entries", {"kind": "pin", "text": add[0], "to": ["*"]}
+    elif len(changes["remove"]) == 1 and not add:
+        label, path, body = "Remove pin", "/mark", {"re": remove[0], "op": "unpin"}
+    else:
+        label, path, body = "Record pin review", "/entries", {
+            "kind": "note", "to": [HUMAN], "text": reason or "Pin changes reviewed", "data": {"pin_diff": changes}}
+    return call.append(kind="note", text=reason, to=[HUMAN], data={
+        "turn": call.tid, "pin_diff": changes, "untrusted": True,
+        "propose": _proposal("pin_diff", label, "POST", path, body, changes),
     })
 
 
@@ -521,42 +561,48 @@ def _own_project(call, project_id):
     return selected, project
 
 
-@_tool("Register a continuation for an epoch time (fire_at) or a turn ending (turn_id).",
-       required={"kind": _choices("time", "turn_end"), "condition": _OBJECT, "prompt_text": _ID},
-       optional={"project_id": _ID, "continuation_id": _ID, "delivery_id": _ID})
+@_tool("Register a continuation for a time, turn ending, or external event.",
+       required={"kind": _choices("time", "after_turn", "turn_end", "turn_finished", "external_event"),
+                 "condition": _OBJECT, "prompt_text": _ID},
+       optional={"project_id": _ID, "continuation_id": _ID, "delivery_id": _ID, "retry_of": _ID})
 def register_continuation(call, kind, condition, prompt_text, project_id=None, continuation_id=None,
-                          delivery_id=None):
-    project_id, project = _own_project(call, project_id)
-    key, constraint = ("fire_at", _NUMBER) if kind == "time" else ("turn_id", _ID)
-    _validate(condition, {"type": "object", "properties": {key: constraint}, "required": [key],
-                          "additionalProperties": False}, "$.condition")
-    if kind == "turn_end":
-        store.get_turn(call.root, call.sid, condition[key], conn=call.db)
+                          delivery_id=None, retry_of=None):
+    project_id, _ = _own_project(call, project_id)
+    kind = {"turn_end": "after_turn", "turn_finished": "after_turn"}.get(kind, kind)
+    if retry_of is not None:
+        if condition.get("retry_of") not in (None, retry_of):
+            raise BoardError("retry_of conflicts with the continuation condition")
+        condition = {**condition, "retry_of": retry_of}
+    condition = engine._condition(kind, condition)
     payload = {"project_id": project_id, "session_id": call.sid, "seat_id": call.seat,
-               "attempt_id": call.auth["attempt_id"], "kind": kind, "condition": condition,
-               "prompt_text": prompt_text}
+               "attempt_id": call.auth["attempt_id"], "kind": kind, "prompt_text": prompt_text}
     prior = store._select_one(call.db, """
         SELECT * FROM continuations WHERE id=? OR (session_id=? AND delivery_id=?)
         ORDER BY id LIMIT 1
         """, continuation_id, call.sid, delivery_id)
     if prior:
+        prior_condition = {key: value for key, value in prior["condition"].items()
+                           if key not in ("received_event", "blocked_reason")}
+        prior["kind"] = {"turn_end": "after_turn", "turn_finished": "after_turn"}.get(prior["kind"], prior["kind"])
         if (any(prior[k] != value for k, value in payload.items())
+                or prior_condition != condition
                 or continuation_id is not None and prior["id"] != continuation_id
                 or delivery_id is not None and prior["delivery_id"] != delivery_id):
             raise BoardError("continuation or delivery ID is already in use", 409)
         return {"continuation": prior, "dedup": True}
-    if project["status"] != "active":
-        raise BoardError("project is not active", 409)
     continuation_id = continuation_id or f"c-{uuid4().hex}"
-    delivery_id = delivery_id or f"continuation:{continuation_id}"
-    if call.db.execute("SELECT 1 FROM continuations WHERE session_id=? AND delivery_id=? "
-                       "UNION ALL SELECT 1 FROM deliveries WHERE session_id=? AND delivery_id=?",
-                       (call.sid, delivery_id, call.sid, delivery_id)).fetchone():
+    default_delivery = f"continuation:{continuation_id}"
+    delivery_id = delivery_id or default_delivery
+    if call.db.execute("SELECT 1 FROM continuations WHERE session_id=? AND delivery_id IN (?,?) "
+                       "UNION ALL SELECT 1 FROM deliveries WHERE session_id=? AND delivery_id IN (?,?)",
+                       (call.sid, delivery_id, default_delivery, call.sid, delivery_id, default_delivery)).fetchone():
         raise BoardError("continuation delivery ID is already in use", 409)
-    payload.pop("condition")
-    store._insert(call.db, "continuations", {**payload, "id": continuation_id, "delivery_id": delivery_id,
-                                           "condition_json": store.dumps(condition), "created_at": now_iso()})
-    row = store._select_one(call.db, "SELECT * FROM continuations WHERE id=?", continuation_id)
+    row = engine.register_continuation(call.root, project_id, call.seat, kind, condition, prompt_text,
+                                       continuation_id=continuation_id, attempt_id=call.auth["attempt_id"],
+                                       session_id=call.sid, actor=call.seat, conn=call.db)
+    if delivery_id != default_delivery:
+        call.db.execute("UPDATE continuations SET delivery_id=? WHERE id=?", (delivery_id, continuation_id))
+        row["delivery_id"] = delivery_id
     return {"continuation": row, "dedup": False}
 
 
@@ -588,65 +634,51 @@ def cancel_continuation(call, continuation_id, project_id=None):
 
 _EVENT_FIELDS = {"producer_seq": _OFFSET, "action_id": _ID, "source": _ID, "target_summary": _STRING,
                  "artifact_ref": _STRING, "payload": _OBJECT}
-_EVENT_STATES = {"started": "running", "running": "running", "completed": "done", "done": "done",
-                 "failed": "failed", "cancelled": "cancelled", "blocked": "blocked"}
 
 
 @_tool("Record a subtask event for this parent turn. Reusing an event ID with different data records a conflict.",
-       required={"task_id": _ID, "attempt": _SEQ, "event_id": _ID, "kind": _ID},
-       optional={**_EVENT_FIELDS, "parent_task_id": _ID, "native_task_id": _ID})
-def report_subtask_event(call, task_id, attempt, event_id, kind, parent_task_id=None, native_task_id=None, **event):
-    identity = (call.sid, task_id, attempt)
-    task = store._select_one(call.db, "SELECT * FROM subtasks WHERE session_id=? AND task_id=? AND attempt=?",
-                             *identity)
-    if task:
-        if task["parent_turn_id"] != call.tid:
-            raise BoardError("subtask belongs to a different parent turn", 403)
-        if any(value is not None and task[key] != value for key, value in
-               (("parent_task_id", parent_task_id), ("native_task_id", native_task_id))):
-            raise BoardError("subtask identity has already been set", 409)
-    if parent_task_id is not None:
-        if parent_task_id == task_id or not call.db.execute("SELECT 1 FROM subtasks WHERE session_id=? "
-                "AND task_id=? AND parent_turn_id=? LIMIT 1", (call.sid, parent_task_id, call.tid)).fetchone():
-            raise BoardError("parent_task_id must name another task of this turn")
-    event = {key: event.get(key) for key in _EVENT_FIELDS} | {"kind": kind}
-    if event["source"] is None:
-        event["source"] = "mcp"
-    if event["payload"] is None:
-        event["payload"] = {}
-    prior = store._select_one(call.db, "SELECT * FROM subtask_events WHERE session_id=? AND task_id=? "
-                              "AND attempt=? AND event_id=?", *identity, event_id)
-    stamp = now_iso()
-    if prior:
-        incoming = json.dumps(event, sort_keys=True, ensure_ascii=False, allow_nan=False)
-        existing = json.dumps({key: prior[key] for key in event}, sort_keys=True,
-                              ensure_ascii=False, allow_nan=False)
-        if incoming == existing:
-            return {"hub_seq": prior["hub_seq"], "dedup": True}
-        store._insert(call.db, "subtask_conflicts", {
-            "session_id": call.sid, "task_id": task_id, "attempt": attempt, "event_id": event_id,
-            "existing_payload_json": existing, "incoming_payload_json": incoming, "created_at": stamp,
-        })
-        return {"ok": False, "conflict": True, "hub_seq": prior["hub_seq"],
-                "message": "event_id already names a different event"}
+       required={"task_id": _ID, "event_id": _ID},
+       optional={**_EVENT_FIELDS, "parent_turn_id": _ID, "attempt_id": _SEQ, "status": _ID, "summary": _STRING,
+                 "provenance": _choices("self_reported"), "attempt": _SEQ, "kind": _ID,
+                 "parent_task_id": _ID, "native_task_id": _ID})
+def report_subtask_event(call, task_id, event_id, parent_turn_id=None, attempt_id=None, status=None, summary="",
+                         provenance="self_reported", payload=None, attempt=None, kind=None, **metadata):
+    if parent_turn_id is None and kind is not None:
+        parent_turn_id = call.tid  # Legacy events implicitly belonged to the calling turn.
+    if parent_turn_id != call.tid:
+        raise BoardError("subtask event must belong to the calling turn", 403)
+    if attempt_id is not None and attempt not in (None, attempt_id):
+        raise BoardError("subtask attempt fields disagree")
+    attempt_id = attempt_id or attempt or 1
+    if status is None:
+        status = {"started": "running", "completed": "done"}.get(kind, kind)
+    if not status:
+        raise BoardError("subtask status is required")
 
-    status = _EVENT_STATES.get(kind)
-    if not task:
-        store._insert(call.db, "subtasks", {
-            "session_id": call.sid, "task_id": task_id, "attempt": attempt, "parent_turn_id": call.tid,
-            "parent_task_id": parent_task_id, "native_task_id": native_task_id, "project_id": call.auth["project_id"],
-            "status": status or "pending", "provenance": "reported", "created_at": stamp, "updated_at": stamp,
-        })
-    elif status and task["status"] in ("pending", "queued", "running"):
-        highest = call.db.execute("SELECT MAX(producer_seq) FROM subtask_events WHERE session_id=? AND task_id=? "
-                                  "AND attempt=?", identity).fetchone()[0]
-        if event["producer_seq"] is None or highest is None or event["producer_seq"] >= highest:
-            call.db.execute("UPDATE subtasks SET status=?, updated_at=? WHERE session_id=? AND task_id=? AND attempt=?",
-                            (status, stamp, *identity))
-    event["payload_json"] = store.dumps(event.pop("payload"))
-    cursor = store._insert(call.db, "subtask_events", {**event, "session_id": call.sid, "task_id": task_id,
-                           "attempt": attempt, "event_id": event_id, "created_at": stamp})
-    return {"hub_seq": cursor.lastrowid, "dedup": False}
+    ingest = browser.ingest_subtask_event
+    if "event" in signature(ingest).parameters and "parent_turn_id" not in signature(ingest).parameters:
+        # The baseline browser journal requires a separate registration.
+        task = store._select_one(call.db, "SELECT parent_turn_id FROM subtasks WHERE session_id=? "
+                                 "AND task_id=? AND attempt=?", call.sid, task_id, attempt_id)
+        if task is None:
+            browser.register_subtask(call.root, call.sid, task_id, attempt_id, parent_turn_id=parent_turn_id,
+                                     parent_task_id=metadata.get("parent_task_id"),
+                                     native_task_id=metadata.get("native_task_id"),
+                                     project_id=call.auth["project_id"], conn=call.db)
+        elif task["parent_turn_id"] != parent_turn_id:
+            raise BoardError("subtask belongs to a different parent turn", 403)
+        legacy_kind = kind or {"running": "started", "done": "completed"}.get(status, status)
+        event = {key: metadata[key] for key in _EVENT_FIELDS if key in metadata}
+        event.update(event_id=event_id, kind=legacy_kind, source=provenance, payload=payload,
+                     target_summary=summary or metadata.get("target_summary"))
+        result = ingest(call.root, call.sid, task_id, attempt_id, event, conn=call.db)
+    else:
+        if metadata:
+            payload = {**(payload or {}), **metadata}
+        result = ingest(call.root, call.sid, parent_turn_id=parent_turn_id, attempt_id=attempt_id,
+                        event_id=event_id, task_id=task_id, status=status, summary=summary,
+                        provenance=provenance, payload=payload, conn=call.db)
+    return {**result, "ok": False} if result.get("conflict") else result
 
 
 def decide_approval(hub_dir, session_id, approval_id, decision, decided_by):
@@ -714,8 +746,15 @@ def _rpc_method(root, token, method, params):
                 if tool is None:
                     raise _TokenError("tool is outside this turn's grants", 403)
                 arguments = params.get("arguments", {})
-                _validate(arguments, tool.schema, "$")
-                body = tool.handler(_Call(root, db, auth, defaults), **arguments)
+                schema = tool.schema
+                if name == "submit_receipt":
+                    schema = {**schema, "properties": {"receipt": receipts.submission_schema(
+                        receipts.load_schema(root)[1])}}
+                _validate(arguments, schema, "$")
+                deferred = []
+                body = tool.handler(_Call(root, db, auth, defaults, deferred), **arguments)
+            for effect in deferred:
+                effect()
         except _TokenError:
             raise
         except BoardError as exc:
@@ -731,7 +770,12 @@ def _rpc_method(root, token, method, params):
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "harness-board", "version": "2"}}
     if method == "tools/list":
-        return {"tools": [_TOOLS[name].descriptor(name) for name in auth["allowed_tools"] if name in _TOOLS]}
+        tools = [_TOOLS[name].descriptor(name) for name in auth["allowed_tools"] if name in _TOOLS]
+        for tool in tools:
+            if tool["name"] == "submit_receipt":
+                tool["inputSchema"] = {**tool["inputSchema"], "properties": {"receipt": receipts.submission_schema(
+                    receipts.load_schema(root)[1])}}
+        return {"tools": tools}
     if method in ("ping", "notifications/initialized", "notifications/cancelled"):
         return {}
     raise BoardError("method not found", 404)

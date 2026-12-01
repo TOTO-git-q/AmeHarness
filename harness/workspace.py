@@ -101,8 +101,31 @@ def _paths(value):
     return value or ()
 
 
+def guard_ancestor_locks(db, session_id, caller_id, paths):
+    """Reject a synchronous wait whose workspace another turn in its call chain holds."""
+    if not caller_id:
+        return
+    keys = [ws_key(path) for path in paths]
+    locks = store._select_all(db, """
+        WITH RECURSIVE ancestors(id) AS (
+            SELECT ?
+            UNION
+            SELECT t.parent_turn FROM turns t JOIN ancestors a ON t.id=a.id
+            WHERE t.session_id=? AND t.parent_turn IS NOT NULL
+        )
+        SELECT l.* FROM workspace_locks l JOIN ancestors a ON a.id=l.turn_id
+        WHERE l.session_id=? ORDER BY l.acquired_at, l.ws_key
+        """, caller_id, session_id, session_id)
+    for lock in locks:
+        key = lock["ws_key"]
+        if (any(_under_key(path, key) or _under_key(key, path) for path in keys)
+                and (lock["pid"] is None or pid_alive(lock["pid"], lock["pid_ctime"]))):
+            raise BoardError(f"workspace lock held by turn {lock['turn_id']}; dispatch asynchronously without --wait",
+                             409, waiting_on=lock)
+
+
 def acquire_workspace_lock(hub_dir, session_id, turn_id, seat_id, cwd, dirs=(), pid=None, pid_ctime=None,
-                           *, conn=None):
+                           *, conn=None, waiting_caller=None):
     """Acquire every requested path together. A conflict returns the holder and records a waiter."""
     cwd = _realpath(cwd)
     paths = {ws_key(path): path for path in
@@ -112,6 +135,7 @@ def acquire_workspace_lock(hub_dir, session_id, turn_id, seat_id, cwd, dirs=(), 
         pid_ctime = process_create_time(pid)
     identity = (session_id, turn_id, seat_id)
     with store.write_transaction(hub_dir, conn=conn) as db:
+        guard_ancestor_locks(db, session_id, waiting_caller, paths.values())
         locks = store._select_all(db, "SELECT * FROM workspace_locks ORDER BY acquired_at, ws_key")
         owners, stale = {}, []
         blocker = None
@@ -269,7 +293,7 @@ def _absolute_paths(paths, cwd):
 
 
 def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_id=None, own=None, evidence=None,
-          adapter_wrote=False, exclusive_scope=False, watch=(), exact=(), force=False):
+          adapter_wrote=False, exclusive_scope=False, watch=(), exact=(), force=False, since_step=None):
     """Hash outside SQLite and publish changes only against the scanned manifest generation."""
     hub_dir = config.hub(hub_dir)
     directory = config.session_dir(hub_dir, session_id)
@@ -314,12 +338,13 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
     found.update(private_found)
     blocked.update(private_blocked)
     root_keys = [*(ws_key(r) for r in roots), *private]
-    versions, changes = {}, []
+    versions, changes, scanned = {}, [], {}
     for key, path in sorted(found.items()):
         snapshot = _file_snapshot(path, keep_bytes)
         if snapshot is None or ws_key(path) != key:
             continue
         info, digest, data = snapshot
+        scanned[key] = digest
         previous = old.get(key)
         changed = previous is None or digest != (previous["hash_digest"] or previous["sha"])
         stored = previous["sha"] if not changed else None
@@ -348,9 +373,9 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
             if missing_file:
                 changes.append((key, row["path"], "D", 0, None, None))
 
-    if not versions and not changes and not force:
-        return None
     evidence = evidence or {}
+    if not versions and not changes and not force and not (turn_id and seat_id and evidence):
+        return None
     groups = defaultdict(list)
     for key, path, change, size, sha, digest in sorted(changes):
         owner = next(((tid, seat) for base, (_, tid, seat) in private.items() if _under_key(key, base)), None)
@@ -374,6 +399,25 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
         current, current_head = _manifest(db, session_id)
         if current_head != head or _manifest_stamp(current) != _manifest_stamp(old):
             return {"stale": True, "steps": [], "files_changed": [], "candidate_files": [], "unknown_files": []}
+        if turn_id and seat_id and evidence:
+            changed_keys = {row[0] for row in changes}
+            for key, digest in evidence.items():
+                if (key in changed_keys or not any(_under_key(key, base) for base in owned_keys)
+                        or (digest is None and (key in found or key in old
+                            or any(_under_key(key, base) for base in blocked)))
+                        or (digest is not None and scanned.get(key) != digest)):
+                    continue
+                path = old[key]["path"] if key in old else key
+                collation = "COLLATE NOCASE" if os.name == "nt" else ""
+                previous = store._select_one(db, f"""
+                    SELECT f.* FROM step_files f WHERE f.session_id=? AND f.path=? {collation}
+                    AND f.step_n>? ORDER BY f.step_n DESC, f.id DESC LIMIT 1
+                    """, session_id, path, since_step if since_step is not None else 0)
+                if previous and previous["provenance"] == "unknown" and previous["sha"] == digest:
+                    groups["tool_verified", turn_id, seat_id, None].append({
+                        **{field: previous[field] for field in ("path", "change", "size", "sha", "stored")},
+                        "provenance": "tool_verified", "turn_id": turn_id, "seat_id": seat_id, "observed_turn": None,
+                    })
         for key, version in versions.items():
             if key in old and old[key]["path"] != version[0]:
                 db.execute("DELETE FROM file_manifest WHERE session_id=? AND path=?", (session_id, old[key]["path"]))
@@ -407,29 +451,44 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
 
 
 def project_candidate_patch(hub_dir, session_id, turn_id):
-    """Regenerate the observed candidate patch from recorded step files and their blobs."""
-    patch = config.turn_dir(hub_dir, session_id, turn_id) / "candidate.patch"
-    with store._projection_lock(patch.parent / ".candidate.lock"):
+    return _project_patch(hub_dir, session_id, turn_id, candidate=True)
+
+
+def project_verified_diff(hub_dir, session_id, turn_id):
+    return _project_patch(hub_dir, session_id, turn_id, candidate=False)
+
+
+def _project_patch(hub_dir, session_id, turn_id, *, candidate):
+    patch = config.turn_dir(hub_dir, session_id, turn_id) / ("candidate.patch" if candidate else "diff.patch")
+    with store._projection_lock(patch.with_suffix(".lock")):
         with store._read_snapshot(hub_dir) as db:
             files = store._select_all(db, """
                 SELECT f.*, (
                     SELECT CASE WHEN previous.stored THEN previous.sha END FROM step_files previous
                     WHERE previous.session_id=f.session_id AND previous.path=f.path AND previous.step_n<f.step_n
+                          AND previous.sha IS NOT f.sha
                     ORDER BY previous.step_n DESC LIMIT 1
                 ) AS before_sha
                 FROM step_files f JOIN steps s ON s.session_id=f.session_id AND s.n=f.step_n
-                WHERE s.session_id=? AND s.observed_turn=? AND s.provenance='observed_candidate'
+                WHERE s.session_id=? AND (
+                    (? AND s.observed_turn=? AND s.provenance='observed_candidate') OR
+                    (NOT ? AND s.turn_id=? AND s.provenance IN ('tool_verified','private_out')))
                 ORDER BY f.step_n, f.path
-                """, session_id, turn_id)
+                """, session_id, candidate, turn_id, candidate, turn_id)
             turn = store._select_one(db, "SELECT cwd FROM turns WHERE session_id=? AND id=?", session_id, turn_id)
             sess = store._select_one(db, "SELECT cwd FROM sessions WHERE id=?", session_id)
         cwd = (turn or {}).get("cwd") or (sess or {}).get("cwd")
         lines = []
+        if not files and not candidate:
+            lines.append("# No verified file changes.\n")
+            if config.native_path(patch.with_name("candidate.patch")).is_file():
+                lines.append("# See candidate.patch for observed changes.\n")
         for f in files:
             name = os.path.relpath(f["path"], cwd) if cwd and under(f["path"], cwd) else f["path"]
             name = name.replace(os.sep, "/")
             before = "/dev/null" if f["change"] == "A" else "a/" + name
             after = "/dev/null" if f["change"] == "D" else "b/" + name
+            lines.append(f"# {f['provenance']} (step {f['step_n']})\n")
             try:
                 a = "" if f["change"] == "A" else _read_patch_blob(hub_dir, session_id, f["before_sha"])
                 b = "" if f["change"] == "D" else _read_patch_blob(hub_dir, session_id,

@@ -104,7 +104,7 @@ class MarkerScanner:
                     return (act, ("\n".join([*source, line]), command, body)), None
                 if act == "" and command and command.split()[0] in commands and " --" in command:
                     return None, ("unlabeled", command)
-            elif self.info in self.acts or self.info == "":
+            elif self.info in self.acts or self.info in ("", "hb"):
                 self.source.append(line)
             return None, None
 
@@ -115,7 +115,7 @@ class MarkerScanner:
             info = info.lower()
             self.token, self.info = token, info if not nested else None
             self.fence_context = (depth, indent)
-            self.source = [line] if self.info in self.acts or self.info == "" else []
+            self.source = [line] if self.info in self.acts or self.info in ("", "hb") else []
             if not nested and info.split() and info.split()[0] in self.acts and info not in self.acts:
                 return None, ("malformed", line)
             return None, None
@@ -147,14 +147,22 @@ class MarkerScanner:
     def block(self, text, collect_acts=False):
         scanner = MarkerScanner({name: {"act": True} for name in self.acts})
         scanner.marker = self.marker
-        return scanner._scan(_NEWLINE.split(text or ""), collect_acts)[0]
+        found, _ = scanner._scan(_NEWLINE.split(text or ""), collect_acts)
+        if problem := scanner._unclosed():
+            found.append(("protocol_error", problem))
+        return found
+
+    def _unclosed(self):
+        if self.token and (self.info in self.acts or self.info == "hb"):
+            return {"reason": "unclosed", "source": "\n".join(self.source[:4])}
+        return None
 
     def problems(self, text, commands):
         scanner = MarkerScanner({name: {"act": True} for name in self.acts})
         scanner.marker = self.marker
         _, issues = scanner._scan(_NEWLINE.split(text or ""), False, commands)
-        if scanner.token and scanner.info in self.acts:
-            issues.append(("unclosed", "\n".join(scanner.source[:4])))
+        if problem := scanner._unclosed():
+            issues.append((problem["reason"], problem["source"]))
         return issues
 
     def _scan(self, lines, collect_acts, commands=()):
@@ -178,7 +186,11 @@ class MarkerScanner:
     def flush(self):
         parts = _NEWLINE.split(self.buf)
         self.buf = ""
-        return self._scan(parts, False)[0]
+        found, _ = self._scan(parts, False)
+        if problem := self._unclosed():
+            found.append(("protocol_error", problem))
+        self.reset()
+        return found
 
 
 def extract_markers(text, specs=None):

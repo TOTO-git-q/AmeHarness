@@ -75,8 +75,11 @@ def _kill_tree(pid, ctime):
         return False
     try:
         if os.name == "nt":
-            return subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
-                                  creationflags=_NO_WINDOW, timeout=10).returncode == 0
+            with suppress(OSError, subprocess.TimeoutExpired):
+                if subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                                  creationflags=_NO_WINDOW, timeout=10).returncode == 0:
+                    return True
+            return _kill_windows_tree(pid, ctime)
         group = os.getpgid(pid)
         if group == pid and group != os.getpgrp():
             os.killpg(group, signal.SIGKILL)
@@ -87,11 +90,72 @@ def _kill_tree(pid, ctime):
         return False
 
 
+def _kill_windows_tree(pid, ctime):
+    """Use a native process snapshot when taskkill cannot enumerate the tree."""
+    import ctypes
+    from ctypes import wintypes
+
+    class ProcessEntry(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD),
+                    ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                    ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+                    ("exe", wintypes.WCHAR * 260)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel.Process32FirstW.argtypes = kernel.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessEntry))
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE, *(ctypes.POINTER(wintypes.FILETIME),) * 4)
+    kernel.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    if not workspace.pid_alive(pid, ctime):
+        return False
+    snapshot = kernel.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    children = {}
+    if snapshot and snapshot != ctypes.c_void_p(-1).value:
+        try:
+            entry = ProcessEntry(size=ctypes.sizeof(ProcessEntry))
+            available = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
+            while available:
+                children.setdefault(entry.parent, []).append(entry.pid)
+                available = kernel.Process32NextW(snapshot, ctypes.byref(entry))
+        finally:
+            kernel.CloseHandle(snapshot)
+    tree = {pid: ctime}
+    pending = [pid]
+    while pending:
+        parent = pending.pop()
+        for child in children.get(parent, ()):
+            if child not in tree:
+                identity = workspace.process_create_time(child)
+                if identity not in (None, -1) and float(identity) >= float(tree[parent]):
+                    tree[child] = identity
+                    pending.append(child)
+
+    killed = False
+    for process, identity in reversed(tree.items()):
+        handle = kernel.OpenProcess(0x1001, False, process)  # PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
+        if handle:
+            try:
+                times = [wintypes.FILETIME() for _ in range(4)]
+                if kernel.GetProcessTimes(handle, *(ctypes.byref(stamp) for stamp in times)):
+                    created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+                    if float(created) == float(identity) and kernel.TerminateProcess(handle, 1):
+                        killed |= process == pid
+            finally:
+                kernel.CloseHandle(handle)
+    return killed
+
+
 def _add_live(db, sid, tid, seat_id, ev, text="", data=None):
+    stamp = now_iso()
+    data = {"last_event_at": stamp, "current_action": ev, **(data or {})}
     number = db.execute("SELECT COALESCE(MAX(i),0)+1 FROM turn_live_events WHERE session_id=? AND turn_id=?",
                         (sid, tid)).fetchone()[0]
     db.execute("INSERT INTO turn_live_events (session_id,turn_id,i,ts,seat_id,ev,text,data_json) VALUES (?,?,?,?,?,?,?,?)",
-               (sid, tid, number, now_iso(), seat_id, ev, str(text or ""), store.dumps(data or {})))
+               (sid, tid, number, stamp, seat_id, ev, str(text or ""), store.dumps(data)))
 
 
 def _sync_live(root, sid, tid):
@@ -120,14 +184,63 @@ def _live(root, sid, turn, ev, text="", data=None):
     _sync_live(root, sid, turn["id"])
 
 
+class _TurnActivity:
+    def __init__(self, publish, action="starting"):
+        self.publish = publish
+        self.lock = threading.Lock()
+        self.action = action
+        self.last_event = time.monotonic()
+        self.last_event_at = now_iso()
+        self.silence_warned = False
+        self.last_error = None
+        self.error_count = 0
+
+    def fields(self):
+        return {"last_event_at": self.last_event_at, "current_action": self.action}
+
+    def observe(self, ev, value, data, *, private=False):
+        with self.lock:
+            self.last_event = time.monotonic()
+            self.last_event_at = now_iso()
+            self.silence_warned = False
+            if ev in ("tool", "tool_end"):
+                self.action = str(data.get("tool") or ("tool" if private else value))[:200]
+            elif ev not in ("usage", "file", "handle"):
+                self.action = ev
+            if ev == "tool_end" or ev == "error" and data.get("tool"):
+                failed = (ev == "error" or data.get("is_error")
+                          or data.get("exit_code") not in (None, 0, "0"))
+                key = (data.get("tool"), value, data.get("exit_code"), data.get("error")) if failed else None
+                if key != self.last_error or key is None:
+                    self.last_error, self.error_count = key, 0
+                if key is not None:
+                    self.error_count += 1
+                    if self.error_count == 3:
+                        self.publish("stall_warning", "The same tool error occurred three times.",
+                                     {**self.fields(), "reason": "repeated_tool_error", "count": self.error_count,
+                                      "tool": data.get("tool")})
+            return self.fields()
+
+    def check_silence(self):
+        with self.lock:
+            silent = time.monotonic() - self.last_event
+            if silent > 90 and not self.silence_warned:
+                self.silence_warned = True
+                self.publish("stall_warning", "No turn activity for over 90 seconds.",
+                             {**self.fields(), "reason": "silence", "silence_sec": round(silent, 1)})
+
+
 def _stream(argv, cwd, env, stdin_bytes, td, timeout, on_line, on_start, live_in=None, *,
-            should_stop=lambda: False, launch_lock=None):
+            should_stop=lambda: False, launch_lock=None, on_idle=lambda: None):
     """Tee raw output while feeding stdin. Return (exit code, timed out, stopped)."""
     stdout_path = config.native_path(td / "events.jsonl")
     stderr_path = config.native_path(td / "stderr.log")
+    deadline = time.monotonic() + float(timeout) if timeout is not None else math.inf
     with launch_lock if launch_lock is not None else nullcontext():
         if should_stop():
             return None, False, True
+        if time.monotonic() >= deadline:
+            return None, True, False
         try:
             process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, creationflags=_NO_WINDOW,
@@ -180,7 +293,6 @@ def _stream(argv, cwd, env, stdin_bytes, td, timeout, on_line, on_start, live_in
         (feed,), (pump, process.stdout, stdout_path, on_line), (pump, process.stderr, stderr_path))]
     for thread in threads:
         thread.start()
-    deadline = time.monotonic() + float(timeout) if timeout is not None else math.inf
     stopped = timed_out = False
     try:
         while process.poll() is None:
@@ -190,6 +302,7 @@ def _stream(argv, cwd, env, stdin_bytes, td, timeout, on_line, on_start, live_in
                 if not _kill_tree(process.pid, identity):
                     process.kill()
                 break
+            on_idle()
             try:
                 process.wait(timeout=min(0.15, max(0.001, deadline - time.monotonic())))
             except subprocess.TimeoutExpired:
@@ -212,6 +325,11 @@ def _stream(argv, cwd, env, stdin_bytes, td, timeout, on_line, on_start, live_in
 
 
 def _extra_environment(root, sid, tid, seat, adapter, td):
+    """Workers can send HARNESS_BOARD_TOKEN as X-HB-Token at HARNESS_BOARD_URL.
+
+    HARNESS_BOARD_SESSION/SEAT/TURN identify the board context. The scoped
+    HARNESS_MCP_URL and HARNESS_MCP_TURN_TOKEN are available with MCP grants.
+    """
     remove = {key.upper() for key in adapter.get("clear_env") or []}
     overrides = {str(key): str(value) for key, value in (seat.get("env") or {}).items()}
     if os.name == "nt":
@@ -221,14 +339,24 @@ def _extra_environment(root, sid, tid, seat, adapter, td):
     if os.name == "nt":
         env = {key.upper(): value for key, value in env.items()}
     env.update(overrides)
-    private = {"HARNESS_MCP_TOKEN", "HARNESS_MCP_TURN_TOKEN", "HARNESS_MCP_URL", "HARNESS_BOARD_TOKEN"}
+    private = {"HARNESS_MCP_TOKEN", "HARNESS_MCP_TURN_TOKEN", "HARNESS_MCP_URL",
+               "HARNESS_BOARD_TOKEN", "HARNESS_BOARD_URL"}
     env = {key: value for key, value in env.items() if key.upper() not in private}
     scratch = td / "scratch" / "tmp"
     config.native_path(scratch).mkdir(parents=True, exist_ok=True)
     for key in ("TMP", "TEMP", "TMPDIR"):
         if key not in overrides:
             env[key] = str(scratch)
-    env.update(HARNESS_BOARD_SESSION=sid, HARNESS_BOARD_SEAT=seat["id"], HARNESS_BOARD_TURN=tid,
+    server = config.read_json(config.native_path(root / "server.json"), {}) or {}
+    port = server.get("port") if isinstance(server, dict) else None
+    if (type(port) is int and 0 < port < 65536
+            and (server.get("pid") is None or workspace.pid_alive(server["pid"], server.get("pid_ctime")))):
+        env["HARNESS_BOARD_URL"] = f"http://127.0.0.1:{port}"
+    board_token = ""
+    with suppress(OSError, UnicodeError):
+        board_token = config.native_path(root / ".hb_token").read_text(encoding="ascii").strip()
+    env.update(HARNESS_SESSION=sid, HARNESS_BOARD_TOKEN=board_token,
+               HARNESS_BOARD_SESSION=sid, HARNESS_BOARD_SEAT=seat["id"], HARNESS_BOARD_TURN=tid,
                HARNESS_BOARD_HUB=str(root), HARNESS_HUB_DIR=str(root), HARNESS_BOARD_OUT=str(td / "out"),
                HARNESS_BOARD_PY=sys.executable, HARNESS_BOARD_SCRIPT=str(config.ROOT / "board.py"),
                HARNESS_BOARD_CLI=f'"{sys.executable}" "{config.ROOT / "board.py"}"')
@@ -242,14 +370,9 @@ def _turn_mcp(root, sid, turn, seat, adapter, td, env):
     if not (preset.get("mcp_tools") if grants is None else grants):
         return []
     token = mcp_bridge.issue_turn_token(root, sid, seat["id"], turn["id"])
-    server = config.read_json(config.native_path(root / "server.json"), {}) or {}
-    port = server.get("port")
-    url = f"http://127.0.0.1:{port}/api/mcp/{token}" if type(port) is int and 0 < port < 65536 else ""
-    board_token = ""
-    with suppress(OSError):
-        board_token = config.native_path(root / ".hb_token").read_text(encoding="ascii").strip()
-    env.update(HARNESS_MCP_TOKEN=token, HARNESS_MCP_TURN_TOKEN=token, HARNESS_MCP_URL=url,
-               HARNESS_BOARD_TOKEN=board_token)
+    url = env.get("HARNESS_BOARD_URL")
+    env.update(HARNESS_MCP_TOKEN=token, HARNESS_MCP_TURN_TOKEN=token,
+               HARNESS_MCP_URL=f"{url}/api/mcp/{token}" if url else "")
     launch = ["-B", str(config.ROOT / "board.py"), "_mcp"]
     settings = adapter.get("mcp") or {}
     if not settings.get("args"):
@@ -399,7 +522,7 @@ def _lease_mode(turn, seat, ad):
     return "new", None
 
 
-def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stopped):
+def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stopped, deadline):
     tid = turn["id"]
     td = config.turn_dir(root, sid, tid)
     seat_id = seat["id"]
@@ -409,14 +532,17 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
         withheld = {item["seq"] for item in store.get_queue(root, sid, seat_id, conn=db)}
         rows = [row for row in store.get_log(root, sid, conn=db) if row["seq"] not in withheld]
         seats = [store.row_dict(row) for row in db.execute("SELECT * FROM seats WHERE session_id=? ORDER BY id", (sid,))]
+        handoff = prompt.project_handoff(db, sid, turn["project_id"]) if turn["project_id"] else None
     triggers = [turn["trigger_seq"], *(turn.get("drained") or [])]
     prompt_seat = {**seat, "cwd": cwd, "worktree_dir": None}
     text, cursor, notes, images = prompt.build_prompt(root, sid, prompt_seat, mode, rows=rows, seats=seats, receipt=rmode,
                                                      trigger_seqs=triggers, session=session, adapter=ad,
-                                                     meta_brief=turn.get("meta_brief"))
-    config.atomic_write(td / "prompt.md", text.encode("utf-8"))
+                                                     meta_brief=turn.get("meta_brief"), handoff=handoff)
     env = _extra_environment(root, sid, tid, seat, ad, td)
     mcp_args = _turn_mcp(root, sid, turn, seat, ad, td, env)
+    if env.get("HARNESS_MCP_URL"):
+        text += "\nBoard MCP HTTP fallback: send JSON-RPC to HARNESS_MCP_URL using the turn's MCP grants.\n"
+    config.atomic_write(td / "prompt.md", text.encode("utf-8"))
     access = adapters.seat_access(ad, seat.get("access"), legacy=True)
     dirs = list(dict.fromkeys([*scope[1:], str(td / "out"), str(td / "scratch" / "tmp")]))
     new_handle = str(uuid4()) if ad.get("handle") == "uuid" or (
@@ -439,11 +565,13 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
     finals, chunks, errors, evidence = [], [], [], {}
     usage = reported_handle = native = None
     wrote = terminal_error = lost = acted = False
+    activity = _TurnActivity(lambda ev, value, data: _live(root, sid, turn, ev, value, data))
 
     def consume(events):
         nonlocal usage, reported_handle, native, wrote, terminal_error, lost, acted
         for ev, value, data in events:
             data = data or {}
+            telemetry = activity.observe(ev, value, data, private=rmode == "json")
             if adapters.is_write_event((ev, value, data), ad):
                 wrote = True
             if ev == "handle":
@@ -484,9 +612,14 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
                 adapters.record_stream_quota(root, turn["harness"], (ev, value, data))
             acted |= ev in ("tool", "tool_end", "file", "final") or ev == "text" and not data.get("raw")
             if ev in ("text", "thinking", "tool", "tool_end", "file", "usage"):
-                if rmode != "json" or ev in ("file", "usage"):
+                if ev in ("tool", "tool_end"):
                     limit = int(config.dflt("turn", "live_tool_chars", 200, hub_dir=root) or 200)
-                    _live(root, sid, turn, ev, value[:limit] if ev in ("tool", "tool_end") else value, data)
+                    if rmode == "json":
+                        data = {key: data[key] for key in ("tool", "is_error", "exit_code") if key in data}
+                        value = ""
+                    _live(root, sid, turn, ev, value[:limit], {**data, **telemetry})
+                elif rmode != "json" or ev in ("file", "usage"):
+                    _live(root, sid, turn, ev, value, {**data, **telemetry})
         return None
 
     def on_line(line):
@@ -499,20 +632,19 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
         return consume(parser.feed_line(line))
 
     def on_start(process, identity):
+        telemetry = activity.observe("start", "", {})
         with store.write_transaction(root) as db:
             _turn_fields(db, sid, tid, status="running", harness_pid=process.pid, harness_ctime=identity)
-            _add_live(db, sid, tid, seat_id, "start", mode, {"pid": process.pid})
+            _add_live(db, sid, tid, seat_id, "start", mode, {"pid": process.pid, **telemetry})
             store._defer_projection(db, root, sid)
         _sync_live(root, sid, tid)
 
-    timeout = turn.get("timeout_sec")
-    if timeout is None:
-        timeout = seat.get("timeout_sec") or ad.get("timeout_sec") or config.dflt("turn", "timeout_sec", hub_dir=root)
     err_path = config.native_path(td / "stderr.log")
     err_offset = err_path.stat().st_size if err_path.exists() else 0
-    rc, timed_out, was_stopped = _stream(argv, cwd, env, adapters.stdin_payload(ad, text), td, timeout,
+    rc, timed_out, was_stopped = _stream(argv, cwd, env, adapters.stdin_payload(ad, text), td,
+                                         deadline - time.monotonic(),
                                          on_line, on_start, live_input, should_stop=stopped,
-                                         launch_lock=_launch_lock(root, sid))
+                                         launch_lock=_launch_lock(root, sid), on_idle=activity.check_silence)
     consume(parser.finish())
     raw = "\n\n".join(store.dumps(part) if isinstance(part, dict) else part
                       for part in finals if isinstance(part, dict) or isinstance(part, str) and part.strip())
@@ -547,13 +679,13 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
             "error": error, "lease": lease, "native": native, "lost": lost, "evidence": evidence, "wrote": wrote}
 
 
-def _probe(root, sid, turn, scope, exclusive, attempt=None):
+def _probe(root, sid, turn, scope, exclusive, attempt=None, *, since_step=None):
     attempt = attempt or {}
     for _ in range(3):
         result = workspace.probe(root, sid, cause="turn" if attempt else "baseline", turn_id=turn["id"] if attempt else None,
                                  seat_id=turn["seat_id"] if attempt else None, own=scope,
                                  evidence=attempt.get("evidence"), adapter_wrote=attempt.get("wrote", False),
-                                 exclusive_scope=exclusive)
+                                 exclusive_scope=exclusive, since_step=since_step)
         if not result or not result.get("stale"):
             return [step["n"] for step in (result or {}).get("steps", [])]
     raise BoardError("workspace manifest changed during probe", 409)
@@ -563,10 +695,11 @@ def _outcome(status, error):
     return {"status": status, "rc": None, "reply": "", "usage": None, "signals": [error], "error": error}
 
 
-def execute_turn(hub_dir, session_id, turn_id):
+def execute_turn(hub_dir, session_id, turn_id, *, synchronous=True):
     """Claim and run a Wave A admitted turn exactly once."""
     root, sid, tid = config.hub(hub_dir), session_id, turn_id
     td = config.turn_dir(root, sid, tid)
+    started = time.monotonic()
     pid = os.getpid()
     identity = workspace.process_create_time(pid)
     with _launch_lock(root, sid):
@@ -584,7 +717,7 @@ def execute_turn(hub_dir, session_id, turn_id):
     def stopped():
         return bool(store.get_turn(root, sid, tid)["stop_requested"])
 
-    scope, result = [], None
+    scope, result, deadlock = [], None, None
     try:
         if stopped():
             result = _outcome("stopped", "stopped")
@@ -592,6 +725,11 @@ def execute_turn(hub_dir, session_id, turn_id):
             result = _outcome("failed", "session or seat unavailable")
         else:
             adapter = adapters.get_adapter(turn["harness"], root)
+            timeout = turn["timeout_sec"]
+            if timeout is None:
+                timeout = seat.get("timeout_sec") or adapter.get("timeout_sec") or config.dflt(
+                    "turn", "timeout_sec", hub_dir=root)
+            deadline = started + float(timeout) if timeout is not None else math.inf
             cwd = worktrees.prepare(root, sid, seat, session["cwd"])
             scope = [cwd, *(os.path.join(cwd, path) for path in seat.get("add_dirs") or [])]
             mode = receipt.receipt_mode(session, seat, turn["allow_prose"], hub_dir=root)
@@ -601,28 +739,53 @@ def execute_turn(hub_dir, session_id, turn_id):
             config.native_path(td / "out").mkdir(parents=True, exist_ok=True)
             exclusive = bool(seat.get("worktree_enabled")) or adapters.needs_ws_lock(adapter, seat)
             if exclusive:
-                while not stopped():
-                    lock = workspace.acquire_workspace_lock(root, sid, tid, seat["id"], cwd, scope[1:], pid, identity)
-                    with store.write_transaction(root) as db:
-                        _turn_fields(db, sid, tid, status="starting" if lock["acquired"] else "waiting_workspace",
-                                     waiting_on_json=store.dumps(lock["waiting_on"]))
+                waiting_on = None
+                activity = _TurnActivity(lambda ev, value, data: _live(root, sid, turn, ev, value, data),
+                                         "waiting_workspace")
+                while not stopped() and time.monotonic() < deadline:
+                    lock = workspace.acquire_workspace_lock(root, sid, tid, seat["id"], cwd, scope[1:],
+                                                            pid, identity, waiting_caller=turn["parent_turn"]
+                                                            if synchronous else None)
                     if lock["acquired"]:
+                        if waiting_on is not None:
+                            with store.write_transaction(root) as db:
+                                _turn_fields(db, sid, tid, status="starting", waiting_on_json=None)
+                                store._defer_projection(db, root, sid)
                         break
-                    time.sleep(0.15)
+                    if lock["waiting_on"] != waiting_on:
+                        first_wait = waiting_on is None
+                        waiting_on = lock["waiting_on"]
+                        with store.write_transaction(root) as db:
+                            _turn_fields(db, sid, tid, status="waiting_workspace",
+                                         waiting_on_json=store.dumps(waiting_on))
+                            if first_wait:
+                                _add_live(db, sid, tid, seat["id"], "waiting_workspace",
+                                          data={"waiting_on": waiting_on, **activity.fields()})
+                            store._defer_projection(db, root, sid)
+                        if first_wait:
+                            _sync_live(root, sid, tid)
+                    activity.check_silence()
+                    time.sleep(min(0.15, max(0, deadline - time.monotonic())))
             if stopped():
                 result = _outcome("stopped", "stopped")
+            elif time.monotonic() >= deadline:
+                result = _outcome("timeout", "timeout")
             else:
                 _probe(root, sid, turn, scope, exclusive)
+                with closing(store.connect(root)) as db:
+                    baseline = db.execute("SELECT COALESCE(MAX(n),0) FROM steps WHERE session_id=?", (sid,)).fetchone()[0]
                 cli_mode, handle = _lease_mode(turn, seat, adapter)
-                result = _run_attempt(root, sid, turn, session, seat, adapter, scope, cli_mode, handle, stopped)
-                if result["lost"] and cli_mode != "new" and not stopped():
-                    result = _run_attempt(root, sid, turn, session, seat, adapter, scope, "new", None, stopped)
+                result = _run_attempt(root, sid, turn, session, seat, adapter, scope, cli_mode, handle, stopped, deadline)
+                if result["lost"] and cli_mode != "new" and not stopped() and time.monotonic() < deadline:
+                    result = _run_attempt(root, sid, turn, session, seat, adapter, scope, "new", None, stopped, deadline)
                     result["signals"].append("resume_lost")
-                steps = _probe(root, sid, turn, scope, exclusive, result)
+                steps = _probe(root, sid, turn, scope, exclusive, result, since_step=baseline)
                 result["steps"] = steps
     except Exception as error:
         details = str(error)
-        if turn.get("receipt_mode") == "json":
+        if isinstance(error, BoardError) and error.extra.get("waiting_on"):
+            deadlock = error
+        elif turn.get("receipt_mode") == "json":
             with config.native_path(td / "stderr.log").open("ab") as stream:
                 stream.write(f"[board] {type(error).__name__}: {details}\n".encode("utf-8", "replace"))
             details = "adapter failed"
@@ -630,7 +793,10 @@ def execute_turn(hub_dir, session_id, turn_id):
             result = _outcome("failed", details)
         else:
             result.update(status="failed", error=details)
-    return settle(root, sid, tid, result, roots=scope)
+    settled = settle(root, sid, tid, result, roots=scope)
+    if deadlock is not None:
+        raise deadlock
+    return settled
 
 
 def _freeze(root, sid, tid, outcome, roots):
@@ -668,9 +834,17 @@ def _freeze(root, sid, tid, outcome, roots):
                     "receipt": {"status": status, "reason": type(error).__name__, "files_changed": [],
                                 "candidate_files": []}}
     elif not outcome.get("orphan"):
+        try:
+            verified, candidates, unknown = receipt.turn_files(root, sid, tid, turn.get("cwd"))
+            data["artifacts"] = receipt.turn_artifacts(root, sid, tid, verified=verified,
+                                                      candidates=candidates, unknown=unknown)
+        except (OSError, ValueError) as error:
+            data["artifact_error"] = type(error).__name__
         specs = markers.marker_specs(session, include_acts=True, hub_dir=root)
         scanner = markers.MarkerScanner(specs)
         for name, body in scanner.block(text, collect_acts=True):
+            if name == "protocol_error":
+                continue  # Scanner diagnostics below carry the same source.
             if specs[name].get("act"):
                 acts.append(body)
             else:
@@ -702,8 +876,28 @@ def _freeze(root, sid, tid, outcome, roots):
         if current["frozen_outcome"] is None and current["status"] in INFLIGHT:
             if current["stop_requested"]:
                 plan.update(status="stopped", error="stopped")
+            _apply_verdict(plan)
             _turn_fields(db, sid, tid, status="settling", frozen_outcome_json=store.dumps(plan))
             store._defer_projection(db, root, sid)
+
+
+def _apply_verdict(plan):
+    data = plan["data"]
+    record = data.get("receipt")
+    claimed = data.get("claimed_receipt_status")
+    if "claimed_receipt_status" not in data and data.get("receipt_source"):
+        claimed = (record or {}).get("status")
+    effective = receipt.delivery_verdict(plan["status"], plan["rc"], (record or {}).get("status"),
+                                         no_reply="no_reply" in plan["signals"])
+    verdict = {"claimed_receipt_status": claimed, "process_exit_code": plan["rc"],
+               "effective_delivery_status": effective}
+    plan.update(verdict)
+    data.update(verdict)
+    if record is not None:
+        record.update(verdict)
+        if data.get("receipt_source"):
+            record["status"] = effective
+            plan["text"] = receipt.render_receipt(record)
 
 
 class _ActParser(argparse.ArgumentParser):
@@ -753,6 +947,7 @@ def _act_arguments(command, body, policy, sid):
         parser.add_argument("--json", dest="fields", type=json.loads)
         for key in ("harness", "label", "access", "preset", "model", "effort", "cwd", "scope", "receipt"):
             parser.add_argument("--" + key)
+        parser.add_argument("--worktree", action="store_true", default=None)
     if action == "wake":
         parser.add_argument("--in", dest="delay")
         parser.add_argument("--at")
@@ -768,38 +963,69 @@ def _act_arguments(command, body, policy, sid):
 
 
 def _act_seat(root, sid, action, fields, db, turn):
-    json_keys = {"mounts", "add_dirs", "mcp_tools", "capabilities", "env", "extra_args", "auto_policy"}
-    keys = {"harness", "label", "access", "preset", "model", "effort", "cwd", "scope", "receipt", "tool_json_only"}
+    from .facade import _SEAT_FIELDS, _SEAT_JSON, _seat_fields, _seat_settings, _set_extra
+
     seat_id = config.path_component(fields.pop("seat_id"))
+    if seat_id == HUMAN:
+        raise BoardError("the human identity is reserved", 403)
     source = fields.pop("source", None)
     extra = fields.pop("fields", None)
-    if extra is not None and (not isinstance(extra, dict) or extra.keys() - keys - json_keys):
+    if extra is not None and (not isinstance(extra, dict) or extra.keys() - _SEAT_FIELDS):
         raise BoardError("unsupported seat fields")
     requested = {**(extra or {}), **{key: value for key, value in fields.items() if value is not None}}
-    if "receipt" in requested:
-        requested["receipt_override"] = requested.pop("receipt")
-    if requested.get("cwd"):
-        requested["cwd"] = os.path.join(turn["cwd"], requested["cwd"])
+    for field in ("worktree", "worktree_enabled"):
+        if field in requested and type(requested[field]) is not bool:
+            raise BoardError(f"{field} must be a boolean")
     prior = _seat(db, sid, seat_id)
+    original = None
     if action == "fork":
         original = _seat(db, sid, source)
         if not original or prior:
             raise BoardError("fork needs an existing source and unused seat id", 409)
+        inherited = _seat_fields(original)
+        for field in ("label", "harness", "parent_seat"):
+            inherited.pop(field, None)
+        if requested.get("harness", original["harness"]) != original["harness"]:
+            for field in ("access", "preset", "model", "effort"):
+                inherited.pop(field, None)
         lease = original["lease"] or {}
-        requested = {**{key: original[key] for key in keys | json_keys | {"receipt_override"} if key in original},
-                     **requested, "forked_from": {"seat": source, "seq": lease.get("cursor"), "handle": lease.get("handle"),
-                                                  "harness": original["harness"]},
+        requested = {**inherited, **requested,
+                     "forked_from": {"seat": source, "seq": lease.get("cursor"), "handle": lease.get("handle"),
+                                     "harness": original["harness"]},
                      "parent_seat": source}
+    harness = requested.pop("harness", None) or (prior or original or turn)["harness"]
+    if requested.get("cwd"):
+        requested["cwd"] = os.path.join(turn["cwd"], requested["cwd"])
+    adapter = adapters.get_adapter(harness, root)
+    defaults = config.load_defaults(root)
+    requested = _seat_settings(requested, adapter, defaults, _session(db, sid), creating=prior is None)
     if prior:
-        if prior["running_turn"] and "harness" in requested:
+        if harness != prior["harness"]:
+            requested = {"harness": harness, "model": None, "effort": None, "lease": None,
+                         "forked_from": None, "access": adapters.seat_access(adapter), **requested}
+            if prior["lease"]:
+                requested["past_leases"] = [*(prior["past_leases"] or []),
+                                            {**prior["lease"], "reason": "harness changed", "ended": now_iso()}]
+        if prior["running_turn"] and any(key in requested and requested[key] != prior.get(key)
+                                         for key in ("harness", "access", "cwd", "worktree_enabled")):
             raise BoardError("seat is busy", 409)
-        columns = {key + "_json" if key in json_keys else key: store.dumps(value) if key in json_keys else value
-                   for key, value in requested.items()}
+        seat_columns = {row[1] for row in db.execute("PRAGMA table_info(seats)")}
+        columns = {key + "_json" if key in _SEAT_JSON else key: store.dumps(value) if key in _SEAT_JSON else value
+                   for key, value in requested.items() if key in seat_columns or key in _SEAT_JSON}
+        if "lease" in requested:
+            columns["lease_json"] = None
+        extra_fields = {key: value for key, value in requested.items()
+                        if key not in seat_columns and key not in _SEAT_JSON}
+        if extra_fields:
+            columns["extra_json"] = _set_extra(db, "seats", "session_id=? AND id=?", (sid, seat_id), extra_fields)
         if columns:
             sql = ", ".join(f"{key}=?" for key in columns)
             db.execute(f"UPDATE seats SET {sql} WHERE session_id=? AND id=?", (*columns.values(), sid, seat_id))
+            store._defer_projection(db, root, sid)
         return {"seat": seat_id}
-    harness = requested.pop("harness", None) or turn["harness"]
+    requested = {**_seat_fields(defaults.get("seat", {})), **requested}
+    requested.pop("worktree", None)
+    requested["label"] = requested.get("label") or seat_id
     store.add_seat(root, sid, seat_id, harness, conn=db, **requested)
     return {"seat": seat_id}
 
@@ -813,6 +1039,17 @@ def _act_wake(root, sid, fields, db, turn, key):
                                          (sid, fields["cancel"])).rowcount}
     now = time.time()
     delay, at = fields["delay"], fields["at"]
+    if not delay and not at:
+        from .facade import _wake_view
+
+        wakes = [_wake_view(row) for row in store._select_all(db, "SELECT * FROM wakes WHERE session_id=? "
+                 "AND status='pending' AND (? IS NULL OR seat_id=?) ORDER BY id", sid, fields["seat"], fields["seat"])]
+        text = "\n".join(f"#{wake['id']} {wake['seat']} at {wake['at']} — {wake['text'] or ''}" for wake in wakes)
+        sender = markers.act_policy(_session(db, sid), root).get("sender") or HUMAN
+        note = store.append_entry(root, sid, kind="note", from_seat=sender, to=[turn["seat_id"], HUMAN],
+                                  re=turn["reply_seq"], text=text or "No pending wakes.",
+                                  data={"turn": turn["id"], "wakes": wakes}, conn=db)
+        return {"wakes": wakes, "note": note["seq"]}
     if bool(delay) == bool(at):
         raise BoardError("wake needs either --in or --at")
     if delay:
@@ -836,6 +1073,28 @@ def _act_wake(root, sid, fields, db, turn, key):
     return {"wake": wake}
 
 
+def _guard_seat_wait(root, sid, db, caller, target):
+    seat = _seat(db, sid, target)
+    if seat is None:
+        return
+    ad = adapters.get_adapter(seat["harness"], root)
+    if seat.get("worktree_enabled") or adapters.needs_ws_lock(ad, seat):
+        if seat.get("worktree_enabled"):
+            cwd = str(worktrees._path(root, sid, target))
+        else:
+            cwd = seat.get("cwd") or _session(db, sid)["cwd"]
+        workspace.guard_ancestor_locks(db, sid, caller, [cwd, *(
+            os.path.join(cwd, path) for path in seat.get("add_dirs") or [])])
+
+
+def _act_run(root, sid, fields, db, turn, key):
+    if fields.get("wait"):
+        _guard_seat_wait(root, sid, db, turn["id"], fields["seat"])
+    return inbox.do_action(root, sid, "run", {**fields, "parent_turn": turn["id"], "hop": turn["hop"] + 1,
+                           "project_id": turn["project_id"], "attempt_id": turn["attempt_id"]},
+                           conn=db, delivery_id=key, sender=turn["seat_id"])
+
+
 def _apply_act(root, sid, turn, plan, command, body, db, key):
     action, fields = _act_arguments(command, body, plan["policy"], sid)
     if action in ("seat", "fork"):
@@ -843,8 +1102,7 @@ def _apply_act(root, sid, turn, plan, command, body, db, key):
     if action == "wake":
         return _act_wake(root, sid, fields, db, turn, key)
     if action == "run":
-        fields.update(parent_turn=turn["id"], hop=turn["hop"] + 1, project_id=turn["project_id"],
-                      attempt_id=turn["attempt_id"])
+        return _act_run(root, sid, fields, db, turn, key)
     return inbox.do_action(root, sid, "entry" if action == "post" else action, fields,
                            conn=db, delivery_id=key, sender=turn["seat_id"])
 
@@ -865,13 +1123,13 @@ def _reply_step(root, sid, turn, plan, db):
     if plan["orphan"]:
         return
     status = "stopped" if turn["stop_requested"] else plan["status"]
+    plan["status"] = status
+    _apply_verdict(plan)
     data = {"turn": turn["id"], "status": status, "signals": plan["signals"], "usage": plan["usage"],
             "exit_code": plan["rc"], **plan["data"]}
     if plan["error"]:
         data["error"] = plan["error"]
-    delivery = (data.get("receipt") or {}).get("status")
-    if delivery is None or status == "stopped":
-        delivery = "no_reply" if status == "done" and "no_reply" in plan["signals"] else status
+    delivery = plan["effective_delivery_status"]
     data["delivery_status"] = delivery
     entry = store.append_entry(root, sid, kind="msg", from_seat=turn["seat_id"], to=plan["to"],
                                re=turn["trigger_seq"], text=plan["text"], data=data, conn=db)
@@ -899,7 +1157,8 @@ def _acts_step(root, sid, turn, plan, db):
         message = template.format(source=source, error=error, status=status)
         return store.append_entry(root, sid, kind="msg", from_seat=policy.get("sender") or HUMAN,
                                   to=[turn["seat_id"], HUMAN], re=turn["reply_seq"], text=message,
-                                  data={"turn": turn["id"], "act_diagnostic": reason}, conn=db)["seq"]
+                                  data={"turn": turn["id"], "act_diagnostic": reason,
+                                        **({"protocol_error": reason} if reason == "unclosed" else {})}, conn=db)["seq"]
 
     def apply(index, source, command, body):
         current = store.get_turn(root, sid, turn["id"], conn=db)
@@ -914,9 +1173,14 @@ def _acts_step(root, sid, turn, plan, db):
         except (BoardError, TypeError, ValueError, OverflowError) as error:
             return {"note": note("failed", source, str(error))}
 
-    if actor:
-        for index, (reason, source) in enumerate(plan["problems"]):
-            _effect(db, sid, turn["id"], f"problem:{index}", "acts", lambda: note(reason, source))
+    for index, (reason, source) in enumerate(plan["problems"]):
+        if actor or reason == "unclosed":
+            def report():
+                if reason == "unclosed":
+                    _add_live(db, sid, turn["id"], turn["seat_id"], "protocol_error",
+                              "Unclosed board command fence.", {"reason": reason})
+                return note(reason, source)
+            _effect(db, sid, turn["id"], f"problem:{index}", "acts", report)
     for index, (source, command, body) in enumerate(plan["acts"]):
         _effect(db, sid, turn["id"], f"act:{index}", "acts", lambda: apply(index, source, command, body))
 
@@ -1015,9 +1279,23 @@ def _next_step(root, sid, turn, plan, db):
     tid, seat_id = turn["id"], turn["seat_id"]
     status = "stopped" if turn["stop_requested"] else plan["status"]
     signals = list(dict.fromkeys([*(turn["signals"] or []), *(["stopped"] if status == "stopped" else [])]))
-    delivery = "stopped" if status == "stopped" else turn["delivery_status"] or status
+    late_stop = status == "stopped" and plan["status"] != "stopped"
+    plan["status"] = status
+    if late_stop:
+        plan["error"] = "stopped"
+    _apply_verdict(plan)
+    delivery = plan["effective_delivery_status"]
+    if late_stop and turn["reply_seq"] is not None:
+        reply = _queue_entry(db, sid, turn["reply_seq"])
+        data = {**reply["data"], **plan["data"], "status": status, "error": "stopped",
+                "delivery_status": delivery, "signals": signals}
+        db.execute("UPDATE entries SET text=?,data_json=?,updated_at=? WHERE session_id=? AND seq=?",
+                   (plan["text"], store.dumps(data), now_iso(), sid, turn["reply_seq"]))
+        _extend_turn(db, sid, tid, reproject_reply=True)
     _turn_fields(db, sid, tid, status=status, error_text="stopped" if status == "stopped" else turn["error_text"],
-                 signals_json=store.dumps(signals), delivery_status=delivery)
+                 signals_json=store.dumps(signals), delivery_status=delivery, frozen_outcome_json=store.dumps(plan))
+    verdict = {key: plan[key] for key in ("claimed_receipt_status", "process_exit_code", "effective_delivery_status")}
+    _extend_turn(db, sid, tid, **verdict)
     released = db.execute("UPDATE seats SET running_turn=NULL WHERE session_id=? AND id=? AND running_turn=?",
                           (sid, seat_id, tid)).rowcount
     child = None
@@ -1036,7 +1314,7 @@ def _next_step(root, sid, turn, plan, db):
         if child is None:
             child = _promote(root, sid, seat_id, db)
     _add_live(db, sid, tid, seat_id, "end", status, {"status": status, "exit_code": plan["rc"],
-              "reply_seq": turn["reply_seq"], "delivery_status": delivery, "signals": signals,
+              "reply_seq": turn["reply_seq"], "delivery_status": delivery, "signals": signals, **verdict,
               **({"next_turn": child} if child else {})})
     return child
 
@@ -1046,9 +1324,16 @@ _STEPS = dict(zip(SETTLE_STEPS, (_reply_step, _marker_step, _acts_step, _requeue
 
 
 def _project_end(root, sid, tid):
+    if store.get_turn(root, sid, tid).get("reproject_reply"):
+        directory = config.session_dir(root, sid)
+        with store._projection_lock(directory / ".projection.lock"):
+            with store._read_snapshot(root) as db:
+                entries = store._select_all(db, "SELECT * FROM entries WHERE session_id=? ORDER BY seq", sid)
+            config.atomic_write(directory / "log.jsonl", "".join(
+                store.dumps(store._entry_view(entry, include_state=False)) + "\n" for entry in entries).encode("utf-8"))
     _sync_live(root, sid, tid)
     with store.write_transaction(root) as db:
-        _extend_turn(db, sid, tid, end_projected=True)
+        _extend_turn(db, sid, tid, end_projected=True, reproject_reply=None)
 
 
 def _notify_engine(root, sid, tid):
@@ -1240,6 +1525,7 @@ def stop_all(hub_dir, session_id, clear_queues=False):
 def recover(hub_dir, session_id):
     """Finish frozen settlements, reap orphan harnesses and start unlaunched admissions."""
     root, sid = config.hub(hub_dir), session_id
+    _guard_pending_cli_wait(root, sid)
     with closing(store.connect(root)) as db:
         ids = [row[0] for row in db.execute(
             f"SELECT id FROM turns WHERE session_id=? AND (status IN ({INFLIGHT_SQL}) OR "
@@ -1272,6 +1558,42 @@ def recover(hub_dir, session_id):
     return recovered
 
 
+def _guard_pending_cli_wait(root, sid):
+    # The CLI's busy-seat --wait path calls recover while waiting for admission.
+    caller = os.environ.get("HARNESS_BOARD_TURN")
+    if not caller or os.environ.get("HARNESS_BOARD_SESSION") != sid or "--wait" not in sys.argv[1:]:
+        return
+    blocked = None
+    with store.write_transaction(root) as db:
+        deliveries = store._select_all(db, """
+            SELECT d.delivery_id, d.result_json, d.target_queue_id, t.id AS active_turn
+            FROM deliveries d LEFT JOIN turns t ON d.session_id=t.session_id AND d.target_turn_id=t.id
+            WHERE d.session_id=? AND d.delivery_id LIKE 'cli:%'
+              AND (d.status='queued' OR t.status='waiting_workspace')
+            """, sid)
+        for delivery in deliveries:
+            result = delivery["result"]
+            item = result.get("queued_item") or result.get("turn") or {}
+            if item.get("parent_turn") != caller:
+                continue
+            try:
+                _guard_seat_wait(root, sid, db, caller, item["seat_id"])
+            except BoardError as error:
+                if not error.extra.get("waiting_on"):
+                    raise
+                blocked = error
+                if queue_id := delivery["target_queue_id"]:
+                    db.execute("DELETE FROM turn_queue WHERE session_id=? AND id=?", (sid, queue_id))
+                    db.execute("UPDATE deliveries SET status='cancelled',target_queue_id=NULL "
+                               "WHERE session_id=? AND delivery_id=?", (sid, delivery["delivery_id"]))
+                    _update_entry_delivery(db, sid, item["seq"], "cancelled")
+                    store._defer_projection(db, root, sid)
+                elif tid := delivery["active_turn"]:
+                    request_stop(root, sid, turn_id=tid, conn=db)
+    if blocked is not None:
+        raise blocked
+
+
 if __name__ == "__main__":
-    execute_turn(*sys.argv[1:])
+    execute_turn(*sys.argv[1:], synchronous=False)
 
