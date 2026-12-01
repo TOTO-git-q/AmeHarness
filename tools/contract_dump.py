@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import board  # noqa: E402
+from harness.contracts import TRANSITIONS  # noqa: E402
 
 
 def cli_lines():
@@ -44,18 +45,23 @@ def kit_lines():
 
 
 def render():
-    sources = '\n'.join(p.read_text(encoding='utf-8') for p in [ROOT / 'board.py', *sorted((ROOT / 'harness').glob('*.py'))])
+    kernel = '\n'.join(p.read_text(encoding='utf-8') for p in sorted((ROOT / 'harness').rglob('*.py')))
+    sources = (ROOT / 'board.py').read_text(encoding='utf-8') + '\n' + kernel
     server = (ROOT / 'hub_server.py').read_text(encoding='utf-8')
     drivers = [path.read_text(encoding='utf-8') for path in (ROOT / 'drivers').glob('*.py')]
     http = re.findall(r'''['"](/api/[^'"\s]*)['"]''', server)
     http += re.findall(r'''r['"]\^?(/api/[^'"]*)['"]''', server)
+    kinds = re.findall(r'''(?:\bappend_entry\(\s*(?:[^,\n]+,\s*){2}|\bcall\.append\(\s*)
+                           kind\s*=\s*['"]([a-z][a-z0-9_]*)['"]''', kernel, re.VERBOSE)
+    session_files = re.findall(r'''/\s*f?['"]([\w.{}-]+\.(?:json|jsonl|md|patch|log|txt|lock))['"]''', kernel)
+    session_files += re.findall(r'''['"]turns/\{[^}]+\}/([\w.-]+)['"]''', kernel)
     sections = (
         ('CLI', cli_lines()),
         ('HTTP', http),
         ('ENV', re.findall(r'HARNESS_[A-Z_]+', '\n'.join([sources, server, *drivers]))),
         ('KIT', kit_lines()),
-        ('ENTRY KINDS', re.findall(r"'kind':\s*'([a-z_]+)'", sources)),
-        ('SESSION FILES', re.findall(r"/ '([\w.-]+\.(?:json|jsonl|md|patch|log|txt|lock))'", sources)),
+        ('ENTRY KINDS', [*TRANSITIONS, *kinds]),
+        ('SESSION FILES', session_files),
     )
     return '\n\n'.join('\n'.join([f'## {title}', '', *(f'- {line}' for line in sorted(set(lines)))])
                        for title, lines in sections) + '\n'

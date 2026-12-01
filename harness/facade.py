@@ -49,11 +49,23 @@ def _disk_stats(path):
 
 
 def _hub_location():
+    pointer = os.environ.get("HARNESS_HUB_POINTER")
+    if pointer:
+        return Path(pointer)
+    if os.name == "nt" and os.environ.get("APPDATA"):
+        shared = Path(os.environ["APPDATA"]) / "HarnessBoard" / "hub.json"
+        if shared.is_file():
+            return shared
     return Path(os.environ.get("HARNESS_HUB_LOCATION") or ROOT / "hub_location.json")
 
 
 def hub_info():
-    configured = (read_json(_hub_location(), {}) or {}).get("hub_dir")
+    try:
+        saved = read_json(_hub_location())
+    except (OSError, ValueError):
+        saved = None
+    configured = (saved.get("hub_dir") or saved.get("hubDir")) if isinstance(saved, dict) else saved
+    configured = configured if isinstance(configured, str) else None
     locked = bool(os.environ.get("HARNESS_HUB_DIR"))
     usable = bool(configured and Path(Path(configured).absolute().anchor).exists())
     drives = []
@@ -66,14 +78,34 @@ def hub_info():
             **_disk_stats(hub()), "drives": drives}
 
 
-def set_hub_dir(path, migrate=False):
+def hub_set(path, migrate=False):
     if os.environ.get("HARNESS_HUB_DIR"):
         raise BoardError("HARNESS_HUB_DIR env is set (demo/test mode)", 409)
     if not isinstance(path, str) or not path.strip():
         raise BoardError("hub_dir is required")
     with HUB_GATE:
         old, dst = hub(), Path(os.path.expandvars(path.strip())).expanduser().resolve()
-        busy = _rows(f"SELECT session_id,id FROM turns WHERE status IN ({INFLIGHT_SQL})", *INFLIGHT)
+        busy = _rows(f"SELECT session_id,seat_id,id FROM turns WHERE status IN ({INFLIGHT_SQL})", *INFLIGHT)
+        if migrate and path_key(old) != path_key(dst):
+            seats = _rows("SELECT seats.*,sessions.cwd AS session_cwd FROM seats JOIN sessions "
+                          "ON sessions.id=seats.session_id WHERE worktree_dir IS NOT NULL")
+            active_seats = {(row["session_id"], row["seat_id"]) for row in busy}
+            blocked = []
+            for seat in seats:
+                if seat["running_turn"] or (seat["session_id"], seat["id"]) in active_seats:
+                    blocked.append(seat["worktree_dir"])
+                    continue
+                try:
+                    status = worktrees.status(old, seat, cwd=seat["session_cwd"])
+                except BoardError:
+                    blocked.append(seat["worktree_dir"])
+                else:
+                    if (status["dirty"] or status["ahead"]) and not status["merged"]:
+                        blocked.append(seat["worktree_dir"])
+            if blocked:
+                paths = sorted(set(blocked))
+                raise BoardError("resolve active or unmerged worktrees before migrating: " + ", ".join(paths),
+                                 409, worktrees=paths)
         if busy:
             raise BoardError("stop running turns before switching hub directory", 409, running=busy)
         migrated = []
@@ -98,6 +130,9 @@ def set_hub_dir(path, migrate=False):
         write_json_atomic(_hub_location(), {"hub_dir": dst.as_posix(), "updated": now_iso()})
         with hub_pinned(dst):
             return {**hub_info(), "previous": old.as_posix(), "migrated": migrated}
+
+
+set_hub_dir = hub_set
 
 
 def _relocate_paths(old, dst, sessions):
@@ -130,7 +165,8 @@ def _relocate_paths(old, dst, sessions):
                     if updated != value:
                         changes[column] = store.dumps(updated) if decoded else updated
                 _update(db, table, changes, "rowid=?", row[0])
-        db.execute("UPDATE seats SET worktree_dir=NULL,worktree_branch=NULL,worktree_base=NULL")
+        db.execute("UPDATE seats SET worktree_dir=NULL,worktree_branch=NULL,worktree_base=NULL,"
+                   "extra_json=json_remove(COALESCE(extra_json,'{}'),'$.last_merged_tree','$.worktree_repo')")
     for sid in sessions:
         config.native_path(config.session_dir(dst, sid) / "log.jsonl").unlink(missing_ok=True)
         store.project_state_snapshot(dst, sid)
@@ -170,8 +206,11 @@ def _session(db, sid, *, active=False):
 
 
 def _session_view(row):
+    auto = row["auto_cfg"] or {}
     return {**row, "lead": row["lead_seat"], "created": row["created_at"], "updated": row["updated_at"],
-            "auto": row["auto_cfg"], "probe": row["probe_cfg"], "prompt": row["prompt_cfg"]}
+            "auto": row["auto_cfg"], "probe": row["probe_cfg"], "prompt": row["prompt_cfg"],
+            "confirm_dispatch": bool(auto.get("confirm_dispatch")), "relay": auto.get("relay", True),
+            "archived": row["status"] == "archived"}
 
 
 def sdir(sid):
@@ -185,7 +224,7 @@ def load_session(sid):
         return {**_session_view(_session(db, sid)), "wakes": list_wakes(sid, conn=db)}
 
 
-def create_session(title="", cwd=None, roots=None, sid=None, background=False, inline="sync"):
+def create_session(title="", cwd=None, roots=None, sid=None, background=False, inline="sync", *, populate=None):
     root = hub()
     sid = config.path_component(sid or f"s-{uuid4().hex[:16]}")
     cwd = Path(cwd or os.getcwd()).resolve()
@@ -199,6 +238,9 @@ def create_session(title="", cwd=None, roots=None, sid=None, background=False, i
     for name in ("turns", "blobs", "inbox"):
         config.native_path(directory / name).mkdir(parents=True, exist_ok=True)
     config.native_path(directory / "log.jsonl").touch(exist_ok=True)
+
+    if populate is not None:
+        populate(cwd)
 
     def baseline():
         with hub_pinned(root):
@@ -252,10 +294,16 @@ def patch_session(sid, patch):
     with store.write_transaction(hub()) as db:
         row = _session(db, sid, active=True)
         values, extra = {}, {}
+        if "relay" in patch:
+            patch = {**patch, "auto": {**(patch.get("auto_cfg") or {}), **(patch.get("auto") or {}),
+                                      "relay": patch["relay"]}}
+            patch.pop("auto_cfg", None)
         aliases = {"lead": "lead_seat", "auto": "auto_cfg", "probe": "probe_cfg", "prompt": "prompt_cfg"}
         for key, value in patch.items():
             field = aliases.get(key, key)
             if field in ("title", "cwd", "lead_seat"):
+                if field == "lead_seat" and value is not None:
+                    _seat(db, sid, value)
                 values[field] = str(Path(value).resolve()) if field == "cwd" and value else value
             elif field in ("roots", "trust", "probe_cfg", "prompt_cfg", "auto_cfg", "markers", "targets"):
                 if field == "roots" and value is not None:
@@ -313,7 +361,7 @@ def delete_session(sid, confirm):
     tombstone = {"id": sid, "title": archived["title"], "cwd": archived["cwd"], "created": archived["created"],
                  "deleted": now_iso(), "seats": []}
     for seat in seats:
-        worktrees.remove(hub(), sid, seat)
+        worktrees.remove(hub(), sid, seat, cwd=archived["cwd"], force=True)
         leases = [seat["lease"] or {}, *(seat["past_leases"] or [])]
         tombstone["seats"].append({"id": seat["id"], "harness": seat["harness"],
                                   "handles": [lease["handle"] for lease in leases if lease.get("handle")]})
@@ -374,11 +422,13 @@ def _seat_fields(fields):
 
 def _seat_settings(fields, ad, defaults, session, *, creating=False):
     if fields.get("preset"):
-        preset = (ad.get("seat_presets") or {}).get(fields["preset"])
-        if preset is None:
-            preset = (defaults.get("seat_presets") or {}).get(fields["preset"])
-        if preset is None:
+        name = fields["preset"]
+        shared = (defaults.get("seat_presets") or {}).get(name)
+        specific = (ad.get("seat_presets") or {}).get(name)
+        if shared is None and specific is None:
             raise BoardError(f"unknown seat preset {fields['preset']!r}")
+        preset = {**(shared or {}), **(specific or {})}
+        preset.pop("harness", None)
         fields = {**_seat_fields(preset), **fields}
     if creating or "access" in fields:
         fields["access"] = adapters.seat_access(ad, fields.get("access"))
@@ -390,6 +440,9 @@ def _seat_settings(fields, ad, defaults, session, *, creating=False):
     for field in ("model", "effort"):
         if fields.get(field) == "":
             fields[field] = None
+    default_effort = (ad.get("model_effort_defaults") or {}).get(fields.get("model"))
+    if default_effort is not None and fields.get("effort") is None:
+        fields["effort"] = default_effort
     return fields
 
 
@@ -400,11 +453,12 @@ def _add_seat(db, sid, body, *, source=None):
         raise BoardError(f"bad seat id {seat!r}")
     if db.execute("SELECT 1 FROM seats WHERE session_id=? AND id=?", (sid, seat)).fetchone():
         raise BoardError(f"seat {seat} exists", 409)
-    name = body.get("harness") or (source or {}).get("harness")
+    defaults = config.load_defaults(hub())
+    preset = (defaults.get("seat_presets") or {}).get(body.get("preset")) or {}
+    name = body.get("harness") or (source or {}).get("harness") or preset.get("harness")
     if not name:
         raise BoardError("seat needs a harness")
     ad = adapters.get_adapter(name, hub())
-    defaults = config.load_defaults(hub())
     fields = _seat_fields(body)
     if source:
         inherited = _seat_fields(source)
@@ -487,24 +541,22 @@ def clear_queue(sid, seat):
     return {"seat": seat, "cleared": [row["seq"] for row in rows]}
 
 
-def delete_seat(sid, seat, force=True):
-    if not force:
-        status = worktree_status(sid, seat)
-        if (status["dirty"] or status["ahead"]) and not status["merged"]:
-            raise BoardError("worktree has unmerged changes", 409, dirty=status["dirty"], ahead=status["ahead"])
+def delete_seat(sid, seat, force=False):
     with store.write_transaction(hub()) as db:
         sess = _session(db, sid, active=True)
         row = _seat(db, sid, seat)
         if row["running_turn"]:
             raise BoardError("seat is busy", 409)
+        removed = worktrees.remove(hub(), sid, row, cwd=sess["cwd"], force=force)
         _clear_queue(db, sid, seat)
         db.execute("DELETE FROM seats WHERE session_id=? AND id=?", (sid, seat))
         db.execute("UPDATE wakes SET status='cancelled' WHERE session_id=? AND seat_id=? AND status='pending'", (sid, seat))
         if seat == sess["lead_seat"]:
             next_seat = db.execute(
                 "SELECT id FROM seats WHERE session_id=? ORDER BY created_at,id LIMIT 1", (sid,)).fetchone()
-            db.execute("UPDATE sessions SET lead_seat=? WHERE id=?", (next_seat[0] if next_seat else None, sid))
-    return {"deleted": seat, "worktree_removed": worktrees.remove(hub(), sid, row)}
+            db.execute("UPDATE sessions SET lead_seat=?,updated_at=? WHERE id=?",
+                       (next_seat[0] if next_seat else None, now_iso(), sid))
+    return {"deleted": seat, "worktree_removed": removed}
 
 
 def worktree_status(sid, seat):
@@ -537,6 +589,8 @@ def get_state(sid):
         value["session"]["wakes"] = list_wakes(sid, conn=db)
     definitions = adapters.load_adapters(hub())
     value["seats"] = [_seat_view(seat, definitions) for seat in value["seats"]]
+    value["transitions"]["propose"] = {"accept": {"from": ["open"], "to": "done"},
+                                       "dismiss": {"from": ["open"], "to": "dismissed"}}
     value["lenses_rev"] = lenses_scan(sid)[0]
     return value
 
@@ -609,6 +663,10 @@ def say(sid, body):
 
 
 def mark(sid, body):
+    if body.get("op") == "accept":
+        rows = _rows("SELECT kind,data_json FROM entries WHERE session_id=? AND seq=?", sid, body.get("re"))
+        if rows and rows[0]["kind"] != "pin" and isinstance((rows[0]["data"] or {}).get("propose"), dict):
+            body = {**body, "op": "done"}
     result = _action(sid, "mark", body)
     if "turn" in result:
         result["turn"] = _admission_view(result["turn"])
@@ -680,7 +738,16 @@ def wait_for_delivery(sid, seat, result):
 
 
 def turn_delivery_status(turn):
-    return turn.get("delivery_status") or turn["status"]
+    return turn.get("effective_delivery_status") or turn.get("delivery_status") or turn["status"]
+
+
+def delivery_verdict(turn):
+    frozen = turn.get("frozen_outcome") or {}
+    return {
+        "process_exit_code": turn.get("process_exit_code", frozen.get("process_exit_code", turn.get("exit_code"))),
+        "claimed_receipt_status": turn.get("claimed_receipt_status", frozen.get("claimed_receipt_status")),
+        "effective_delivery_status": turn_delivery_status(turn) if "status" in turn else None,
+    }
 
 
 def preview(sid, seat_id, text=None, fresh=False):
@@ -827,10 +894,10 @@ def fire_due_wakes(sid, now=None):
 
 
 def quotas(refresh=False, *, collect=False):
-    if refresh or collect:
+    if collect and not refresh:
         if "agy" in adapters.load_adapters(hub()):
-            adapters.collect_agy_quota(hub(), refresh=refresh)
-    return adapters.get_quotas(hub())
+            adapters.collect_agy_quota(hub())
+    return adapters.quota_snapshot(hub(), refresh=refresh)
 
 
 def list_projects(sid):
@@ -843,6 +910,25 @@ def project_action(sid, action, pid=None, body=None):
         if "id" in body:
             body.setdefault("project_id", body.pop("id"))
         return engine.create_project(hub(), sid, **body)
+    if action == "event":
+        result = engine.emit_external_event(hub(), sid, project_id=pid, **body)
+        for admission in result["fired"]:
+            runner.spawn_admitted(hub(), sid, admission)
+        return result
+    if action == "cancel-continuation":
+        cid = body["continuation_id"]
+        if pid is None:
+            rows = _rows("SELECT project_id FROM continuations WHERE session_id=? AND id=?", sid, cid)
+            if not rows:
+                raise BoardError("continuation not found", 404)
+            pid = rows[0]["project_id"]
+        return engine.cancel_continuation(hub(), pid, cid, session_id=sid, actor=_caller(sid))
+    if action == "gate-run":
+        if not body.get("cwd"):
+            body["cwd"] = load_session(sid)["cwd"]
+        return engine.run_project_gate(hub(), sid, pid, **body)
+    if action == "close":
+        return engine.close_project(hub(), sid, pid, **body)
     methods = {"show": engine.get_project, "pause": engine.pause_project, "resume": engine.resume_project,
                "checkpoint": engine.record_checkpoint, "gate": engine.record_gate_evidence,
                "continuations": engine.list_continuations}
@@ -868,8 +954,16 @@ def heartbeat_status(sid):
     return {"heartbeat": rows[0] if rows else None}
 
 
-def heartbeat_once(sid):
-    result = engine.run_heartbeat_once(hub(), sid)
+def health_hooks(sid, body=None):
+    sdir(sid)
+    if body is not None:
+        return {"hooks": engine.set_health_hooks(hub(), body.get("hooks"), actor=_caller(sid))}
+    path, _ = engine._hook_paths(hub())
+    return {"hooks": engine._read_hooks(path), "observation": engine._health_tick(hub())}
+
+
+def heartbeat_once(sid, now=None):
+    result = engine.run_heartbeat_once(hub(), sid, now=now)
     for wake in result["wakes"]:
         runner.spawn_admitted(hub(), sid, wake)
     return result
@@ -887,9 +981,20 @@ def subtask_action(sid, action, body):
     sdir(sid)
     methods = {"register": ("subtask", browser.register_subtask), "event": ("event", browser.ingest_subtask_event),
                "replay": ("events", browser.replay_subtask_events), "list": ("subtasks", browser.list_subtasks),
-               "import": ("imported", browser.import_parent_summary)}
+               "import": ("imported", browser.import_parent_summary),
+               "conflicts": ("conflicts", browser.list_subtask_conflicts)}
     field, method = methods[action]
     body = dict(body)
     if action == "event":
         body.setdefault("attempt", 1)
     return {field: method(hub(), sid, **body)}
+
+
+def bind_browser(*, instance_id, session_id, seat_id, target_id, url, conversation_id=None):
+    from . import browser
+
+    with store._read_snapshot(hub()) as db:
+        _session(db, session_id, active=True)
+        _seat(db, session_id, seat_id)
+    return browser.bind_target(hub(), instance_id=instance_id, session_id=session_id, seat_id=seat_id,
+                               target_id=target_id, url=url, conversation_id=conversation_id)

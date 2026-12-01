@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 
@@ -52,6 +53,8 @@ def bundle_python(source: Path, runtime: Path, abi: str) -> None:
 
 def smoke_check(app: Path, runtime: Path) -> None:
     env = {**os.environ, 'PATH': str(runtime)}
+    for key in ('HARNESS_HUB_DIR', 'HARNESS_HUB_LOCATION', 'HARNESS_HUB_POINTER'):
+        env.pop(key, None)
     python = runtime / 'python.exe'
 
     def run(*args: str) -> str:
@@ -65,7 +68,32 @@ def smoke_check(app: Path, runtime: Path) -> None:
         if output != 'ok':
             raise SystemExit(f'Unexpected bundled Python smoke output: {output!r}')
         print(output, flush=True)
-        run('board.py', '--help')
+        run('-B', 'board.py', '--help')
+        with tempfile.TemporaryDirectory(prefix='hb-pointer-smoke-') as scratch:
+            scratch = Path(scratch).resolve()
+            env['APPDATA'] = str(scratch / 'appdata')
+            shared = Path(env['APPDATA']) / 'HarnessBoard' / 'hub.json'
+            shared.parent.mkdir(parents=True)
+            location = scratch / 'location.json'
+            env['HARNESS_HUB_LOCATION'] = str(location)
+            location.write_text(json.dumps({'hub_dir': str(scratch / 'fallback')}), encoding='utf-8')
+
+            def verify(expected):
+                result = json.loads(run('-B', 'board.py', 'hub'))
+                if Path(result['hub']) != expected:
+                    raise SystemExit(f'Bundled CLI selected {result["hub"]!r}, expected {str(expected)!r}')
+
+            first, second = scratch / 'first-hub', scratch / 'second-hub'
+            shared.write_text(json.dumps({'hubDir': str(first)}), encoding='utf-8')
+            verify(first)
+            run('-B', 'board.py', 'hub', '--set', str(second))
+            verify(second)
+            if Path(json.loads(shared.read_text(encoding='utf-8'))['hub_dir']) != second:
+                raise SystemExit('Bundled CLI did not update the shared AppData hub pointer')
+            override = scratch / 'pointer.json'
+            override.write_text(json.dumps({'hub_dir': str(first)}), encoding='utf-8')
+            env['HARNESS_HUB_POINTER'] = str(override)
+            verify(first)
     finally:
         cache = app / '__pycache__'
         if cache.is_dir():

@@ -52,7 +52,7 @@
   "seat": {"access": "write", "scope": "addressed", "worktree": false,
            "lease_policy": {"rotate_on_compact": true, "max_ctx_ratio": 0.6}},
   "lead_mounts": ["kit/lead.md", "kit/harnesses.md"],
-  "lead_seat": {"id": "lead", "preset": "lead", "label": "Lead", "scope": "all", "lease_policy": {"rotate_on_compact": true},
+  "lead_seat": {"id": "lead", "preset": "lead", "label": "Lead", "scope": "all", "lease_policy": {"rotate_on_compact": true, "max_ctx_ratio": 0.6},
                 "access_prefer": ["coord", "read"], "effort_prefer": []},
   "seat_presets": {
     "_doc": "Named seat templates. Creating or patching a seat with a preset copies its atomic fields into seats.json. Explicit seat fields take precedence, and auto_policy overrides individual keys. Seats with no preset keep the regular defaults.",
@@ -64,11 +64,31 @@
       "auto_policy": {"meta": false, "no_relay": false, "no_trigger_meta": false, "hidden_when_ok": false}
     },
     "worker": {
+      "harness": "codex",
       "access": "write",
       "receipt": "json",
       "capabilities": [],
       "mcp_tools": [],
       "auto_policy": {"meta": false, "no_relay": false, "no_trigger_meta": false, "hidden_when_ok": false}
+    },
+    "ui-worker": {
+      "harness": "claude",
+      "access": "write",
+      "receipt": "json",
+      "capabilities": [],
+      "mcp_tools": []
+    },
+    "auditor": {
+      "harness": "codex",
+      "access": "read",
+      "receipt": "json",
+      "mcp_tools": ["read_pins", "read_entries", "read_metrics"]
+    },
+    "measure": {
+      "harness": "codex",
+      "access": "read",
+      "receipt": "json",
+      "mcp_tools": ["read_pins", "read_entries"]
     },
     "analyst": {
       "access": "read",
@@ -179,13 +199,19 @@
         "open": "待办",
         "done": "已办",
         "dismissed": "已撤"
+      },
+      "ops": {
+        "accept": {"label": "标为已办", "icon": "check", "on": ["open"]},
+        "dismiss": {"label": "撤掉", "icon": "veto", "on": ["open"]}
       }
     }
   },
   "receipt": {
     "_doc": "Tool receipts (ARCHITECTURE 8.20). Non-lead seats on these harnesses default to JSON receipts. Explicit receipt overrides tool_json_only, which overrides that default. json requires a receipt, prose and advisory allow untrusted text, and null uses ordinary output with a preset or in place of the boolean alias. Legacy null values inherit the harness default. hb run --allow-prose lets one JSON turn use untrusted prose. schema is also handed to CLIs via {receipt_schema}; the kernel applies limits after validation. prompt closes the receipt turn's prompt. raw_file keeps the reply in the turn folder. traceback_lines caps the stderr traceback for a failed turn without a receipt. fact_lines filters raw output without a valid receipt. words configures invalid and refused messages.",
     "harnesses": [
-      "codex"
+      "codex",
+      "claude",
+      "agy"
     ],
     "schema": "receipt.schema.json",
     "prompt": "prompt.receipt.md",

@@ -366,7 +366,8 @@ class Handler(BaseHTTPRequestHandler):
                 (rest == '/queue' and method == 'DELETE')):
             seat = config.path_component(q.get('seat') or self._body().get('seat'))
             rest = f'/seats/{seat}{rest}'
-        if rest.split('/')[1] in ('projects', 'heartbeat', 'meta', 'approvals', 'subtasks'):
+        if rest == '/events/external' or rest.split('/')[1] in (
+                'projects', 'continuations', 'health-hooks', 'heartbeat', 'meta', 'approvals', 'subtasks'):
             return self._v2_session(method, sid, rest, q)
         if rest == '/wakes':
             if method == 'GET':
@@ -430,8 +431,7 @@ class Handler(BaseHTTPRequestHandler):
             if act is None and method == 'PATCH':
                 return J({'ok': True, 'seat': B.patch_seat(sid, seat, self._body())})
             if act is None and method == 'DELETE':
-                force = q.get('force') in ('1', 'true') if q.get('safe') in ('1', 'true') \
-                    else q.get('force') not in ('0', 'false')
+                force = q.get('force') in ('1', 'true')
                 return J({'ok': True, **B.delete_seat(sid, seat, force=force)})
             if act is None and method == 'GET':
                 return J({'ok': True, 'seat': B.get_seat(sid, seat)})
@@ -501,6 +501,11 @@ class Handler(BaseHTTPRequestHandler):
                     return send(project=B.project_action(sid, 'create', body=self._body()))
             if len(parts) == 2 and method == 'GET':
                 return send(project=B.project_action(sid, 'show', parts[1]))
+            if parts[2:] == ['gate', 'run'] and method == 'POST':
+                body = self._body()
+                if 'inputs' in body and 'input_paths' not in body:
+                    body['input_paths'] = body.pop('inputs')
+                return send(evidence=B.project_action(sid, 'gate-run', parts[1], body))
             if len(parts) == 3:
                 _, pid, action = parts
                 if action == 'continuations' and method == 'GET':
@@ -508,9 +513,18 @@ class Handler(BaseHTTPRequestHandler):
                 if action == 'continuations' and method == 'POST':
                     return send(continuation=engine.register_continuation(
                         B.hub(), pid, session_id=sid, **self._body()))
+                if action == 'close' and method == 'POST':
+                    return send(**B.project_action(sid, action, pid, self._body()))
                 if method == 'POST' and action in ('pause', 'resume', 'checkpoint', 'gate'):
                     result = B.project_action(sid, action, pid, self._body())
                     return send(**{'evidence' if action == 'gate' else 'project': result})
+        elif resource == 'continuations' and len(parts) == 3 and parts[2] == 'cancel' and method == 'POST':
+            return send(continuation=B.project_action(sid, 'cancel-continuation', body={'continuation_id': parts[1]}))
+        elif parts == ['events', 'external'] and method == 'POST':
+            body = self._body()
+            return send(**B.project_action(sid, 'event', body.pop('project_id', None), body))
+        elif parts == ['health-hooks'] and method in ('GET', 'POST'):
+            return send(**B.health_hooks(sid, self._body() if method == 'POST' else None))
         elif resource == 'heartbeat':
             if parts == ['heartbeat'] and method == 'GET':
                 return send(**B.heartbeat_status(sid))
@@ -529,6 +543,8 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 2 and parts[1] == 'events' and method == 'GET':
                 return send(**B.subtask_action(sid, 'replay', {
                     'after_hub_seq': int(q.get('after_hub_seq') or q.get('after') or 0), **select('task_id')}))
+            if parts == ['subtasks', 'conflicts'] and method == 'GET':
+                return send(**B.subtask_action(sid, 'conflicts', select('parent_turn_id')))
             action = {('subtasks',): 'register', ('subtasks', 'events'): 'event',
                       ('subtasks', 'import'): 'import'}.get(tuple(parts))
             if action and method == 'POST':
@@ -553,6 +569,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({'ok': True, 'frame': frame})
         if method == 'POST':
             body = self._body()
+            if action == 'bind':
+                return self._json({'ok': True, 'binding': B.bind_browser(**body)})
+            if action == 'takeover/abandon':
+                return self._json({'ok': True, **browser.abandon_takeover(B.hub(), **body)})
             if action == 'start':
                 return self._json({'ok': True, 'instance': manager.start()})
             if action == 'stop':
@@ -573,10 +593,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def _sse(self, sid, after):
         root, epoch = B.hub(), self.server.hub_epoch
+
+        def revisions(db, session):
+            view = B._session_view(session)
+            fields = ('id', 'title', 'lead_seat', 'auto', 'relay', 'archived', 'status', 'archived_at')
+            approvals = store._select_all(db, 'SELECT * FROM approvals WHERE session_id=? ORDER BY created_at,id', sid)
+            subtasks = store._select_all(db, 'SELECT * FROM subtasks WHERE session_id=? ORDER BY task_id,attempt', sid)
+            return ({key: view.get(key) for key in fields}, {row['id']: row for row in approvals},
+                    {(row['task_id'], row['attempt']): row for row in subtasks})
+
         with store._read_snapshot(root) as db:
             head = db.execute('SELECT COALESCE(MAX(seq),0) FROM entries WHERE session_id=?', (sid,)).fetchone()[0]
             live = db.execute('SELECT COALESCE(MAX(id),0) FROM turn_live_events WHERE session_id=?', (sid,)).fetchone()[0]
             step = db.execute('SELECT COALESCE(MAX(n),-1) FROM steps WHERE session_id=?', (sid,)).fetchone()[0]
+            subtask_seq = db.execute('SELECT COALESCE(MAX(hub_seq),0) FROM subtask_events WHERE session_id=?',
+                                     (sid,)).fetchone()[0]
+            session_sig, approvals_sig, subtasks_sig = revisions(db, B._session(db, sid))
+        session_rev = 0
         seq = int(after) if after not in (None, '') else head
         lens_every = float(config.dflt('server', 'lens_scan_sec', 10, hub_dir=root) or 10)
         lens_rev = files.lenses_scan(sid)[0]
@@ -605,11 +638,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b'retry: 2000\n\n')
             while not self.server.stopping and self.server.hub_epoch == epoch:
                 with store._read_snapshot(root) as db:
-                    if not db.execute('SELECT 1 FROM sessions WHERE id=?', (sid,)).fetchone():
+                    session = store._select_one(db, 'SELECT * FROM sessions WHERE id=?', sid)
+                    if not session:
                         break
                     entries = store.get_log(root, sid, seq, conn=db)
                     events = store._select_all(db, 'SELECT * FROM turn_live_events WHERE session_id=? AND id>? '
                                               'ORDER BY id', sid, live)
+                    updated, approvals, subtasks = revisions(db, session)
+                    subtask_events = store._select_all(db, 'SELECT * FROM subtask_events WHERE session_id=? '
+                                                       'AND hub_seq>? ORDER BY hub_seq', sid, subtask_seq)
                 for entry in entries:
                     seq = entry['seq']
                     emit('entry', entry, seq)
@@ -617,6 +654,23 @@ class Handler(BaseHTTPRequestHandler):
                     live = row['id']
                     data = {key: row[key] for key in ('i', 'ts', 'ev', 'text', 'data')}
                     emit('turn', {**data, 'turn': row['turn_id'], 'seat': row['seat_id']}, seq)
+                if updated != session_sig:
+                    session_sig = updated
+                    session_rev += 1
+                    emit('session', {'rev': session_rev, 'session': updated}, seq)
+                for key, row in approvals.items():
+                    if approvals_sig.get(key) != row:
+                        emit('approval', row, seq)
+                changed_tasks = set()
+                for row in subtask_events:
+                    subtask_seq = row['hub_seq']
+                    key = row['task_id'], row['attempt']
+                    changed_tasks.add(key)
+                    emit('subtask', {**row, 'subtask': subtasks.get(key)}, seq)
+                for key, row in subtasks.items():
+                    if key not in changed_tasks and subtasks_sig.get(key) != row:
+                        emit('subtask', row, seq)
+                approvals_sig, subtasks_sig = approvals, subtasks
                 for item in files.load_steps(sid, step):
                     step = item['n']
                     emit('step', item, seq)
@@ -676,9 +730,12 @@ def _background(srv):
                 next_sweep, next_quota = 0, 0
                 heartbeat_at.clear()
             now = time.monotonic()
+            observed_at = time.time()
             sweep = now >= next_sweep
             if sweep:
                 next_sweep = now + float(B.wake_policy().get('sweep_sec', 10))
+                # Heartbeat collection reads the persisted tick and results for this hub.
+                run('health hooks', lambda: engine.run_hub_health_hooks(root, now=observed_at))
             heartbeat = config.dflt('heartbeat', fallback={}, hub_dir=root)
             sessions = run('list sessions', B.list_sessions) or []
             for session in sessions:
@@ -698,7 +755,7 @@ def _background(srv):
                 interval = float(heartbeat.get('interval_sec', 60))
                 if heartbeat.get('enabled', True) and interval > 0 and now >= heartbeat_at.get(sid, 0):
                     heartbeat_at[sid] = now + interval
-                    run(f'heartbeat {sid}', B.heartbeat_once, sid)
+                    run(f'heartbeat {sid}', B.heartbeat_once, sid, observed_at)
             if now >= next_quota:
                 next_quota = now + 900
                 run('quota', lambda: B.quotas(collect=True))
