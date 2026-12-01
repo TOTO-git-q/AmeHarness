@@ -280,7 +280,8 @@ class Handler(BaseHTTPRequestHandler):
                                'hub_epoch': self.server.hub_epoch, 'port': self.server.server_address[1]})
         if path == '/api/hub':
             if method == 'GET':
-                return self._json({'ok': True, **B.hub_info()})
+                include_drives = str(q.get('drives', '1')).lower() not in ('0', 'false', 'no')
+                return self._json({'ok': True, **B.hub_info(include_drives=include_drives)})
             if method == 'POST':
                 b = self._body()
                 res = B.set_hub_dir(b.get('hub_dir'), bool(b.get('migrate')))
@@ -321,7 +322,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._session(method, m.group(1), m.group(2) or '', q)
         if path == '/api/adapters' and method == 'GET':
             refresh = str(q.get('refresh') or '').lower() in ('1', 'true', 'yes')
-            return self._json({'ok': True, 'adapters': adapters.adapters_public(refresh=refresh, hub_dir=B.hub())})
+            return self._json({'ok': True, 'adapters': adapters.adapters_public(
+                refresh=refresh, hub_dir=B.hub(), non_blocking=not refresh)})
         if path == '/api/lenses' and method == 'GET':
             rev, lenses = files.lenses_scan(q.get('session') or None)
             return self._json({'ok': True, 'rev': rev, 'lenses': lenses})
@@ -733,13 +735,21 @@ def _background(srv):
             print(f'[hub] {label}: {error!r}', file=sys.stderr)
             return None
 
+    def warm_caches(root):
+        with B.hub_pinned(root):
+            run('drive cache warm-up', lambda: B.hub_info(include_drives=True))
+            run('adapter cache warm-up', lambda: adapters.adapters_public(
+                refresh=False, hub_dir=root, non_blocking=False))
+
     while not srv.stopping:
+        epoch = srv.hub_epoch
         with B.hub_pinned():
             root = B.hub()
-            if getattr(srv, 'maintenance_epoch', None) != srv.hub_epoch:
-                srv.maintenance_epoch = srv.hub_epoch
+            if getattr(srv, 'maintenance_epoch', None) != epoch:
+                srv.maintenance_epoch = epoch
                 next_sweep, next_quota = 0, 0
                 heartbeat_at.clear()
+                threading.Thread(target=warm_caches, args=(root,), daemon=True).start()
             now = time.monotonic()
             observed_at = time.time()
             sweep = now >= next_sweep

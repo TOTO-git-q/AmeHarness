@@ -29,6 +29,8 @@ export class Store extends Bus {
     this.targets = [];
     this.lenses = { rev: null, list: [] };
     this.adapters = {};
+    this._kitIndex = null;
+    this._hubInfo = null;
     this.topology = { root: null, seats: [], edges: [], artifacts: [] };
     this.live = new Map(); // tid -> {id, seat, events[], text, thinking, tools[], status, currentAction, lastEventAt, stall, protocolError, trigger_from}
     this.sessions = [];
@@ -113,8 +115,9 @@ export class Store extends Bus {
     const api = this.api;
     const sid = this.sid;
     await api.health().catch(() => null);
+    const cachedAdapters = this.adapters;
     const [st, entries, steps, lenses, adapters, targets, topo, approvals, projects, quotas, subtasks, subConflicts, hb, browser] = await Promise.all([
-      api.state(), api.logAll(0), api.steps(), api.lenses(), api.adapters(),
+      api.state(), api.logAll(0), api.steps(), api.lenses(), Object.keys(cachedAdapters).length ? cachedAdapters : api.adapters(),
       api.targets().catch(() => []),
       api.caps.topology === false ? Promise.resolve(null) : api.topology(sid).catch(() => null),
       api.approvals('pending').catch(() => []),
@@ -128,7 +131,8 @@ export class Store extends Bus {
     if (gen !== this._bootGen || sw !== this._switchGen || this.sid !== sid || this.api !== api) return;
     this.state = st; this.entries = entries; this.steps = steps;
     assignSeatColors((st.seats || []).map((x) => x.id));
-    this.lenses = { rev: lenses.rev, list: lenses.lenses }; this.adapters = adapters;
+    this.lenses = { rev: lenses.rev, list: lenses.lenses };
+    if (this.adapters === cachedAdapters) this.adapters = adapters;
     api.lastSeq = entries.length ? entries[entries.length - 1].seq : st.seq || 0;
     this.targets = targets || [];
     this.topology = topo || await api.topology(sid, { state: st, steps }).catch(() => this.topology);
@@ -151,6 +155,23 @@ export class Store extends Bus {
     this.ready = true;
     this._catchUp = false;
     this.refreshSessions();
+    this._pollAdapters(gen, sw, sid, api);
+  }
+  _pollAdapters(gen, sw, sid, api, retries = 5) {
+    const current = () => gen === this._bootGen && sw === this._switchGen && this.sid === sid && this.api === api;
+    const discovering = () => Object.values(this.adapters).some((ad) => ad.discovering === true);
+    if (!retries || !current() || !discovering()) return;
+    setTimeout(async () => {
+      if (!current() || !discovering()) return;
+      const cached = this.adapters;
+      const adapters = await api.adapters();
+      if (!current()) return;
+      if (this.adapters === cached && Object.keys(adapters).length) {
+        this.adapters = adapters;
+        this.emit('state');
+      }
+      this._pollAdapters(gen, sw, sid, api, retries - 1);
+    }, 1500);
   }
   async switchSession(newSid) {
     if (!newSid || newSid === this.sid) return false;

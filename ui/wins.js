@@ -30,6 +30,11 @@ const confirmBtn = (label, cls, fn, confirmLabel) => {
   return b;
 };
 const guard = async (p, ok) => { try { const r = await p; if (ok) toast(ok, 'ok', 2200); return r; } catch (e) { toast(e.message, 'bad'); return undefined; } };
+function winLoading(label = '加载中…') {
+  return h('div.win-loading',
+    h('div.win-loading-msg', h('span.typing', h('i'), h('i'), h('i')), h('span', label)),
+    h('div.win-loading-bars', h('i'), h('i'), h('i'), h('i')));
+}
 
 /* ================================================================ 席位窗 */
 export function openSeatWin(store, ui, id, origin, tab = 'track') {
@@ -561,7 +566,7 @@ function relaySvg(store, ui) {
 
 /* ================================================================ 会话柜 */
 function openSessionsWin(store, ui, origin) {
-  const body = h('div.cab');
+  const body = h('div.cab', winLoading('正在读取会话列表…'));
   const w = openWindow({ id: 'sessions', title: '会话', icon: 'folderopen', body, origin, fit: true, minW: 760, maxW: Math.min(1040, window.innerWidth - Math.round(window.innerWidth * 0.22) - 24), maxH: window.innerHeight - 90, at: 'work', flush: true });
   let paintId = 0, paintDeferred = false;
   const getApi = () => store.api || new Api(null);
@@ -569,9 +574,33 @@ function openSessionsWin(store, ui, origin) {
     if (!body.isConnected) return;
     const id = ++paintId;
     const api = getApi();
-    let list, hi = null;
-    try { [list, hi] = await Promise.all([api.sessions(), api.hubInfo().catch(() => null)]); }
-    catch (e) { if (id === paintId && tries < 6) setTimeout(() => { if (id === paintId) paint(tries + 1); }, 400); return; }
+    let hi = store._hubInfo, driveBtn;
+    const hubPath = () => hi?.hub || api.hub || '';
+    const paintDrive = () => {
+      const freeStr = hi?.free_bytes != null ? `余 ${fmtBytes(hi.free_bytes)}` : '';
+      const usedFrac = hi?.total_bytes ? Math.max(0, Math.min(1, 1 - (hi.free_bytes || 0) / hi.total_bytes)) : null;
+      fill(driveBtn, pxImg('/ui/img/database.png', 16),
+        h('span.hc-path', hubPath() || '数据仓'),
+        usedFrac != null ? h('span.ngo-progress.hc-bar', h('i', { style: { width: Math.round((1 - usedFrac) * 100) + '%', background: 'var(--ngo-ok)' } })) : null,
+        freeStr ? h('span.hc-free', freeStr) : null,
+        h('span.hc-act', '换盘…'));
+    };
+    api.hubInfo({ drives: false }).catch(() => null).then((info) => {
+      if (id !== paintId || !body.isConnected) return;
+      if (!info) return;
+      hi = store._hubInfo = info;
+      if (driveBtn) paintDrive();
+    });
+    let list;
+    try { list = await api.sessions(); }
+    catch {
+      if (id !== paintId || !body.isConnected) return;
+      if (tries < 6) setTimeout(() => {
+        if (id !== paintId || !body.isConnected) return;
+        paint(tries + 1);
+      }, 400);
+      return;
+    }
     if (id !== paintId || !body.isConnected) return;
     if (body.querySelector('.nick-in')) { paintDeferred = true; return; }
     paintDeferred = false;
@@ -579,16 +608,9 @@ function openSessionsWin(store, ui, origin) {
     const arch = list.filter((s) => s.status === 'archived');
     const lifecycle = !list.length || list.some((s) => 'status' in s);
     const thumbs = new Map();
-    const hubPath = hi?.hub || api.hub || '';
-    const freeStr = hi?.free_bytes != null ? `余 ${fmtBytes(hi.free_bytes)}` : '';
-    const usedFrac = hi?.total_bytes ? Math.max(0, Math.min(1, 1 - (hi.free_bytes || 0) / hi.total_bytes)) : null;
-    const driveBtn = h('button.ngo-btn.hub-chip', { onclick: () => toggleWindow('hub', () => openHubWin(store, ui, driveBtn, { onChanged: paint })) },
-      pxImg('/ui/img/database.png', 16),
-      h('span.hc-path', hubPath || '数据仓'),
-      usedFrac != null ? h('span.ngo-progress.hc-bar', h('i', { style: { width: Math.round((1 - usedFrac) * 100) + '%', background: 'var(--ngo-ok)' } })) : null,
-      freeStr ? h('span.hc-free', freeStr) : null,
-      h('span.hc-act', '换盘…'));
-    tip(driveBtn, () => kv([['hub', hubPath || '—'], ['source', hi?.source || '—'], hi?.free_bytes != null ? ['可用空间', fmtBytes(hi.free_bytes)] : null, hi?.total_bytes != null ? ['总容量', fmtBytes(hi.total_bytes)] : null], '存储位置'));
+    driveBtn = h('button.ngo-btn.hub-chip', { onclick: () => toggleWindow('hub', () => openHubWin(store, ui, driveBtn, { onChanged: paint })) });
+    paintDrive();
+    tip(driveBtn, () => kv([['hub', hubPath() || '—'], ['source', hi?.source || '—'], hi?.free_bytes != null ? ['可用空间', fmtBytes(hi.free_bytes)] : null, hi?.total_bytes != null ? ['总容量', fmtBytes(hi.total_bytes)] : null], '存储位置'));
     const topBar = h('div.cab-bar',
       h('button.ngo-btn.primary', { onclick: () => toggleWindow('newsession', () => openNewSessionWin(store, ui, topBar)) }, h('span.plus'), '新建会话'),
       h('button.ngo-btn', { onclick: () => toggleWindow('kit', () => openKitWin(store, ui, topBar, { name: 'lead.md' }), (w) => w._kitName === 'lead.md') }, icon('notebook', 16), '配置'),
@@ -634,7 +656,8 @@ function openSessionsWin(store, ui, origin) {
       await Promise.all(active.slice(i, i + 4).map(async (s) => {
         const el = thumbs.get(s.id);
         const tp = s.id === store.sid ? store.topology : await api.topology(s.id).catch(() => null);
-        if (tp && el && id === paintId && body.isConnected) fill(el, miniTopo(tp));
+        if (id !== paintId || !body.isConnected) return;
+        if (tp && el) fill(el, miniTopo(tp));
       }));
     }
   }
@@ -812,11 +835,8 @@ const linesOf = (v) => String(v || '').split(/\r?\n/).map((x) => x.trim()).filte
 
 function openSeatForm(store, ui, origin, opts = {}) {
   const s = opts.id ? store.seat(opts.id) : null;
-  const ads = store.adapters || {};
+  let ads = store.adapters || {};
   const taken = new Set(store.seats.map((x) => x.id));
-  const h0 = s?.harness || Object.keys(ads)[0] || '';
-  const m0 = s ? s.model || '' : catalogOf(ads[h0])[0]?.id || '';
-  const e0 = s ? s.effort || '' : '';
   let idTouched = false, labelTouched = !!s?.custom_label;
   const idIn = s ? null : h('input.ngo-input', { spellcheck: false, placeholder: '字母 / 数字 / - / _，例如 sol-2' });
   const labelIn = h('input.ngo-input', { value: s?.label || '', spellcheck: false, placeholder: '在拓扑和对话里显示的名字' });
@@ -841,9 +861,19 @@ function openSeatForm(store, ui, origin, opts = {}) {
     if (idIn && !idTouched) idIn.value = suggestSeatId(store, ads[v.harness], v.model, taken);
     if (!labelTouched) labelIn.value = modelName(ads, v.harness, v.model) || v.harness || '';
   };
-  const picker = createModelPicker({ adapters: ads, quotas: store.quotas, harness: h0, model: m0, effort: e0, onChange: (v) => { paintAccess(); suggest(v); } });
-  paintAccess();
-  if (!s) suggest(picker.value);
+  const pickerSlot = h('div');
+  let picker;
+  const paintPicker = () => {
+    const h0 = s?.harness || Object.keys(ads)[0] || '';
+    const m0 = s ? s.model || '' : catalogOf(ads[h0])[0]?.id || '';
+    const e0 = s ? s.effort || '' : '';
+    picker = createModelPicker({ adapters: ads, quotas: store.quotas, harness: h0, model: m0, effort: e0, onChange: (v) => { paintAccess(); suggest(v); } });
+    fill(pickerSlot, picker.el);
+    paintAccess();
+    if (!s) suggest(picker.value);
+  };
+  if (Object.keys(ads).length) paintPicker();
+  else fill(pickerSlot, winLoading('正在读取可用模型…'));
 
   const scope0 = s?.scope || 'addressed';
   const scopeIns = [['addressed', '仅发给我的'], ['all', '全部消息']].map(([k, l]) =>
@@ -868,13 +898,13 @@ function openSeatForm(store, ui, origin, opts = {}) {
       h('label.ngo-label', '环境变量'), envIn, h('label.ngo-label', '附加目录'), dirsIn,
       h('label.ngo-label', '租约策略'), leaseIn));
 
-  const saveBtn = h('button.ngo-btn.primary', { onclick: save }, icon('check', 16), s ? '保存修改' : '创建席位');
+  const saveBtn = h('button.ngo-btn.primary', { onclick: save, disabled: !picker }, icon('check', 16), s ? '保存修改' : '创建席位');
   const body = h('div.seat-form.wide',
     h('div.sf-sec', h('div.ngo-h', '身份'), h('div.form-grid',
       h('label.ngo-label', '昵称'), labelIn,
       s ? null : h('label.ngo-label', '席位 ID'), idIn,
       h('label.ngo-label', '上级席位'), parentSel)),
-    h('div.sf-sec', h('div.ngo-h', '模型'), picker.el),
+    h('div.sf-sec', h('div.ngo-h', '模型'), pickerSlot),
     h('div.sf-sec', h('div.ngo-h', '权限与隔离'),
       h('div.sf-k', '权限模式'), accBox,
       h('div.sf-k', '可见范围'), h('div.radio-cards', scopeIns),
@@ -918,6 +948,16 @@ function openSeatForm(store, ui, origin, opts = {}) {
     saveBtn.disabled = false;
   }
   const w = openWindow({ id: 'seatform', title: s ? `编辑席位 · ${s.label || s.id}` : '新建 Agent', icon: 'user', body, origin, fit: true, minW: 560, maxW: 680, maxH: window.innerHeight - 70, at: 'center', meta: { _editId: s?.id || null } });
+  if (!picker) {
+    store.api.adapters().then((next) => {
+      if (!body.isConnected) return;
+      ads = Object.keys(store.adapters || {}).length ? store.adapters : next;
+      if (!Object.keys(ads).length) return;
+      store.adapters = ads;
+      paintPicker();
+      saveBtn.disabled = false;
+    });
+  }
   return w;
 }
 
@@ -980,10 +1020,12 @@ function openKitWin(store, ui, origin, opts = {}) {
 function openHubWin(store, ui, origin, opts = {}) {
   const api = store?.api || new Api(null);
   const body = h('div.hub-win');
+  fill(body, winLoading('正在读取磁盘与存储位置…'));
   const w = openWindow({ id: 'hub', title: '存储位置', icon: 'database', body, origin, fit: true, minW: 520, maxW: 640, maxH: 560, at: 'center', dialog: true });
   const canPick = typeof window.hbShell?.pickDirectory === 'function';
-  api.hubInfo().then((hi) => {
-    hi = hi || { hub: api.hub || '', drives: [], locked_by_env: false };
+  api.hubInfo({ drives: true }).catch(() => null).then((hi) => {
+    if (!body.isConnected) return;
+    hi = hi || store?._hubInfo || { hub: api.hub || '', drives: [], locked_by_env: false };
     const pathIn = h('input.ngo-input.hub-in', { value: hi.hub || '', spellcheck: false, disabled: !!hi.locked_by_env });
     const migCk = h('input', { type: 'checkbox', checked: true, disabled: !!hi.locked_by_env });
     const pickBtn = canPick ? h('button.ngo-btn', { disabled: !!hi.locked_by_env, onclick: async () => {
@@ -1027,109 +1069,166 @@ function openHubWin(store, ui, origin, opts = {}) {
 
 function openNewSessionWin(store, ui, origin) {
   const api = store?.api || new Api(null);
-  const body = h('div.seat-form.wide');
-  const w = openWindow({ id: 'newsession', title: '新建会话', icon: 'folderopen', body, origin, fit: true, minW: 560, maxW: 680, maxH: window.innerHeight - 70, at: 'center', dialog: true });
+  const cachedAdapters = store?.adapters;
+  let ads = cachedAdapters || {};
+  let kix = store?._kitIndex;
   const canPick = typeof window.hbShell?.pickDirectory === 'function';
-  Promise.all([api.adapters(), api.kitIndex().catch(() => null)]).then(([ads, kix]) => {
-    ads = ads || {};
-    const titleIn = h('input.ngo-input', { placeholder: '例如：新项目编排', spellcheck: false });
-    const cwdIn = h('input.ngo-input.grow', { value: store?.session?.cwd || '', placeholder: '选择工作区文件夹…', spellcheck: false });
-    const pickBtn = canPick ? h('button.ngo-btn', { onclick: async () => {
-      const chosen = await window.hbShell.pickDirectory({ title: '选择当前会话的工作区文件夹', defaultPath: cwdIn.value.trim() || undefined });
-      if (chosen) {
-        cwdIn.value = chosen.replace(/\\/g, '/');
-        if (!titleIn.value.trim()) titleIn.value = basename(cwdIn.value);
+  const titleIn = h('input.ngo-input', { placeholder: '例如：新项目编排', spellcheck: false });
+  const cwdIn = h('input.ngo-input.grow', { value: store?.session?.cwd || '', placeholder: '选择工作区文件夹…', spellcheck: false });
+  const pickBtn = canPick ? h('button.ngo-btn', { onclick: async () => {
+    const chosen = await window.hbShell.pickDirectory({ title: '选择当前会话的工作区文件夹', defaultPath: cwdIn.value.trim() || undefined });
+    if (chosen) {
+      cwdIn.value = chosen.replace(/\\/g, '/');
+      if (!titleIn.value.trim()) titleIn.value = basename(cwdIn.value);
+    }
+  } }, icon('folderopen', 16), '浏览…') : null;
+  // What the first seat of a new session looks like is data (kit/defaults.json `lead_seat` + `lead_mounts`, served
+  // by /api/kit): its id, label, scope, lease policy, and ordered wishes for access / effort of which the first one
+  // the chosen harness offers is used. Nothing about it is spelled out here.
+  const wish = (wants, offered) => (Array.isArray(wants) ? wants : []).find((x) => Array.isArray(offered) && offered.includes(x));
+  const labelIn = h('input.ngo-input', { spellcheck: false });
+  let labelTouched = false;
+  labelIn.addEventListener('input', () => { labelTouched = true; });
+  const pickerSlot = h('div', winLoading('正在读取可用模型…'));
+  const accNote = h('div.acc-note');
+  let picker, selectionTouched = false;
+  const discovering = () => Object.values(ads).some((ad) => ad.discovering === true);
+  const sync = (v) => {
+    const ad = ads[v.harness] || {};
+    const preset = kix?.lead_seat || {};
+    if (!labelTouched) labelIn.value = modelName(ads, v.harness, v.model) || preset.label || v.harness || '';
+    const acc = wish(preset.access_prefer, ad.access);
+    const meta = accessOf(ad).find((a) => a.key === acc);
+    fill(accNote, h('span.sf-k', '权限'), acc ? h('b', meta?.label || acc) : h('span', '按厂商默认'), meta?.desc ? h('span.rc-desc', meta.desc) : null);
+  };
+  const paintPicker = () => {
+    const harness = Object.keys(ads)[0];
+    if (!harness) return;
+    const model = catalogOf(ads[harness])[0]?.id || '';
+    const effort = wish(kix?.lead_seat?.effort_prefer, effortsOf(ads[harness], model)) || '';
+    const selection = selectionTouched ? picker.value : { harness, model, effort };
+    const oldSearch = picker?.el.querySelector('.mp-search');
+    const searchFocused = oldSearch && oldSearch === document.activeElement;
+    picker = createModelPicker({ adapters: ads, quotas: store?.quotas, ...selection, onChange: (v) => { selectionTouched = true; sync(v); } });
+    fill(pickerSlot, picker.el, discovering() ? h('div.win-loading-msg',
+      h('span.typing', h('i'), h('i'), h('i')), h('span', '正在后台刷新模型列表…')) : null);
+    if (oldSearch) {
+      const search = picker.el.querySelector('.mp-search');
+      search.value = oldSearch.value;
+      if (search.value) search.dispatchEvent(new Event('input'));
+      if (searchFocused) {
+        search.focus({ preventScroll: true });
+        search.setSelectionRange(oldSearch.selectionStart, oldSearch.selectionEnd, oldSearch.selectionDirection);
       }
-    } }, icon('folderopen', 16), '浏览…') : null;
-    // What the first seat of a new session looks like is data (kit/defaults.json `lead_seat` + `lead_mounts`, served
-    // by /api/kit): its id, label, scope, lease policy, and ordered wishes for access / effort of which the first one
-    // the chosen harness offers is used. Nothing about it is spelled out here.
-    const preset = (kix && kix.lead_seat) || {};
-    const wish = (wants, offered) => (Array.isArray(wants) ? wants : []).find((x) => Array.isArray(offered) && offered.includes(x));
-    const h0 = Object.keys(ads)[0] || '';
-    const m0 = catalogOf(ads[h0])[0]?.id || '';
-    const e0 = wish(preset.effort_prefer, effortsOf(ads[h0], m0)) || '';
-    const labelIn = h('input.ngo-input', { spellcheck: false });
-    let labelTouched = false;
-    labelIn.addEventListener('input', () => { labelTouched = true; });
-    const accNote = h('div.acc-note');
-    const sync = (v) => {
-      const ad = ads[v.harness] || {};
-      if (!labelTouched) labelIn.value = modelName(ads, v.harness, v.model) || preset.label || v.harness || '';
-      const acc = wish(preset.access_prefer, ad.access);
-      const meta = accessOf(ad).find((a) => a.key === acc);
-      fill(accNote, h('span.sf-k', '权限'), acc ? h('b', meta?.label || acc) : h('span', '按厂商默认'), meta?.desc ? h('span.rc-desc', meta.desc) : null);
-    };
-    const picker = createModelPicker({ adapters: ads, quotas: store.quotas, harness: h0, model: m0, effort: e0, onChange: sync });
+    }
     sync(picker.value);
-    let made = null; // the session once created: a retry after a failed seat never creates a second one
-    let busy = false;
-    let entered = false;
-    const enter = () => {
-      entered = true;
-      if (store.switchSession) {
-        w.close();
-        store.switchSession(made.id);
-        return;
+    createBtn.disabled = busy || entered;
+  };
+  let made = null; // the session once created: a retry after a failed seat never creates a second one
+  let busy = false;
+  let entered = false;
+  const enter = () => {
+    entered = true;
+    if (store?.switchSession) {
+      w.close();
+      store.switchSession(made.id);
+      return;
+    }
+    location.search = `?session=${encodeURIComponent(made.id)}`;
+  };
+  const go = async () => {
+    if (!picker || busy || entered) return;
+    busy = true;
+    createBtn.disabled = true;
+    try {
+      const cwd = cwdIn.value.trim() || undefined;
+      const title = titleIn.value.trim() || (cwd ? basename(cwd) : '');
+      if (!made) {
+        const sess = await guard(api.createSession({ title, cwd }), null);
+        if (!sess?.id) return;
+        made = sess;
       }
-      location.search = `?session=${encodeURIComponent(made.id)}`;
-    };
-    const go = async () => {
-      if (busy || entered) return;
-      busy = true;
-      createBtn.disabled = true;
-      try {
-        const cwd = cwdIn.value.trim() || undefined;
-        const title = titleIn.value.trim() || (cwd ? basename(cwd) : '');
-        if (!made) {
-          const sess = await guard(api.createSession({ title, cwd }), null);
-          if (!sess?.id) return;
-          made = sess;
-        }
-        const sApi = new Api(made.id);
-        const v = picker.value;
-        const hn = v.harness;
-        if (hn) {
-          const ad = ads[hn] || {};
-          const { access_prefer: accWish, effort_prefer: _e, id: presetId, label: presetLabel, ...fields } = preset;
-          const seatId = String(presetId || hn).replace(/[^A-Za-z0-9_-]/g, '-');
-          const seat = { ...fields, id: seatId, label: labelIn.value.trim() || presetLabel || seatId, custom_label: !!labelTouched, harness: hn,
-            model: v.model || undefined, effort: v.effort || undefined,
-            mounts: Array.isArray(kix?.lead_mounts) ? kix.lead_mounts : [] };
-          const acc = wish(accWish, ad.access); // none of the wishes on offer: the kernel's seat default applies
-          if (acc) seat.access = acc;
-          try { await sApi.addSeat(seat); }
-          catch (e) {
-            if (e.status !== 409) { // 409 = the seat is already there from an earlier attempt
-              toast(`会话「${made.title || made.id}」已建好，但主控席位没建成：${e.message}。改好上面的参数再点一次「创建」重试，或先「直接进入」之后在拓扑里新建席位。`, 'bad', 12000);
-              skipBtn.hidden = false;
-              return;
-            }
+      const sApi = new Api(made.id);
+      const kit = store?._kitIndex || await kitReady;
+      const preset = kit?.lead_seat || {};
+      const v = picker.value;
+      const hn = v.harness;
+      if (hn) {
+        const ad = ads[hn] || {};
+        const { access_prefer: accWish, effort_prefer: _e, id: presetId, label: presetLabel, ...fields } = preset;
+        const seatId = String(presetId || hn).replace(/[^A-Za-z0-9_-]/g, '-');
+        const seat = { ...fields, id: seatId, label: labelIn.value.trim() || presetLabel || seatId, custom_label: !!labelTouched, harness: hn,
+          model: v.model || undefined, effort: v.effort || undefined,
+          mounts: Array.isArray(kit?.lead_mounts) ? kit.lead_mounts : [] };
+        const acc = wish(accWish, ad.access); // none of the wishes on offer: the kernel's seat default applies
+        if (acc) seat.access = acc;
+        try { await sApi.addSeat(seat); }
+        catch (e) {
+          if (e.status !== 409) { // 409 = the seat is already there from an earlier attempt
+            toast(`会话「${made.title || made.id}」已建好，但主控席位没建成：${e.message}。改好上面的参数再点一次「创建」重试，或先「直接进入」之后在拓扑里新建席位。`, 'bad', 12000);
+            skipBtn.hidden = false;
+            return;
           }
-          // the lead pointer is only ever set to a seat that exists
-          try { await sApi.patchSession({ lead: seatId }); }
-          catch (e) { toast(`主控席位已建好，但没能设为主控：${e.message}。进入后可在席位窗「操作」里设置。`, 'warn', 9000); }
         }
-        enter();
-      } finally {
-        if (!entered) {
-          busy = false;
-          createBtn.disabled = false;
-        }
+        // the lead pointer is only ever set to a seat that exists
+        try { await sApi.patchSession({ lead: seatId }); }
+        catch (e) { toast(`主控席位已建好，但没能设为主控：${e.message}。进入后可在席位窗「操作」里设置。`, 'warn', 9000); }
       }
-    };
-    const skipBtn = h('button.ngo-btn', { hidden: true, onclick: () => made && !busy && !entered && enter() }, '直接进入');
-    const createBtn = h('button.ngo-btn.primary', { onclick: go }, icon('check', 16), '创建');
-    fill(body,
-      h('div.sf-sec', h('div.ngo-h', '会话与工作区'), h('div.form-grid',
-        h('label.ngo-label', '标题'), titleIn,
-        h('label.ngo-label', '工作目录'), h('div.ops-row', cwdIn, pickBtn))),
-      h('div.sf-sec', h('div.ngo-h', '主控沟通 Agent'),
-        h('div.form-grid', h('label.ngo-label', '昵称'), labelIn),
-        picker.el, accNote),
-      h('div.dlg-btns', h('button.ngo-btn', { onclick: () => w.close() }, '取消'), skipBtn, createBtn));
-    setTimeout(() => titleIn.focus(), 40);
+      enter();
+    } finally {
+      if (!entered) {
+        busy = false;
+        createBtn.disabled = false;
+      }
+    }
+  };
+  const skipBtn = h('button.ngo-btn', { hidden: true, onclick: () => made && !busy && !entered && enter() }, '直接进入');
+  const createBtn = h('button.ngo-btn.primary', { onclick: go, disabled: true }, icon('check', 16), '创建');
+  paintPicker();
+  const body = h('div.seat-form.wide',
+    h('div.sf-sec', h('div.ngo-h', '会话与工作区'), h('div.form-grid',
+      h('label.ngo-label', '标题'), titleIn,
+      h('label.ngo-label', '工作目录'), h('div.ops-row', cwdIn, pickBtn))),
+    h('div.sf-sec', h('div.ngo-h', '主控沟通 Agent'),
+      h('div.form-grid', h('label.ngo-label', '昵称'), labelIn),
+      pickerSlot, accNote),
+    h('div.dlg-btns', h('button.ngo-btn', { onclick: () => w.close() }, '取消'), skipBtn, createBtn));
+  const w = openWindow({ id: 'newsession', title: '新建会话', icon: 'folderopen', body, origin, fit: true, minW: 560, maxW: 680, maxH: window.innerHeight - 70, at: 'center', dialog: true });
+  setTimeout(() => body.isConnected && titleIn.focus(), 40);
+
+  const updateAdapters = (next, cached) => {
+    const shared = store?.adapters;
+    if (shared !== cached && Object.keys(shared || {}).length) ads = shared;
+    else if (Object.keys(next).length) {
+      ads = next;
+      if (store) store.adapters = next;
+    }
+    paintPicker();
+  };
+  let pollTimer = null, retries = 5;
+  const pollAdapters = () => {
+    if (pollTimer !== null || !retries || !body.isConnected || !discovering()) return;
+    pollTimer = setTimeout(async () => {
+      if (!body.isConnected || !discovering()) { pollTimer = null; return; }
+      retries -= 1;
+      const cached = store?.adapters;
+      const next = await api.adapters();
+      pollTimer = null;
+      if (!body.isConnected) return;
+      updateAdapters(next, cached);
+      pollAdapters();
+    }, 1500);
+  };
+  w.own(() => clearTimeout(pollTimer));
+  const kitReady = kix ? Promise.resolve(kix) : api.kitIndex().catch(() => null);
+  Promise.all([api.adapters(), kitReady]).then(([next, kit]) => {
+    if (!body.isConnected) return;
+    kix = store?._kitIndex || kit;
+    if (store) store._kitIndex = kix;
+    updateAdapters(next, cachedAdapters);
+    pollAdapters();
   });
+  pollAdapters();
   return w;
 }
 function openOpsOverviewWin(store, ui, origin) {

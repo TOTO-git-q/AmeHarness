@@ -186,13 +186,20 @@ export function openWindow(o) {
   });
   activate(w);
   pop(el, o.origin);
-  // a fit window that grows later is nudged back inside the screen until manually dragged/resized
+  // Keep fit windows centered or inside the screen until manually dragged/resized.
   if (o.fit) {
     ro = new ResizeObserver(() => {
       if (closed || manualSizedOrMoved) return;
       const r = el.getBoundingClientRect();
-      if (r.bottom > window.innerHeight - 6) { w.y = Math.max(40, window.innerHeight - 6 - r.height); el.style.top = w.y + 'px'; }
-      if (r.right > window.innerWidth - 6) { w.x = Math.max(6, window.innerWidth - 6 - r.width); el.style.left = w.x + 'px'; }
+      if (o.at === 'center') {
+        w.x = clamp(Math.round((window.innerWidth - r.width) / 2), 6, Math.max(6, window.innerWidth - r.width - 6));
+        w.y = clamp(Math.round((window.innerHeight - r.height) / 2), 40, Math.max(40, window.innerHeight - r.height - 6));
+        el.style.left = w.x + 'px';
+        el.style.top = w.y + 'px';
+      } else {
+        if (r.bottom > window.innerHeight - 6) { w.y = Math.max(40, window.innerHeight - 6 - r.height); el.style.top = w.y + 'px'; }
+        if (r.right > window.innerWidth - 6) { w.x = Math.max(6, window.innerWidth - 6 - r.width); el.style.left = w.x + 'px'; }
+      }
     });
     ro.observe(el);
   }

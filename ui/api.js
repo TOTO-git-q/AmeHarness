@@ -74,7 +74,7 @@ export class Api {
 
   /* ------------------------------------------------------------ global */
   async health() { const r = await this._req('GET', '/api/health'); this.hub = r && r.hub ? String(r.hub).replace(/\\/g, '/') : null; return r; }
-  async hubInfo() { return this._opt('hub', 'GET', '/api/hub'); }
+  async hubInfo({ drives = true } = {}) { return this._opt('hub', 'GET', drives ? '/api/hub' : '/api/hub?drives=0'); }
   async setHub(hub_dir, migrate = false) {
     const r = await this._req('POST', '/api/hub', { hub_dir, migrate: !!migrate });
     if (r && r.hub) this.hub = String(r.hub).replace(/\\/g, '/');
@@ -91,7 +91,7 @@ export class Api {
     const r = await this._req('GET', '/api/lenses' + q);
     return { rev: r.rev ?? null, lenses: list(r, 'lenses') };
   }
-  async adapters() { const r = await this._req('GET', '/api/adapters').catch(() => null); return (r && r.adapters) || {}; }
+  async adapters(refresh = false) { const r = await this._req('GET', refresh ? '/api/adapters?refresh=1' : '/api/adapters').catch(() => null); return (r && r.adapters) || {}; }
   async kitGet(name) { const r = await this._req('GET', `/api/kit/${encodeURIComponent(name)}`); return typeof r === 'string' ? r : r?.text ?? ''; }
   kitPut(name, text) { return this._req('PUT', `/api/kit/${encodeURIComponent(name)}`, { text }); }
 

@@ -1,4 +1,5 @@
 """Board operations shared by the CLI and loopback server."""
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime
@@ -19,6 +20,9 @@ ROOT = config.ROOT
 read_json = config.read_json
 _PIN = ContextVar("hub_root", default=None)
 HUB_GATE = threading.RLock()
+_DRIVES_CACHE_LOCK = threading.Lock()
+_DRIVES_CACHE = None
+_DRIVES_CACHE_TTL = 30.0
 
 
 def hub():
@@ -48,6 +52,30 @@ def _disk_stats(path):
         return {"free_bytes": None, "total_bytes": None}
 
 
+def _list_drives_stats(force: bool = False) -> list:
+    global _DRIVES_CACHE
+    with _DRIVES_CACHE_LOCK:
+        if _DRIVES_CACHE is not None and not force:
+            saved, cached = _DRIVES_CACHE
+            if time.monotonic() - saved < _DRIVES_CACHE_TTL:
+                return [dict(d) for d in cached]
+        drives = [Path(drive) for drive in (os.listdrives() if os.name == "nt" else ["/"])]
+        executor = ThreadPoolExecutor(max_workers=min(8, max(1, len(drives))))
+        stats = []
+        try:
+            probes = [(drive, executor.submit(_disk_stats, drive)) for drive in drives]
+            done, _ = wait([future for _, future in probes], timeout=1.5)
+            for drive, future in probes:
+                if future in done:
+                    result = future.result()
+                    if result["total_bytes"]:
+                        stats.append({"root": drive.as_posix(), **result})
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+        _DRIVES_CACHE = (time.monotonic(), stats)
+        return [dict(d) for d in stats]
+
+
 def _hub_location():
     pointer = os.environ.get("HARNESS_HUB_POINTER")
     if pointer:
@@ -60,7 +88,7 @@ def _hub_location():
     return Path(os.environ.get("HARNESS_HUB_LOCATION") or ROOT / "hub_location.json")
 
 
-def hub_info():
+def hub_info(include_drives: bool = True):
     try:
         saved = read_json(_hub_location())
     except (OSError, ValueError):
@@ -69,17 +97,14 @@ def hub_info():
     configured = configured if isinstance(configured, str) else None
     locked = bool(os.environ.get("HARNESS_HUB_DIR"))
     usable = bool(configured and Path(Path(configured).absolute().anchor).exists())
-    drives = []
-    for drive in (os.listdrives() if os.name == "nt" else ["/"]):
-        stats = _disk_stats(Path(drive))
-        if stats["total_bytes"]:
-            drives.append({"root": Path(drive).as_posix(), **stats})
-    return {"hub": hub().as_posix(), "source": "env" if locked else "config" if usable else "default",
+    root = hub()
+    return {"hub": root.as_posix(), "source": "env" if locked else "config" if usable else "default",
             "locked_by_env": locked, "configured": configured, "config_unavailable": bool(configured and not usable),
-            **_disk_stats(hub()), "drives": drives}
+            **_disk_stats(root), "drives": _list_drives_stats() if include_drives else []}
 
 
 def hub_set(path, migrate=False):
+    global _DRIVES_CACHE
     if os.environ.get("HARNESS_HUB_DIR"):
         raise BoardError("HARNESS_HUB_DIR env is set (demo/test mode)", 409)
     if not isinstance(path, str) or not path.strip():
@@ -129,6 +154,8 @@ def hub_set(path, migrate=False):
         else:
             dst.mkdir(parents=True, exist_ok=True)
         write_json_atomic(_hub_location(), {"hub_dir": dst.as_posix(), "updated": now_iso()})
+        with _DRIVES_CACHE_LOCK:
+            _DRIVES_CACHE = None
         with hub_pinned(dst):
             return {**hub_info(), "previous": old.as_posix(), "migrated": migrated}
 

@@ -12,11 +12,12 @@ import shutil
 import stat as _stat
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
 from . import store
-from .config import ROOT, dflt, hub, read_json
+from .config import ROOT, atomic_write, dflt, hub, native_path, read_json
 from .contracts import BoardError, now_iso
 
 IS_WIN = os.name == "nt"
@@ -37,7 +38,62 @@ def load_adapters(hub_dir=None) -> dict:
 
 
 _MODEL_DISCOVER_TTL = 60.0
+_CLI_MODEL_DISCOVER_TTL = 600.0
+_CLI_MODEL_DISCOVER_KINDS = ('cli-json', 'cli-tsv', 'cli-lines')
 _MODEL_DISCOVER_CACHE: dict = {}
+_MODEL_DISCOVER_LOCK = threading.Lock()
+_MODEL_DISCOVER_READY = threading.Condition(_MODEL_DISCOVER_LOCK)
+_MODEL_DISCOVER_INFLIGHT: set = set()
+_MODEL_DISK_CACHE_LOCK = threading.Lock()
+
+
+def _model_cache_key(name: str, ad: dict, spec: dict) -> tuple:
+    return (name, json.dumps({'exe': ad.get('exe'), 'spec': spec}, sort_keys=True),
+            tuple(sorted(ad.get('clear_env') or [])))
+
+
+def _disk_cache_path(hub_dir) -> Path | None:
+    try:
+        return hub(hub_dir) / 'adapter_models_cache.json'
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _read_disk_model_cache(hub_dir, key_str) -> tuple[float, list] | None:
+    path = _disk_cache_path(hub_dir)
+    if path is None:
+        return None
+    try:
+        data = read_json(native_path(path))
+    except (OSError, ValueError):
+        return None
+    entry = data.get(key_str) if isinstance(data, dict) else None
+    if isinstance(entry, dict):
+        saved, items = entry.get('saved'), entry.get('items')
+        if (type(saved) in (float, int) and 0 < saved < math.inf and isinstance(items, list) and items
+                and all(isinstance(m, dict) and isinstance(m.get('id'), str) and m['id'] for m in items)):
+            return float(saved), items
+    return None
+
+
+def _write_disk_model_cache(hub_dir, key_str, items):
+    path = _disk_cache_path(hub_dir)
+    if path is None:
+        return
+    with _MODEL_DISK_CACHE_LOCK:
+        try:
+            data = read_json(native_path(path))
+        except ValueError:
+            data = None
+        except OSError:
+            return
+        if not isinstance(data, dict):
+            data = {}
+        data[key_str] = {'saved': time.time(), 'items': items}
+        try:
+            atomic_write(path, json.dumps(data).encode('utf-8'))
+        except (OSError, ValueError):
+            pass
 
 
 def _dot_get(obj, path: str):
@@ -148,17 +204,7 @@ def _group_by_effort_suffix(items: list, spec: dict) -> list:
     return out
 
 
-def discover_models(name: str, ad: dict, refresh: bool = False) -> list:
-    spec = ad.get('model_discovery')
-    if not isinstance(spec, dict):
-        return []
-    cache_key = (name, json.dumps({'exe': ad.get('exe'), 'spec': spec}, sort_keys=True),
-                 tuple(sorted(ad.get('clear_env') or [])))
-    now = time.monotonic()
-    hit = _MODEL_DISCOVER_CACHE.get(cache_key)
-    if not refresh and hit and now - hit[0] < _MODEL_DISCOVER_TTL:
-        return [dict(m) for m in hit[1]]
-    kind = str(spec.get('kind') or '').strip()
+def _collect_models(name, ad, spec, kind) -> list:
     items: list = []
     try:
         if kind == 'json-file':
@@ -224,12 +270,86 @@ def discover_models(name: str, ad: dict, refresh: bool = False) -> list:
             items = _group_by_effort_suffix(items, spec)
     except (OSError, ValueError, subprocess.SubprocessError, BoardError):
         items = []
-    if not items:
-        cached = _MODEL_DISCOVER_CACHE.get(cache_key)
-        if cached:
-            return [dict(m) for m in cached[1]]
-    _MODEL_DISCOVER_CACHE[cache_key] = (now, items)
-    return [dict(m) for m in items]
+    return items
+
+
+def _refresh_model_cache(name, ad, spec, kind, cache_key, key_str=None, hub_dir=None) -> list:
+    try:
+        items = _collect_models(name, ad, spec, kind)
+        with _MODEL_DISCOVER_LOCK:
+            cached = _MODEL_DISCOVER_CACHE.get(cache_key)
+            if not items and cached:
+                return [dict(m) for m in cached[1]]
+            _MODEL_DISCOVER_CACHE[cache_key] = (time.monotonic(), items)
+        if key_str is not None and items:
+            _write_disk_model_cache(hub_dir, key_str, items)
+        return [dict(m) for m in items]
+    finally:
+        if key_str is not None:
+            with _MODEL_DISCOVER_READY:
+                _MODEL_DISCOVER_INFLIGHT.remove(cache_key)
+                _MODEL_DISCOVER_READY.notify_all()
+
+
+def _discover_cli_non_blocking(name, ad, spec, kind, cache_key, key_str, hub_dir) -> list:
+    with _MODEL_DISCOVER_LOCK:
+        hit = _MODEL_DISCOVER_CACHE.get(cache_key)
+        if hit and time.monotonic() - hit[0] < _CLI_MODEL_DISCOVER_TTL:
+            return [dict(m) for m in hit[1]]
+    disk_hit = _read_disk_model_cache(hub_dir, key_str) if hit is None else None
+    with _MODEL_DISCOVER_LOCK:
+        hit = _MODEL_DISCOVER_CACHE.get(cache_key)
+        now = time.monotonic()
+        if hit is None and disk_hit:
+            saved, items = disk_hit
+            age = max(0.0, time.time() - saved)
+            hit = _MODEL_DISCOVER_CACHE[cache_key] = (now - age, items)
+        if (hit is None or now - hit[0] >= _CLI_MODEL_DISCOVER_TTL) and cache_key not in _MODEL_DISCOVER_INFLIGHT:
+            _MODEL_DISCOVER_INFLIGHT.add(cache_key)
+            worker = threading.Thread(target=_refresh_model_cache,
+                                      args=(name, ad, spec, kind, cache_key, key_str, hub_dir), daemon=True)
+            try:
+                worker.start()
+            except RuntimeError:
+                _MODEL_DISCOVER_INFLIGHT.remove(cache_key)
+        return [dict(m) for m in hit[1]] if hit else []
+
+
+def discover_models(name: str, ad: dict, refresh: bool = False, *, non_blocking: bool = False, hub_dir=None) -> list:
+    spec = ad.get('model_discovery')
+    if not isinstance(spec, dict):
+        return []
+    cache_key = _model_cache_key(name, ad, spec)
+    kind = str(spec.get('kind') or '').strip()
+    if kind not in _CLI_MODEL_DISCOVER_KINDS:
+        with _MODEL_DISCOVER_LOCK:
+            hit = _MODEL_DISCOVER_CACHE.get(cache_key)
+            if not refresh and hit and time.monotonic() - hit[0] < _MODEL_DISCOVER_TTL:
+                return [dict(m) for m in hit[1]]
+        return _refresh_model_cache(name, ad, spec, kind, cache_key)
+
+    key_str = hashlib.sha256(json.dumps(cache_key).encode('utf-8')).hexdigest()
+    if non_blocking and not refresh:
+        return _discover_cli_non_blocking(name, ad, spec, kind, cache_key, key_str, hub_dir)
+    with _MODEL_DISCOVER_READY:
+        while True:
+            hit = _MODEL_DISCOVER_CACHE.get(cache_key)
+            if not refresh and hit and time.monotonic() - hit[0] < _CLI_MODEL_DISCOVER_TTL:
+                return [dict(m) for m in hit[1]]
+            if cache_key not in _MODEL_DISCOVER_INFLIGHT:
+                _MODEL_DISCOVER_INFLIGHT.add(cache_key)
+                break
+            _MODEL_DISCOVER_READY.wait()
+    return _refresh_model_cache(name, ad, spec, kind, cache_key, key_str, hub_dir)
+
+
+def is_discovering(name: str, ad: dict) -> bool:
+    spec = ad.get('model_discovery')
+    if not isinstance(spec, dict):
+        return False
+    cache_key = _model_cache_key(name, ad, spec)
+    with _MODEL_DISCOVER_LOCK:
+        return cache_key in _MODEL_DISCOVER_INFLIGHT
 
 
 def _positive_int(value):
@@ -254,7 +374,7 @@ def effective_ctx_window(ad, model=None, observed=None) -> int | None:
     return _positive_int(ad.get('ctx_window'))
 
 
-def adapters_public(refresh: bool = False, *, hub_dir=None) -> dict:
+def adapters_public(refresh: bool = False, *, hub_dir=None, non_blocking: bool = False) -> dict:
     """What a UI may know about each harness: enough to label seats and offer (never enforce) input hints."""
     fields = ('vendor', 'label', 'parser', 'handle', 'models', 'model_catalog', 'efforts',
               'ctx_window', 'default_access', 'access_meta', 'dispatch', 'seat_presets', 'capabilities')
@@ -269,7 +389,9 @@ def adapters_public(refresh: bool = False, *, hub_dir=None) -> dict:
         except BoardError:
             entry['available'] = False
         if isinstance(v.get('model_discovery'), dict):
-            found = discover_models(k, v, refresh=refresh)
+            found = discover_models(k, v, refresh=refresh, non_blocking=non_blocking, hub_dir=hub_dir)
+            if non_blocking and is_discovering(k, v):
+                entry['discovering'] = True
             if found:
                 entry['model_catalog'] = found
                 entry['models'] = [m['id'] for m in found]

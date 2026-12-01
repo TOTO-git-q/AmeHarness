@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import pytest
 
-from ameharness import adapters, config, contracts, inbox, store, workspace
+from ameharness import adapters, config, contracts, facade, inbox, store, workspace
 
 
 @pytest.fixture
@@ -597,6 +597,57 @@ def test_effective_context_window_prefers_observed_then_local_catalog(tmp_path, 
     assert adapters.effective_ctx_window(ads["codex"], "unknown") == 400000
     assert adapters.effective_ctx_window({"model_catalog": [{"id": "local", "ctx_window": 8000}]}, "local") == 8000
     assert adapters.effective_ctx_window({"ctx_window": -1}, observed=1.5) is None
+
+
+def test_cli_model_discovery_returns_immediately_and_reuses_disk_cache(tmp_path, monkeypatch):
+    script = tmp_path / "models.py"
+    script.write_text(
+        "import time\n"
+        "from pathlib import Path\n"
+        "with Path(__file__).with_suffix('.runs').open('a', encoding='utf-8') as runs:\n"
+        "    runs.write('run\\n')\n"
+        "time.sleep(0.35)\n"
+        "print('slow-model\\tSlow Model')\n",
+        encoding="utf-8",
+    )
+    definition = {"exe": [[sys.executable, str(script)]], "model_discovery": {"kind": "cli-tsv"}}
+    definitions = {name: {"exe": [], "model_discovery": None} for name in adapters.load_adapters(tmp_path)}
+    definitions["slow"] = definition
+    (tmp_path / "adapters.json").write_text(json.dumps(definitions), encoding="utf-8")
+    monkeypatch.setattr(adapters, "_MODEL_DISCOVER_CACHE", {})
+
+    start = time.monotonic()
+    entry = adapters.adapters_public(non_blocking=True, hub_dir=tmp_path)["slow"]
+    assert time.monotonic() - start < 0.25
+    assert entry["discovering"] is True
+    assert "models" not in entry
+    adapters.adapters_public(non_blocking=True, hub_dir=tmp_path)
+
+    deadline = time.monotonic() + 5
+    while adapters.is_discovering("slow", definition) and time.monotonic() < deadline:
+        time.sleep(0.025)
+    entry = adapters.adapters_public(non_blocking=True, hub_dir=tmp_path)["slow"]
+    assert entry["models"] == ["slow-model"]
+    assert "discovering" not in entry
+    assert (tmp_path / "adapter_models_cache.json").is_file()
+
+    with adapters._MODEL_DISCOVER_LOCK:
+        adapters._MODEL_DISCOVER_CACHE.clear()
+    start = time.monotonic()
+    entry = adapters.adapters_public(non_blocking=True, hub_dir=tmp_path)["slow"]
+    assert time.monotonic() - start < 0.25
+    assert entry["models"] == ["slow-model"]
+    assert "discovering" not in entry
+    assert script.with_suffix(".runs").read_text(encoding="utf-8").splitlines() == ["run"]
+
+
+def test_hub_info_can_skip_drives_and_report_active_hub_usage(tmp_path):
+    with facade.hub_pinned(tmp_path):
+        info = facade.hub_info(include_drives=False)
+    assert info["drives"] == []
+    assert info["hub"] == tmp_path.as_posix()
+    assert info["total_bytes"] > 0
+    assert 0 <= info["free_bytes"] <= info["total_bytes"]
 
 
 def test_adapter_fork_uses_source_handle_and_calibrated_cache_ttls(tmp_path, monkeypatch):

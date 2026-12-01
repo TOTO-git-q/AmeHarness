@@ -431,6 +431,16 @@ def read_event(stream):
             fields.clear()
 
 
+def test_http_hub_can_skip_drives_and_adapters_are_available(board):
+    root, _ = board
+    with server(background=False) as (_, _, _, api):
+        info = api("GET", "/api/hub?drives=0")
+        assert info["drives"] == []
+        assert Path(info["hub"]) == root
+        assert info["locked_by_env"] is True
+        assert api("GET", "/api/adapters")["adapters"]["test"]["available"] is True
+
+
 def test_http_sse_mcp_and_super_ame(board):
     root, tree = board
     file = tree / "spaces 中文.txt"

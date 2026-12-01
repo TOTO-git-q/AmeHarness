@@ -1004,3 +1004,12 @@ html.still .bb-row.ngo-shake, html.still .ngo-open, html.still .ngo-pop, html.st
 .dir-h.open .dir-chev { border-width: 6px 4px 0 4px; border-color: var(--ngo-ink-purple) transparent transparent transparent; }
 .dir-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rail-sep { flex: none; height: 0; margin: 4px 0; border-top: 2px dashed var(--ngo-ink-purple); }
+
+.win-loading { display: flex; flex-direction: column; gap: 10px; padding: 14px 12px; min-width: 280px; }
+.win-loading-msg { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ngo-muted); }
+.win-loading-bars { display: flex; flex-direction: column; gap: 8px; }
+.win-loading-bars i { display: block; height: 12px; background: var(--ngo-line-soft); }
+.win-loading-bars i:nth-child(1) { width: 42%; }
+.win-loading-bars i:nth-child(2) { width: 88%; height: 28px; }
+.win-loading-bars i:nth-child(3) { width: 72%; height: 28px; }
+.win-loading-bars i:nth-child(4) { width: 60%; }

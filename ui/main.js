@@ -9,7 +9,7 @@ import { initChat } from './chat.js';
 import { initTopo } from './topo.js';
 import { initStage } from './stage.js';
 import { initWires } from './wires.js';
-import { initWindows, menu, findWin, onWinChange, toggleWindow } from './windows.js';
+import { initWindows, menu, findWin, onWinChange, toggleWindow, closeAll } from './windows.js';
 import { tip } from './tip.js';
 import { kv } from './seatviz.js';
 import { toast } from './toast.js';
@@ -33,130 +33,158 @@ async function pickSession() {
 
 async function boot() {
   const app = document.getElementById('app');
-  const sid = await pickSession();
-  const ui = {};
+  const ui = { openWindow: (name, origin, opts) => ui.store && W.open(name, ui.store, ui, origin, opts) };
   initWindows(document.getElementById('windows'));
   initInspector(document.getElementById('inspector'), ui);
   const titlebar = buildTitlebar(ui);
-  const board = h('main#board');
-  const chatCol = h('section#chat.col');
-  const topoCol = h('section#topo.col');
-  const stageCol = h('section#stage.col');
-  const split1 = h('div.col-splitter', { dataset: { k: '0' }, role: 'separator', 'aria-orientation': 'vertical' });
-  const split2 = h('div.col-splitter', { dataset: { k: '1' }, role: 'separator', 'aria-orientation': 'vertical' });
-  board.append(chatCol, split1, topoCol, split2, stageCol);
+  const board = h('main#board.empty');
+  const loading = h('div.no-session', h('div.ngo-box.ns-card',
+    h('div.win-loading-msg', h('span.typing', h('i'), h('i'), h('i')), h('span', '正在加载工作台…'))));
   fill(app, titlebar.el, board);
+  fill(board, loading);
 
+  const sid = await pickSession();
+  const store = new Store(sid, params);
+  ui.store = store;
+  const switchSession = store.switchSession.bind(store);
   if (!sid) {
     // no session at all: click to open the cabinet (create session / choose storage drive)
-    const store = { api: new Api(null), sessions: [], seats: [], on() {}, emit() {}, sid: null };
-    ui.store = store;
-    ui.openWindow = (name, origin, opts) => W.open(name, store, ui, origin, opts);
     const emptyBox = h('div.no-session',
       h('div.ngo-box.ns-card',
         h('img', { src: '/ui/img/folderopen.png', width: 64, height: 64, alt: '' }),
         h('div.ns-title', '还没有协作会话'),
         h('button.ngo-btn.primary.lg', { onclick: () => toggleWindow('newsession', () => ui.openWindow('newsession', emptyBox)) }, '+ 新建会话'),
         h('button.ngo-btn', { onclick: () => toggleWindow('sessions', () => ui.openWindow('sessions', emptyBox)) }, icon('folderopen', 16), '会话')));
-    board.classList.add('empty');
     fill(board, emptyBox);
     titlebar.paint(null);
+    const api = store.api, quotas = store.quotas;
+    api.adapters().then((ads) => { if (!Object.keys(store.adapters).length) store.adapters = ads; });
+    api.kitIndex().catch(() => null).then((index) => { store._kitIndex ??= index; });
+    api.quotas(false).catch(() => null).then((rows) => { if (Array.isArray(rows) && store.quotas === quotas) store.quotas = rows; });
+    api.hubInfo({ drives: false }).catch(() => null).then((info) => { store._hubInfo ??= info; });
+    let mounting = false;
+    store.switchSession = async (newSid) => {
+      if (!newSid || mounting) return false;
+      mounting = true;
+      closeAll();
+      delete window.__HB_READY;
+      fill(board, loading);
+      try {
+        // The normal store switch updates the URL and boots the session with the warmed caches.
+        if (!await mountWorkspace(newSid)) return false;
+        delete store.switchSession;
+        return true;
+      } finally { mounting = false; }
+    };
     window.__HB_READY = { ok: true, lens: null, step: null, error: null, empty: true };
     return;
   }
 
-  const store = new Store(sid, params);
-  ui.store = store;
-  try { await store.boot(); } catch (e) {
-    fill(board, h('div.no-session.ngo-box', icon('warning', 32), h('span', String(e.message || e))));
-    window.__HB_READY = { ok: false, error: String(e.message || e) };
-    return;
-  }
+  await mountWorkspace(sid);
 
-  /* ---------------------------------------------------------------- ui surface shared by modules */
-  Object.assign(ui, {
-    wires: () => {},
-    openSeat: (id, origin, tab) => W.openSeatWin(store, ui, id, origin, tab),
-    openWindow: (name, origin, opts) => W.open(name, store, ui, origin, opts),
-    // a file anchor clicked anywhere opens on the stage — unfolding the stage first when it is folded away
-    openRef: (ref) => { if (ui.layout?.collapsed) ui.layout.setCollapsed(false); ui.stage?.openRef(ref); },
-    setRecipient: (id) => ui.chat?.setRecipient(id),
-    pickSeat: (anchor, cb, cur) => menu(anchor, store.seats.map((s) => ({
-      node: h('span.menu-seat', h('i.dot', { style: { background: seatColor(s.id) } }),
-        h('span.ms-main', h('span.ms-name', s.label || s.id), h('small.ms-sub', modelDisplay(store.adapters, s.harness, s.model, s.effort)))),
-      on: s.id === cur, act: () => cb(s.id) }))),
-    stopTurn: async (seat, turn) => {
-      try { await store.api.stop(seat, turn || null); toast(`已请求停止 ${store.label(seat)}`, 'ok', 2200); }
-      catch (e) { toast(`停止失败：${e.message}`, 'bad'); }
-    },
-    menu,
-    flashEntry: (seq) => {
-      const el = document.querySelector(`.badge[data-seq="${seq}"], .sticky[data-seq="${seq}"]`);
-      if (el) { el.scrollIntoView({ block: 'nearest' }); el.classList.remove('ngo-shake'); void el.offsetWidth; el.classList.add('ngo-shake'); }
-      else ui.openWindow('ledger', null, { seq });
-    },
-    stageAnchor: (anchor, w) => ui.stage?.anchorHover(anchor, w),
-    stageHint: (seat) => ui.stage?.hint(seat),
-    stageReady: () => maybeReady(),
-  });
+  async function mountWorkspace(targetSid) {
+    try {
+      if (targetSid === store.sid) await store.boot();
+      else await switchSession(targetSid);
+    } catch (e) {
+      fill(board, h('div.no-session.ngo-box', icon('warning', 32), h('span', String(e.message || e))));
+      window.__HB_READY = { ok: false, error: String(e.message || e) };
+      return false;
+    }
 
-  let readySet = false;
-  function maybeReady() {
-    if (readySet) return;
-    const st = window.__HB_STAGE_READY;
-    if (!st) return;
-    readySet = true;
-    setTimeout(() => { ui.wires(); window.__HB_READY = { ...st, session: store.sid, caps: { ...store.api.caps } }; }, 250);
-  }
+    const chatCol = h('section#chat.col');
+    const topoCol = h('section#topo.col');
+    const stageCol = h('section#stage.col');
+    const split1 = h('div.col-splitter', { dataset: { k: '0' }, role: 'separator', 'aria-orientation': 'vertical' });
+    const split2 = h('div.col-splitter', { dataset: { k: '1' }, role: 'separator', 'aria-orientation': 'vertical' });
+    board.classList.remove('empty');
+    fill(board, chatCol, split1, topoCol, split2, stageCol);
 
-  ui.layout = initLayout(board, [split1, split2], ui, store);
-  initChat(chatCol, store, ui);
-  initTopo(topoCol, store, ui);
-  ui.stage = initStage(stageCol, store, ui);
-  const draw = initWires(board, store, ui);
-  ui.wires = rafThrottle(draw);
-  ui.layout.onChange(() => { titlebar.paint(store); ui.wires(); });
-  ui.layout.sync();
-  titlebar.paint(store);
-  store.on('state', () => { ui.layout.sync(); titlebar.paint(store); ui.wires(); });
-  store.on('steps', () => { ui.layout.sync(); });
-  // the wires read no live data; a live event only matters to them when a turn starts or ends (nodes and the rail can
-  // move then). Redrawing them on every streamed chunk re-measured the whole page each frame (2026-11-30: 84% CPU)
-  let liveTurns = '';
-  let liveBlocked = -1;
-  store.on('live', () => {
-    const sig = [...store.live.values()].map((L) => L.id + ':' + L.status).join(',');
-    if (sig !== liveTurns) { liveTurns = sig; ui.wires(); }
-    const blk = store.blockedCount?.() ?? 0;
-    if (blk !== liveBlocked) { liveBlocked = blk; titlebar.paint(store); }
-    titlebar.paintStop(store);
-  });
-  store.on('targets', () => { ui.layout.sync(); titlebar.paint(store); });
-  store.on('sessions', () => titlebar.paint(store));
-  store.on('approvals', () => titlebar.paint(store));
-  store.on('browser', () => titlebar.paint(store));
-  store.on('v2', () => titlebar.paint(store));
-  store.on('session-switched', () => {
-    document.body.classList.toggle('archived', store.archived);
+    /* ---------------------------------------------------------------- ui surface shared by modules */
+    Object.assign(ui, {
+      wires: () => {},
+      openSeat: (id, origin, tab) => W.openSeatWin(store, ui, id, origin, tab),
+      // a file anchor clicked anywhere opens on the stage — unfolding the stage first when it is folded away
+      openRef: (ref) => { if (ui.layout?.collapsed) ui.layout.setCollapsed(false); ui.stage?.openRef(ref); },
+      setRecipient: (id) => ui.chat?.setRecipient(id),
+      pickSeat: (anchor, cb, cur) => menu(anchor, store.seats.map((s) => ({
+        node: h('span.menu-seat', h('i.dot', { style: { background: seatColor(s.id) } }),
+          h('span.ms-main', h('span.ms-name', s.label || s.id), h('small.ms-sub', modelDisplay(store.adapters, s.harness, s.model, s.effort)))),
+        on: s.id === cur, act: () => cb(s.id) }))),
+      stopTurn: async (seat, turn) => {
+        try { await store.api.stop(seat, turn || null); toast(`已请求停止 ${store.label(seat)}`, 'ok', 2200); }
+        catch (e) { toast(`停止失败：${e.message}`, 'bad'); }
+      },
+      menu,
+      flashEntry: (seq) => {
+        const el = document.querySelector(`.badge[data-seq="${seq}"], .sticky[data-seq="${seq}"]`);
+        if (el) { el.scrollIntoView({ block: 'nearest' }); el.classList.remove('ngo-shake'); void el.offsetWidth; el.classList.add('ngo-shake'); }
+        else ui.openWindow('ledger', null, { seq });
+      },
+      stageAnchor: (anchor, w) => ui.stage?.anchorHover(anchor, w),
+      stageHint: (seat) => ui.stage?.hint(seat),
+      stageReady: () => maybeReady(),
+    });
+
+    let readySet = false;
+    function maybeReady() {
+      if (readySet) return;
+      const st = window.__HB_STAGE_READY;
+      if (!st) return;
+      readySet = true;
+      setTimeout(() => { ui.wires(); window.__HB_READY = { ...st, session: store.sid, caps: { ...store.api.caps } }; }, 250);
+    }
+
+    ui.layout = initLayout(board, [split1, split2], ui, store);
+    initChat(chatCol, store, ui);
+    initTopo(topoCol, store, ui);
+    ui.stage = initStage(stageCol, store, ui);
+    const draw = initWires(board, store, ui);
+    ui.wires = rafThrottle(draw);
+    ui.layout.onChange(() => { titlebar.paint(store); ui.wires(); });
     ui.layout.sync();
     titlebar.paint(store);
-    ui.wires();
-  });
-  store.on('conn', (c) => document.body.classList.toggle('offline', !c));
-  document.body.classList.toggle('archived', store.archived);
-  store.on('state', () => document.body.classList.toggle('archived', store.archived));
+    store.on('state', () => { ui.layout.sync(); titlebar.paint(store); ui.wires(); });
+    store.on('steps', () => { ui.layout.sync(); });
+    // the wires read no live data; a live event only matters to them when a turn starts or ends (nodes and the rail can
+    // move then). Redrawing them on every streamed chunk re-measured the whole page each frame (2026-11-30: 84% CPU)
+    let liveTurns = '';
+    let liveBlocked = -1;
+    store.on('live', () => {
+      const sig = [...store.live.values()].map((L) => L.id + ':' + L.status).join(',');
+      if (sig !== liveTurns) { liveTurns = sig; ui.wires(); }
+      const blk = store.blockedCount?.() ?? 0;
+      if (blk !== liveBlocked) { liveBlocked = blk; titlebar.paint(store); }
+      titlebar.paintStop(store);
+    });
+    store.on('targets', () => { ui.layout.sync(); titlebar.paint(store); });
+    store.on('sessions', () => titlebar.paint(store));
+    store.on('approvals', () => titlebar.paint(store));
+    store.on('browser', () => titlebar.paint(store));
+    store.on('v2', () => titlebar.paint(store));
+    store.on('session-switched', () => {
+      document.body.classList.toggle('archived', store.archived);
+      ui.layout.sync();
+      titlebar.paint(store);
+      ui.wires();
+    });
+    store.on('conn', (c) => document.body.classList.toggle('offline', !c));
+    document.body.classList.toggle('archived', store.archived);
+    store.on('state', () => document.body.classList.toggle('archived', store.archived));
 
-  // deep links: seat=<id> win=<name> inspect=<turn>
-  setTimeout(() => {
-    if (params.get('seat') && store.seat(params.get('seat'))) ui.openSeat(params.get('seat'), document.querySelector(`.node[data-seat="${CSS.escape(params.get('seat'))}"]`), params.get('tab'));
-    if (params.get('win')) ui.openWindow(params.get('win'), null, {});
-    if (params.get('inspect')) ui.inspectTurn?.(params.get('inspect'), 'prompt');
-  }, 60);
+    // deep links: seat=<id> win=<name> inspect=<turn>
+    setTimeout(() => {
+      if (params.get('seat') && store.seat(params.get('seat'))) ui.openSeat(params.get('seat'), document.querySelector(`.node[data-seat="${CSS.escape(params.get('seat'))}"]`), params.get('tab'));
+      if (params.get('win')) ui.openWindow(params.get('win'), null, {});
+      if (params.get('inspect')) ui.inspectTurn?.(params.get('inspect'), 'prompt');
+    }, 60);
 
-  maybeReady();
-  // Test hooks for the shell's own automated runs (drive scripts). Not left on the window otherwise: the object
-  // holds the API client, and whatever is shown on the stage can reach this window.
-  if (window.hbShell?.headless) window.__HB = { store, ui };
+    maybeReady();
+    // Test hooks for the shell's own automated runs (drive scripts). Not left on the window otherwise: the object
+    // holds the API client, and whatever is shown on the stage can reach this window.
+    if (window.hbShell?.headless) window.__HB = { store, ui };
+    return true;
+  }
 }
 
 /* ---------------------------------------------------------------- column widths + stage fold / wide */
