@@ -608,7 +608,7 @@ def test_adapter_fork_uses_source_handle_and_calibrated_cache_ttls(tmp_path, mon
     assert codex["handle"] == "stream" and "{new_handle}" not in json.dumps(codex["fork"])
     assert not adapters.resume_switches_handle(codex)
     monkeypatch.setattr(adapters, "cli_probe", lambda *_args, **_kw: {
-        "argv": ["codex"], "optional_unavailable": {"fork": {}}, "signals": []})
+        "argv": ["codex"], "optional_unavailable": {"fork": {}, "new": {}}, "signals": []})
     command = adapters.prepare_cli_argv(tmp_path, "codex", "fork", {
         "handle": "source-handle", "new_handle": "unused", "model": "sol", "effort": None, "cwd": "project",
         "add_dir": ["scratch", "out"], "image": [], "receipt_schema": "receipt.json",
@@ -616,8 +616,22 @@ def test_adapter_fork_uses_source_handle_and_calibrated_cache_ttls(tmp_path, mon
     }, access="write", adapter=codex)["argv"]
     assert command == [
         "codex", "exec", "-s", "workspace-write", "-C", "project", "--add-dir", "scratch", "--add-dir", "out",
-        "fork", "source-handle", "-m", "sol", "-c", "approval_policy=never", "--ignore-user-config",
-        "-c", "windows.sandbox=unelevated", "--skip-git-repo-check", "--json", "--output-schema", "receipt.json", "-"]
+        "fork", "source-handle", "-m", "sol", "-c", "approval_policy=never",
+        "-c", "windows.sandbox=unelevated", "--skip-git-repo-check", "--json", "--ignore-user-config",
+        "--output-schema", "receipt.json", "-"]
+    max_codex = adapters.prepare_cli_argv(tmp_path, "codex", "new", {
+        "model": "sol", "effort": None, "cwd": "project", "add_dir": ["scratch"], "image": [],
+        "receipt_schema": "", "mcp_args": [], "extra_args": []}, access="max", adapter=codex)["argv"]
+    assert "--ignore-user-config" not in max_codex and "danger-full-access" in max_codex
+    claude = ads["claude"]
+    assert "--safe-mode" in adapters.prepare_cli_argv(tmp_path, "claude", "new", {
+        "new_handle": "h-1", "model": "opus", "effort": None, "cwd": "project", "add_dir": [], "image_dir": [],
+        "mcp_args": [], "extra_args": []}, access="read", adapter=claude)["argv"]
+    assert "WebSearch,WebFetch" in ",".join(adapters.access_spec(claude, {"access": "read"})["args"])
+    max_claude = adapters.prepare_cli_argv(tmp_path, "claude", "new", {
+        "new_handle": "h-2", "model": "opus", "effort": None, "cwd": "project", "add_dir": [], "image_dir": [],
+        "mcp_args": [], "extra_args": []}, access="max", adapter=claude)["argv"]
+    assert "--safe-mode" not in max_claude and "--permission-mode" in max_claude
 
 
 def test_cli_probe_tracks_script_subcommands_and_fails_closed(foundation, tmp_path):

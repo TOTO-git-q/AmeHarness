@@ -298,13 +298,20 @@ const textEl = last && last.querySelector(C.response_text);
 const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], snack-bar-container, .mat-mdc-snack-bar-container')].map(d => d.innerText).join('\\n');
 const pageText = editor ? dialogs : document.body?.innerText;
 const hit = (words, text) => (words || []).find(w => low(text).includes(low(w))) || null;
+// the line that says it, so the person reads when it comes back ("Tasks will be available again on Dec 1 at 5:26 AM")
+const said = (words, text) => { const w = hit(words, text); if (!w) return null;
+  const lines = String(text || '').split('\n').map(x => x.trim()).filter(Boolean);
+  const i = lines.findIndex(x => low(x).includes(low(w)));
+  return lines.slice(i, i + 2).join(' ').slice(0, 200) || w; };
 const m = location.pathname.match(new RegExp('^(?:' + C.conversation_rx + ')$'));
 return {host: location.host, url: location.href, convo: m ? m[1] : null, editor: !!editor,
         loaded: document.readyState === 'complete',
         blocked: C.signin_hosts.includes(location.host) ? 'sign-in' : hit(C.blocked, pageText),
         // a quota notice is a dialog, or a short reply that already stopped; a reply that only talks about limits
         // ("已达到上限" while reviewing this driver) is not one (cloud review, 2026-12-01)
-        limit: hit(C.limit, dialogs) || (last && !labelled(C.stop_label_rx) && (textEl ? textEl.innerText : '').length < (C.limit_reply_chars || 200)
+        // with the input box gone, a usage-limit banner under the conversation is the reason (2026-12-01: Task
+        // mode's allowance ran out, the box went grey and the model button fell back to Hydrogen)
+        limit: said(C.limit, dialogs) || (!editor ? said(C.limit, pageText) : null) || (last && !labelled(C.stop_label_rx) && (textEl ? textEl.innerText : '').length < (C.limit_reply_chars || 200)
                ? hit(C.limit, last.innerText.slice(0, 400)) : null),
         responses: resp.length, queries: document.querySelectorAll(C.user_query).length, ids: exIds, fresh: !!last,
         stop: !!labelled(C.stop_label_rx), animating: !!(last && last.querySelector(C.animating)),
@@ -395,38 +402,59 @@ def wait_ready(b, page, conversation=None):
                 verified |= bool(conversation and actual == conversation)
                 if s.get('editor') and (not conversation or actual == conversation):
                     return s
+                if s.get('limit'):  # the box is grey because the allowance is used up: say so now, not after the timeout
+                    raise RuntimeError(f'Gemini 网页额度用完了：{s["limit"]}')
             time.sleep(1)
         if not verified:
             break
     raise InputNotReady('Gemini 网页输入框暂未就绪（超时）')
 
 
-def choose(b, page, word):
-    """Open the mode menu and click the entry that shows `word` (a model or a thinking level)."""
+def choose(b, page, word, verify=True):
+    """Open the mode menu and click the entry that shows `word` (a model or a thinking level). Returns None when the
+    page is on it, or a note when it could not be picked: the turn then goes on with whatever the page shows (a menu
+    that renders late in a background tab, or an entry missing for a while, used to throw the whole turn away,
+    2026-12-01)."""
     if not word:
-        return
-    btn = None
-    for _ in range(15):  # the button renders a little after the input box, slower still in a background tab
-        btn = rect(b, page, f'return document.querySelector({J(CFG["mode_button"])});')
-        if btn:
-            break
-        time.sleep(1)
+        return None
+    want = word.lower()
+    current = lambda: str(b.js(page, f'const e = document.querySelector({J(CFG["mode_button"])});'
+                                     f'return e ? (e.innerText || "") : "";') or '').strip()
+    find_item = (f'return [...document.querySelectorAll({J(CFG["menu_items"])})]'
+                 f'.find(e => (e.innerText || "").toLowerCase().includes({J(want)}));')
+    for attempt in range(3):
+        btn = None
+        for _ in range(15):  # the button renders a little after the input box, slower still in a background tab
+            btn = rect(b, page, f'return document.querySelector({J(CFG["mode_button"])});')
+            if btn:
+                break
+            time.sleep(1)
+            b.pump(page)
+        if not btn:
+            return f'找不到切换模型的按钮，按网页现在的设置发'
+        if verify and want in current().lower():
+            return None  # already on it: opening the menu could only change something
+        b.click(page, btn['x'], btn['y'])
+        item = None
+        for _ in range(12):  # the menu items render after the click; give a background tab time
+            time.sleep(0.5)
+            b.pump(page)
+            item = rect(b, page, find_item)
+            if item:
+                break
+        if item:
+            b.click(page, item['x'], item['y'])
+            time.sleep(0.6)
+            b.pump(page)
+        if b.js(page, f'return !!document.querySelector({J(CFG["menu_items"])})') is True:
+            b.call('act', {'page': page, 'kind': 'press', 'key': 'Escape', 'diff': 'none'})
+        if item and (not verify or want in current().lower()):  # the button shows the model, not the level
+            return None
+        time.sleep(1 + attempt)
         b.pump(page)
-    if not btn:
-        raise RuntimeError('找不到切换模型的按钮')
-    b.click(page, btn['x'], btn['y'])
-    time.sleep(0.6)
-    b.pump(page)
-    item = rect(b, page, f'return [...document.querySelectorAll({J(CFG["menu_items"])})]'
-                         f'.find(e => (e.innerText || "").toLowerCase().includes({J(word.lower())}));')
-    if not item:
-        b.call('act', {'page': page, 'kind': 'press', 'key': 'Escape', 'diff': 'none'})
-        raise RuntimeError(f'模型菜单里没有「{word}」')
-    b.click(page, item['x'], item['y'])
-    time.sleep(0.6)
-    b.pump(page)
-    if b.js(page, f'return !!document.querySelector({J(CFG["menu_items"])})') is True:
-        b.call('act', {'page': page, 'kind': 'press', 'key': 'Escape', 'diff': 'none'})
+    now = current()
+    sys.stderr.write(f'[gemini-web] 模型菜单里选不到「{word}」，按网页现在的「{now}」发\n')
+    return f'没选到 {word}，按网页现在的 {now or "设置"} 发'
 
 
 def work_mode(b, page, mode):
@@ -682,13 +710,20 @@ def attach(b, page, files):
 def send(b, page, prompt, before, *, before_click=None, binding_id=None):
     # Pasted, not typed: in this editor a typed line break is Enter, and Enter sends — the first paragraph alone
     # would go out (seen 2026-11-30). A paste keeps every line; the editor turns markdown lists into its own lists.
-    filled = b.js(page, f'const ed = document.querySelector({J(CFG["editor"])}); ed.focus();'
-                        'document.execCommand("selectAll", false, null); document.execCommand("delete", false, null);'
-                        f'const dt = new DataTransfer(); dt.setData("text/plain", {J(prompt)});'
-                        'ed.dispatchEvent(new ClipboardEvent("paste", {clipboardData: dt, bubbles: true, cancelable: true}));'
-                        'await new Promise(r => setTimeout(r, 600)); return ed.innerText;', 60000)
     want = len(CONTENT_RX.sub('', prompt))
-    got = len(CONTENT_RX.sub('', filled)) if isinstance(filled, str) else 0
+    got = 0
+    for attempt in range(3):  # the input box can be gone for a moment (a Task reply still settling, 2026-12-01 t-50)
+        wait_ready(b, page, before.get('convo'))
+        filled = b.js(page, f'const ed = document.querySelector({J(CFG["editor"])}); if (!ed) return null; ed.focus();'
+                            'document.execCommand("selectAll", false, null); document.execCommand("delete", false, null);'
+                            f'const dt = new DataTransfer(); dt.setData("text/plain", {J(prompt)});'
+                            'ed.dispatchEvent(new ClipboardEvent("paste", {clipboardData: dt, bubbles: true, cancelable: true}));'
+                            'await new Promise(r => setTimeout(r, 600)); return ed.innerText;', 60000)
+        got = len(CONTENT_RX.sub('', filled)) if isinstance(filled, str) else 0
+        if got >= 0.95 * want:
+            break
+        time.sleep(2 + 2 * attempt)
+        b.pump(page)
     if got < 0.95 * want:
         raise RuntimeError(f'输入框没收全（{got} / {want} 字）')
     time.sleep(0.5)
@@ -933,8 +968,10 @@ def main():
         submission.bind(page, initial_conversation)
         if not a.conversation:  # the switch is only on a new chat; a conversation keeps the mode it started in
             work_mode(b, page, a.mode or (CFG.get('work_mode') or {}).get('default'))
-        choose(b, page, (CFG.get('models') or {}).get(a.model or '', a.model if a.model and a.model != 'auto' else None))
-        choose(b, page, (CFG.get('efforts') or {}).get(a.effort or '', None))
+        notes = [choose(b, page, (CFG.get('models') or {}).get(a.model or '', a.model if a.model and a.model != 'auto' else None)),
+                 choose(b, page, (CFG.get('efforts') or {}).get(a.effort or '', None), verify=False)]
+        for i, note in enumerate(n for n in notes if n):  # shown in the live feed instead of failing the turn
+            emit({'event': 'step_update', 'step_update': {'step_index': 5 + i, 'step_type': note, 'state': 'DONE'}})
         handle = {'sent': False, 'id': a.conversation}
         if a.conversation:
             emit({'event': 'init', 'conversation_id': a.conversation})
