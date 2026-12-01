@@ -1,0 +1,478 @@
+import base64
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from drivers import gemini_web
+from harness import browser, config, store
+from harness.browser import (
+    BrowserManager,
+    BrowserPaused,
+    import_parent_summary,
+    ingest_subtask_event,
+    list_subtasks,
+    register_subtask,
+    replay_subtask_events,
+)
+from harness.contracts import BoardError
+
+
+HOME = "https://gemini.google.com/app"
+
+
+@pytest.fixture
+def tmp_path():
+    # Inherit the Windows sandbox temp root's ACL, as in test_foundation.py.
+    root = Path(tempfile.gettempdir()).resolve()
+    directory = root / f"browser-{uuid4().hex[:10]}"
+    directory.mkdir()
+    try:
+        yield directory
+    finally:
+        if directory.resolve() == directory and directory.parent == root:
+            shutil.rmtree(config.native_path(directory, force=True))
+
+
+@pytest.fixture
+def hub(tmp_path):
+    root = tmp_path / "hub"
+    store.create_session(root, "Browser and Dot", tmp_path, session_id="session")
+    return root
+
+
+@pytest.fixture
+def tabs(hub, monkeypatch):
+    pages = {
+        target_id: {"id": target_id, "type": "page", "url": HOME,
+                    "webSocketDebuggerUrl": f"ws://127.0.0.1:9222/devtools/page/{target_id}"}
+        for target_id in ("tab-a", "tab-b")
+    }
+    calls = []
+
+    class FakeCDP:
+        def __init__(self, endpoint, port):
+            assert port == 9222
+            self.target = endpoint.rsplit("/", 1)[-1]
+
+        def call(self, method, **params):
+            calls.append((self.target, method, params))
+            return {}
+
+        def next_event(self, method):
+            assert method == "Page.screencastFrame"
+            return {"sessionId": len(calls), "data": "ZnJhbWU="}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(browser, "_cdp_json", lambda port, path: list(pages.values()))
+    monkeypatch.setattr(browser, "_CDP", FakeCDP)
+    manager = BrowserManager(hub, frame_limit=2)
+    instance = manager.register_external(9222)["id"]
+    for seat in ("a", "b"):
+        manager.bind("session", seat, instance, f"tab-{seat}", binding_id=seat)
+    return manager, instance, pages, calls
+
+
+def test_managed_lifecycle_uses_isolated_profile_and_only_stops_owned_process(hub, tmp_path, monkeypatch):
+    app = tmp_path / "local" / "BrowserOS" / "Application"
+    app.mkdir(parents=True)
+    exe = app / "chrome.exe"
+    exe.touch()
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.delenv("HB_BROWSEROS_EXE", raising=False)
+    manager = BrowserManager(hub)
+    process_table = {}
+    launches = []
+
+    class Process:
+        pid = 1234
+
+        def __init__(self, argv, **kwargs):
+            launches.append(argv)
+            process_table[self.pid] = 5678
+            profile = Path(next(arg.partition("=")[2] for arg in argv if arg.startswith("--user-data-dir=")))
+            assert profile == hub / "browseros_profile"
+            (profile / "DevToolsActivePort").write_text("41738\n/devtools/browser/managed\n", encoding="ascii")
+
+        def poll(self):
+            return None if self.pid in process_table else 0
+
+        def terminate(self):
+            del process_table[self.pid]
+
+        def wait(self, timeout):
+            assert timeout > 0 and self.poll() == 0
+
+    monkeypatch.setattr(browser.subprocess, "Popen", Process)
+    monkeypatch.setattr(browser, "process_create_time", process_table.get)
+    monkeypatch.setattr(browser, "_cdp_json", lambda port, path: {
+        "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/browser/managed"
+    })
+    external = manager.register_external(9999)
+    managed = manager.start()
+    assert managed["owned"] == 1 and managed["cdp_port"] == 41738 and managed["pid_ctime"] == 5678
+    assert launches[0][0] == str(exe)
+    assert "--remote-debugging-address=127.0.0.1" in launches[0]
+    assert "--window-position=-32000,-32000" in launches[0]
+    assert BrowserManager(hub).start()["id"] == managed["id"]
+    assert len(launches) == 1 and not manager.stop(external["id"])
+    assert manager.stop(managed["id"]) and process_table == {}
+    assert not manager.stop(managed["id"])
+    with closing(store.connect(hub)) as db:
+        assert dict(db.execute("SELECT owned, status FROM browser_instances WHERE id=?", (external["id"],))
+                    .fetchone()) == {"owned": 0, "status": "running"}
+
+    restarted = manager.start()
+    process_table[1234] = 9876
+    assert manager.stop(restarted["id"])
+    assert process_table == {1234: 9876}
+
+
+def test_failed_launch_is_recorded_and_explicit_executable_is_used(hub, tmp_path, monkeypatch):
+    exe = tmp_path / "custom-browser.exe"
+    exe.touch()
+
+    def fail_launch(argv, **kwargs):
+        assert argv[0] == str(exe)
+        raise OSError("execution failed")
+
+    monkeypatch.setattr(browser.subprocess, "Popen", fail_launch)
+    with pytest.raises(OSError, match="execution failed"):
+        BrowserManager(hub, exe=exe).start()
+    with closing(store.connect(hub)) as db:
+        assert db.execute("SELECT status FROM browser_instances").fetchone()["status"] == "failed"
+
+
+def test_binding_exclusivity_and_page_identity(tabs):
+    manager, instance, pages, _ = tabs
+    with pytest.raises(BoardError, match="already in use"):
+        manager.bind("session", "other", instance, "tab-a")
+    pages["tab-c"] = {"id": "tab-c", "type": "worker", "url": HOME}
+    with pytest.raises(BoardError, match="could not be verified"):
+        manager.bind("session", "other", instance, "tab-c")
+
+
+def test_bounded_screencast_acks_and_stops_each_capture(tabs):
+    manager, _, _, calls = tabs
+    captures = [manager.capture_frame("a") for _ in range(3)]
+    assert manager.frames("a") == captures[1:]
+    assert manager.frames("b") == []
+    assert [method for _, method, _ in calls] == [
+        "Page.startScreencast", "Page.screencastFrameAck", "Page.stopScreencast",
+    ] * 3
+    assert calls[4][2] == {"sessionId": captures[1]["sessionId"]}
+
+
+def test_takeover_gates_all_seats_and_persists_until_original_tab_returns(tabs):
+    manager, _, pages, calls = tabs
+    manager.capture_frame("b")
+    manager.send_input("a", "mouse", type="mouseMoved", x=9, y=7)
+    assert calls[-1] == ("tab-a", "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 9, "y": 7})
+    assert manager.begin_takeover("a")["takeover_active"] == 1
+    restarted = BrowserManager(manager.hub_dir)
+    assert restarted.begin_takeover("a")["takeover_active"] == 1
+    count = len(calls)
+    with pytest.raises(BrowserPaused):
+        restarted.begin_takeover("b")
+    with pytest.raises(BrowserPaused):
+        restarted.send_input("b", "keyboard", type="keyDown", key="Enter")
+    with pytest.raises(BoardError, match="requires active takeover"):
+        restarted.send_input("b", "text", human=True, text="wrong tab")
+    assert manager.capture_frame("b") is None and manager.frames("b") == []
+    assert len(calls) == count
+
+    pages["tab-a"]["url"] = "https://accounts.google.com/signin"
+    restarted.send_input("a", "keyboard", human=True, type="keyDown", key="Enter")
+    restarted.send_input("a", "text", human=True, text="human input")
+    assert calls[-1] == ("tab-a", "Input.insertText", {"text": "human input"})
+    with pytest.raises(BoardError, match="different URL"):
+        restarted.end_takeover("a")
+    original = pages.pop("tab-a")
+    with pytest.raises(BoardError, match="could not be verified"):
+        restarted.end_takeover("a")
+    with pytest.raises(BrowserPaused):
+        manager.record_submission("b", "job", 1)
+    pages["tab-a"] = {**original, "url": HOME}
+    assert restarted.end_takeover("a")["takeover_active"] == 0
+    assert manager.capture_frame("b") is not None
+
+
+def test_takeover_drains_inflight_automation_and_driver_skips_pump(tabs, monkeypatch):
+    manager, _, _, _ = tabs
+    monkeypatch.setenv("HARNESS_HUB_DIR", str(manager.hub_dir))
+    driver = gemini_web.Browser("unused")
+    entered, requested, release = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+
+    def mcp_call(name, args, timeout):
+        calls.append(name)
+        if name == "act":
+            entered.set()
+            assert release.wait(3)
+
+    monkeypatch.setattr(driver, "_call", mcp_call)
+
+    def takeover():
+        requested.set()
+        return manager.begin_takeover("a")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        action = pool.submit(driver.click, 7, 10, 20)
+        assert entered.wait(3)
+        handover = pool.submit(takeover)
+        try:
+            assert requested.wait(3) and not handover.done()
+            with closing(store.connect(manager.hub_dir)) as db:
+                assert db.execute("SELECT takeover_active FROM browser_bindings WHERE id='a'").fetchone()[0] == 0
+        finally:
+            release.set()
+        action.result(timeout=3)
+        assert handover.result(timeout=3)["takeover_active"] == 1
+
+    driver.pump(7)
+    with pytest.raises(BrowserPaused):
+        driver.js(7, "document.body.click()")
+    with pytest.raises(BrowserPaused):
+        driver.click(7, 10, 20)
+    assert calls == ["act"]
+    manager.end_takeover("a")
+    driver.pump(7)
+    assert calls == ["act", "screenshot"]
+
+
+def test_takeover_flag_reaches_a_driver_subprocess(tabs, monkeypatch):
+    manager, _, _, _ = tabs
+    monkeypatch.setenv("HARNESS_HUB_DIR", str(manager.hub_dir))
+    code = """
+from drivers.gemini_web import Browser
+driver = Browser("an endpoint that must never be opened during takeover")
+driver.pump(7)
+assert driver.n == 0
+"""
+    manager.begin_takeover("a")
+    result = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+
+
+def test_submission_recovery_uses_tab_job_and_ordinal(tabs):
+    manager, _, pages, _ = tabs
+    assert manager.record_submission("a", "job", 1)["should_send"]
+    recovered = BrowserManager(manager.hub_dir)
+    assert not recovered.record_submission("a", "job", 1)["should_send"]
+    assert recovered.reconcile_binding("a", "job", 1, observed_ordinal=0)["submission_state"] == "pending"
+    with pytest.raises(BoardError, match="ordinal"):
+        recovered.reconcile_binding("a", "job", 1, observed_ordinal=2)
+    with pytest.raises(BoardError, match="must be reconciled"):
+        recovered.record_submission("a", "job", 2)
+    with pytest.raises(BoardError, match="identity"):
+        recovered.confirm_submission("a", "different-job", 1)
+    pages["tab-a"]["url"] = url = f"{HOME}/abcdef01"
+    pages["tab-b"]["url"] = f"{HOME}/abcdef02"
+    with pytest.raises(BoardError, match="different URL"):
+        recovered.confirm_submission("a", "job", 1, page_url=pages["tab-b"]["url"], conversation_id="abcdef02")
+    with pytest.raises(BoardError, match="absent from the verified tab URL"):
+        recovered.confirm_submission("a", "job", 1, page_url=url, conversation_id="abcdef02")
+    confirmed = recovered.confirm_submission("a", "job", 1, page_url=url, conversation_id="abcdef01")
+    assert confirmed["submission_state"] == "confirmed" and confirmed["conversation_id"] == "abcdef01"
+    assert recovered.confirm_submission("a", "job", 1) == confirmed
+    assert not recovered.record_submission("a", "job", 1)["should_send"]
+    assert recovered.record_submission("a", "job", 2)["message_ordinal"] == 2
+    assert recovered.record_submission("b", "job-b", 1)["message_ordinal"] == 1
+
+
+def test_submission_and_dot_writes_can_roll_back_with_caller_transaction(tabs):
+    manager, _, _, _ = tabs
+    hub = manager.hub_dir
+    with pytest.raises(RuntimeError, match="rollback"):
+        with store.write_transaction(hub) as db:
+            assert manager.record_submission("a", "job", 1, conn=db)["should_send"]
+            register_subtask(hub, "session", "dot", conn=db)
+            ingest_subtask_event(hub, "session", "dot", 1, event_id="start", kind="start", conn=db)
+            raise RuntimeError("rollback")
+    assert list_subtasks(hub, "session") == [] and replay_subtask_events(hub, "session") == []
+    assert manager.record_submission("a", "job", 1)["should_send"]
+
+
+def test_dot_journal_replays_hub_order_and_dedups_within_session_task_attempt(hub, tmp_path):
+    store.create_session(hub, "Other session", tmp_path, session_id="other")
+    for session_id, task, attempt in (("session", "a", 1), ("session", "a", 2), ("session", "b", 1), ("other", "a", 1)):
+        register_subtask(hub, session_id, task, attempt, parent_turn_id="parent", acceptance=["gate"])
+    event = {"event_id": "shared", "producer_seq": 2, "kind": "completed", "payload": {"a": 1, "b": 2}}
+    first = ingest_subtask_event(hub, "session", "a", 1, event)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        keys = [("session", "a", 2), ("session", "b", 1), ("other", "a", 1), ("session", "b", 1)]
+        parallel = list(pool.map(lambda key: ingest_subtask_event(hub, *key, event), keys))
+    assert parallel[1]["hub_seq"] == parallel[3]["hub_seq"]
+    dup = ingest_subtask_event(hub, "session", "a", 1, {**event, "payload": {"b": 2, "a": 1}})
+    assert dup["dedup"] and dup["hub_seq"] == first["hub_seq"]
+    late = ingest_subtask_event(hub, "session", "a", 1, event_id="start", producer_seq=1, kind="start")
+    events = replay_subtask_events(hub, "session")
+    assert [row["hub_seq"] for row in events] == sorted(row["hub_seq"] for row in events)
+    assert len(events) == 4
+    assert [row["hub_seq"] for row in replay_subtask_events(hub, "session", first["hub_seq"], "a")] == [
+        parallel[0]["hub_seq"], late["hub_seq"],
+    ]
+    assert list_subtasks(hub, "session", task_id="a")[0]["status"] == "completed"
+    assert register_subtask(hub, "session", "a", parent_turn_id="parent", acceptance=["gate"])["status"] == "completed"
+    with pytest.raises(BoardError, match="different inputs"):
+        register_subtask(hub, "session", "a", parent_turn_id="another")
+
+
+def test_dot_conflicts_keep_both_payloads_without_overwriting(hub):
+    register_subtask(hub, "session", "a")
+    first = ingest_subtask_event(hub, "session", "a", 1, event_id="same", kind="start", payload={"body": "old"})
+    changed = ingest_subtask_event(hub, "session", "a", 1, event_id="same", kind="completed", payload={"body": "new"})
+    assert changed["hub_seq"] == first["hub_seq"] and changed["conflict"]
+    retry = ingest_subtask_event(hub, "session", "a", 1, event_id="same", kind="completed", payload={"body": "new"})
+    assert retry["hub_seq"] == first["hub_seq"] and retry["conflict"] and retry["dedup"]
+    assert list_subtasks(hub, "session")[0]["status"] == "running"
+    assert replay_subtask_events(hub, "session")[0]["payload"] == {"body": "old"}
+    with closing(store.connect(hub)) as db:
+        row, = db.execute("SELECT existing_payload_json, incoming_payload_json FROM subtask_conflicts").fetchall()
+    assert json.loads(row[0])["payload"] == {"body": "old"}
+    assert json.loads(row[1])["payload"] == {"body": "new"}
+
+
+@pytest.mark.parametrize("claim", [
+    {"provenance": "gate_verified"}, {"source": "gate_verified"}, {"kind": "gate_verified"},
+    {"payload": {"receipts": [{"provenance": "gate_verified"}]}},
+])
+def test_dot_rejects_forged_provenance(hub, claim):
+    register_subtask(hub, "session", "a", parent_turn_id="parent")
+    with pytest.raises(BoardError, match="independent Hub evidence"):
+        ingest_subtask_event(hub, "session", "a", 1, {"event_id": "fake", "kind": "start", **claim})
+    with pytest.raises(BoardError, match="independent Hub evidence"):
+        register_subtask(hub, "session", "fake", provenance="gate_verified")
+    with pytest.raises(BoardError, match="independent Hub evidence"):
+        import_parent_summary(hub, "session", "parent", [{"task_id": "a", **claim}])
+    assert replay_subtask_events(hub, "session") == []
+
+
+def test_parent_summary_is_idempotent_and_bound_to_parent(hub):
+    register_subtask(hub, "session", "a", parent_turn_id="parent")
+    register_subtask(hub, "session", "b", parent_turn_id="other")
+    report = {"task_id": "a", "status": "completed", "artifact_ref": "report.md"}
+    with pytest.raises(BoardError, match="does not belong"):
+        import_parent_summary(hub, "session", "parent", [report, {"task_id": "b"}])
+    assert replay_subtask_events(hub, "session") == []
+    event, = import_parent_summary(hub, "session", "parent", [report])
+    again, = import_parent_summary(hub, "session", "parent", [report])
+    assert again["dedup"] and again["hub_seq"] == event["hub_seq"]
+    assert event["source"] == "parent_summary" and event["artifact_ref"] == "report.md"
+    task, = list_subtasks(hub, "session", parent_turn_id="parent")
+    assert task["status"] == "completed" and task["provenance"] == "parent_summary"
+
+
+def test_dot_writes_pause_during_takeover_and_resume_after_handback(tabs):
+    manager, _, _, _ = tabs
+    hub = manager.hub_dir
+    register_subtask(hub, "session", "b", parent_turn_id="parent")
+    manager.begin_takeover("a")
+    with pytest.raises(BrowserPaused):
+        register_subtask(hub, "session", "new")
+    with pytest.raises(BrowserPaused):
+        ingest_subtask_event(hub, "session", "b", 1, event_id="start", kind="start")
+    with pytest.raises(BrowserPaused):
+        import_parent_summary(hub, "session", "parent", [{"task_id": "b"}])
+    assert replay_subtask_events(hub, "session") == []
+    manager.end_takeover("a")
+    assert not ingest_subtask_event(hub, "session", "b", 1, event_id="start", kind="start")["dedup"]
+
+
+@pytest.mark.parametrize("tab_b_updates", [True, False])
+def test_concurrent_gemini_tabs_ignore_each_others_history_links(monkeypatch, tab_b_updates):
+    class Clock(threading.local):
+        def __init__(self):
+            self.now = 0
+
+        def time(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+    monkeypatch.setattr(gemini_web, "time", Clock())
+    monkeypatch.setitem(gemini_web.CFG, "poll_sec", 1)
+    monkeypatch.setitem(gemini_web.CFG, "stable_polls", 2)
+    arrivals = threading.Barrier(2)
+    polls = {"a": 0, "b": 0}
+    handles = {page: {"sent": False, "id": None} for page in polls}
+    ids = {"a": "abcdef01", "b": "abcdef02"}
+    emitted = []
+
+    class Driver:
+        def pump(self, page):
+            pass
+
+    def tab_state(driver, page, seen):
+        polls[page] += 1
+        if polls[page] == 1:
+            arrivals.wait(timeout=3)
+        conversation = ids[page] if polls[page] >= 4 and (page == "a" or tab_b_updates) else None
+        other = "b" if page == "a" else "a"
+        return {"host": "gemini.google.com", "convo": conversation, "fresh": True, "text": page,
+                "stop": False, "animating": False, "footer": 1, "responses": 1,
+                "links": [f"/app/{ids[other]}", f"/app/{ids[page]}"]}
+
+    monkeypatch.setattr(gemini_web, "state", tab_state)
+    monkeypatch.setattr(gemini_web, "emit", lambda event: emitted.append((threading.current_thread().name, event)))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(gemini_web.answer, Driver(), page, {"ids": [], "links": []}, handle, stream_text=False)
+                for page, handle in handles.items()]
+        for job in jobs:
+            job.result(timeout=3)
+    assert handles["a"] == {"sent": True, "id": ids["a"]}
+    assert handles["b"] == ({"sent": True, "id": ids["b"]} if tab_b_updates else {"sent": False, "id": None})
+    assert {event["conversation_id"] for _, event in emitted} == ({ids["a"], ids["b"]} if tab_b_updates else {ids["a"]})
+
+
+def test_cdp_websocket_handles_interleaved_fragmented_events():
+    received = []
+
+    class Debugger(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def frame(self, opcode, data, *, final=True):
+            self.wfile.write(bytes(((0x80 if final else 0) | opcode, len(data))) + data)
+
+        def do_GET(self):
+            key = self.headers["Sec-WebSocket-Key"]
+            accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+            self.send_response(101)
+            self.send_header("Sec-WebSocket-Accept", accept.decode())
+            self.end_headers()
+            flags, size = self.rfile.read(2)
+            assert flags == 0x81 and size & 0x80
+            mask = self.rfile.read(4)
+            raw = self.rfile.read(size & 127)
+            command = json.loads(bytes(byte ^ mask[i % 4] for i, byte in enumerate(raw)))
+            received.append(command)
+            self.frame(1, b'{"method":"Example.', final=False)
+            self.frame(0, b'event","params":{"val":9}}')
+            self.frame(1, json.dumps({"id": command["id"], "result": {"ok": True}}).encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Debugger) as server:
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        port = server.server_port
+        try:
+            with closing(browser._CDP(f"ws://127.0.0.1:{port}/devtools/page/a", port)) as cdp:
+                assert cdp.call("Example.command", text="hello") == {"ok": True}
+                assert cdp.next_event("Example.event") == {"val": 9}
+        finally:
+            server.shutdown()
+            serving.join(timeout=3)
+    assert received == [{"id": 1, "method": "Example.command", "params": {"text": "hello"}}]

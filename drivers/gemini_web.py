@@ -26,12 +26,16 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
+from contextlib import nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tool_proxy import ToolProxy, run_loop  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from harness.browser import BrowserPaused, automation_guard  # noqa: E402
 
 CFG = json.loads(Path(__file__).with_name('gemini_web.json').read_text(encoding='utf-8'))
 MARKERS = re.compile(r'^\[(?:END_)?UNTRUSTED_PAGE_CONTENT[^\]]*\].*$', re.M)
@@ -72,8 +76,14 @@ class Browser:
 
     def __init__(self, url):
         self.url, self.n, self.session = url, 0, None
+        self.hub_dir = os.environ.get('HARNESS_HUB_DIR') or os.environ.get('HARNESS_BOARD_HUB')
 
     def call(self, name, args, timeout=90):
+        guard = automation_guard(self.hub_dir) if self.hub_dir else nullcontext()
+        with guard:
+            return self._call(name, args, timeout)
+
+    def _call(self, name, args, timeout):
         self.n += 1
         args = dict(args)
         if self.session:
@@ -135,7 +145,7 @@ class Browser:
             self.call('screenshot', {'page': page, 'format': 'jpeg', 'quality': int(p.get('quality', 10)),
                                      'size': {'width': int(p.get('width', 160)), 'height': int(p.get('height', 120))}},
                       timeout=15)
-        except RuntimeError:
+        except (BrowserPaused, RuntimeError):
             pass
 
 
@@ -171,7 +181,7 @@ const textEl = last && last.querySelector(C.response_text);
 const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], snack-bar-container, .mat-mdc-snack-bar-container')].map(d => d.innerText).join('\\n');
 const pageText = editor ? dialogs : document.body.innerText;
 const hit = (words, text) => (words || []).find(w => low(text).includes(low(w))) || null;
-const m = location.pathname.match(new RegExp(C.conversation_rx));
+const m = location.pathname.match(new RegExp('^(?:' + C.conversation_rx + ')$'));
 return {host: location.host, convo: m ? m[1] : null, editor: !!editor,
         blocked: C.signin_hosts.includes(location.host) ? 'sign-in' : hit(C.blocked, pageText),
         // a quota notice is a dialog, or a short reply that already stopped; a reply that only talks about limits
@@ -183,8 +193,7 @@ return {host: location.host, convo: m ? m[1] : null, editor: !!editor,
         task_end: !!(last && C.task_end && last.querySelector(C.task_end)),
         footer: last ? last.querySelectorAll('button').length : 0,
         text: textEl ? textEl.innerText : '',
-        thinking: last && C.thinking && last.querySelector(C.thinking) ? last.querySelector(C.thinking).innerText : '',
-        links: [...document.querySelectorAll('a[href*="/app/"]')].slice(0, 30).map(a => a.getAttribute('href'))};
+        thinking: last && C.thinking && last.querySelector(C.thinking) ? last.querySelector(C.thinking).innerText : ''};
 '''
 
 
@@ -195,6 +204,19 @@ def state(b, page, seen=None):
     if s.get('blocked'):
         raise NeedsPerson(f'Gemini 网页要人来处理（{s["blocked"]}），标签页留着，处理好再重试')
     return s
+
+
+def tab_conversation(s):
+    """Conversation ID derived by STATE_JS from the requested tab's own URL."""
+    if s.get('host') != urllib.parse.urlsplit(CFG['url']).netloc:
+        raise NeedsPerson('Gemini 标签页已离开预期网站')
+    conversation = s.get('convo')
+    if isinstance(conversation, str):
+        path = urllib.parse.urlsplit(CFG['conversation_url'].format(id=conversation)).path
+        match = re.fullmatch(CFG['conversation_rx'], path)
+        if match and match[1] == conversation:
+            return conversation
+    return None
 
 
 def rect(b, page, code):
@@ -585,6 +607,7 @@ def answer(b, page, before, handle, *, stream_text=True):
     poll, need = float(CFG.get('poll_sec', 2)), int(CFG.get('stable_polls', 2))
     end = time.time() + float(CFG.get('answer_timeout_sec', 1800))
     shown, last_len, stable = '', -1, 0
+    handle_deadline = None
     labels = {str(x).strip().lower() for x in CFG.get('code_labels') or []}
     th = CFG.get('thinking_steps') or {}
     skip = re.compile(th['skip_rx'], re.I) if th.get('skip_rx') else None
@@ -598,9 +621,12 @@ def answer(b, page, before, handle, *, stream_text=True):
                                                                            'footer', 'convo')}) + f' len={len(s.get("text") or "")}\n')
         if s.get('limit'):
             raise RuntimeError(f'Gemini 网页额度用完了（{s["limit"]}）')
-        if s['convo'] and not handle['sent']:
-            emit({'event': 'init', 'conversation_id': s['convo']})
-            handle.update(sent=True, id=s['convo'])
+        conversation = tab_conversation(s)
+        if conversation and handle['id'] not in (None, conversation):
+            raise NeedsPerson('Gemini 标签页的对话已变化')
+        if conversation and not handle['sent']:
+            emit({'event': 'init', 'conversation_id': conversation})
+            handle.update(sent=True, id=conversation)
         if not s.get('fresh') if before.get('ids') is not None else s['responses'] <= before['responses']:
             continue
         # Task mode thinks for tens of seconds before it writes: its step titles go to the live feed as they appear,
@@ -625,13 +651,12 @@ def answer(b, page, before, handle, *, stream_text=True):
         stable = stable + 1 if done and len(text) == last_len else 0
         last_len = len(text)
         if done and stable >= need - 1:
-            if not handle['sent']:  # the address only changes on paint; the history list has it already
-                fresh = [h for h in s['links'] if h not in before['links']]
-                m = re.search(CFG['conversation_rx'], fresh[0]) if fresh else None
-                if m:
-                    emit({'event': 'init', 'conversation_id': m.group(1)})
-                    handle.update(sent=True, id=m.group(1))
-            return
+            if handle['sent']:
+                return
+            # A freshly completed reply can paint before the tab updates its URL.
+            handle_deadline = handle_deadline or min(end, time.time() + 4 * poll)
+            if time.time() + poll >= handle_deadline:
+                return
     raise RuntimeError('等 Gemini 网页回答超时')
 
 
@@ -679,15 +704,20 @@ def main():
     b = Browser(os.environ.get('HB_BROWSEROS_MCP') or CFG['mcp'])
     try:
         b.call('tabs', {'action': 'list'})
+        url = CFG['conversation_url'].format(id=a.conversation) if a.conversation else CFG['url']
+        page = int(re.search(r'\d+', b.call('tabs', {'action': 'new', 'url': url, 'background': True})).group())
+    except BrowserPaused as ex:
+        fail(str(ex), 4)
     except Unavailable:
         fail('连不上 BrowserOS（要先打开 BrowserOS 浏览器）', 2)
-    url = CFG['conversation_url'].format(id=a.conversation) if a.conversation else CFG['url']
-    page = int(re.search(r'\d+', b.call('tabs', {'action': 'new', 'url': url, 'background': True})).group())
     keep = False
     try:
         before = wait_ready(b, page)
-        if a.conversation and before['convo'] != a.conversation:
+        initial_conversation = tab_conversation(before)
+        if a.conversation and initial_conversation != a.conversation:
             fail(f'打不开原来的对话 {a.conversation}', 3)
+        if not a.conversation and initial_conversation:
+            raise NeedsPerson('Gemini 新标签页已绑定到其他对话')
         if not a.conversation:  # the switch is only on a new chat; a conversation keeps the mode it started in
             work_mode(b, page, a.mode or (CFG.get('work_mode') or {}).get('default'))
         choose(b, page, (CFG.get('models') or {}).get(a.model or '', a.model if a.model and a.model != 'auto' else None))
@@ -724,6 +754,7 @@ def main():
         long_dir = []
 
         def ask(message):
+            nonlocal keep
             # the page's input box takes about 137 000 characters (2026-11-30: 13 whole files in one round of the
             # read-only tools came to 204 845 and the paste fell short): a longer message goes as an attached file,
             # with a short note in the box. The file lives in a temp folder, never in the project.
@@ -741,6 +772,7 @@ def main():
             # The kernel can recover a reply from streamed text if the driver exits early.
             # Only a bundle reply whose digest matched may reach that channel.
             answer(b, page, pre, handle, stream_text=not a.bundle)
+            keep = not handle['sent']
             return final_markdown(b, page, pre.get('ids'))
 
         cfg_tools = CFG.get('tools') or {}
@@ -756,8 +788,10 @@ def main():
         if a.bundle:
             text = verified_bundle_reply(text, digest)
             emit({'event': 'step_update', 'step_update': {'step_index': 3, 'step_type': 'SHA-256 ' + digest, 'state': 'DONE'}})
+        if keep:
+            sys.stderr.write('[gemini-web] 对话地址尚未确认，保留原标签页\n')
         emit({'event': 'result', 'result': {'status': 'SUCCESS', 'response': text}})
-    except NeedsPerson as ex:
+    except (BrowserPaused, NeedsPerson) as ex:
         keep = True
         fail(str(ex), 4)
     except Unavailable:
