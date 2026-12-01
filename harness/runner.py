@@ -10,17 +10,21 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from uuid import uuid4
 
-from . import adapters, config, engine, inbox, markers, mcp_bridge, prompt, receipt, store, workspace, worktrees
+from . import adapters, browser, config, engine, inbox, markers, mcp_bridge, prompt, receipt, store, workspace, worktrees
 from .contracts import BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, coalescible_prefix, now_iso
 
 SETTLE_STEPS = ("reply", "markers", "acts", "requeue", "turn_end", "relay", "next")
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+_LIVE_DETAILS = {"compact", "rate_limit_backoff", "plan_update", "subagent"}
+_CALL_FIELDS = {"scope", "input", "cache_read", "cache_write", "output", "reasoning", "thinking",
+                "total_tokens", "cost_usd", "call_id"}
 
 
 def _launch_lock(root, sid):
@@ -194,15 +198,29 @@ class _TurnActivity:
         self.silence_warned = False
         self.last_error = None
         self.error_count = 0
+        self.last_tail = {}
 
     def fields(self):
         return {"last_event_at": self.last_event_at, "current_action": self.action}
 
+    def _touch(self):
+        self.last_event = time.monotonic()
+        self.last_event_at = now_iso()
+        self.silence_warned = False
+
+    def observe_output(self, source, output=None, *, private=False, limit=200):
+        tail = ""
+        if isinstance(output, str):
+            tail = next((line.strip() for line in reversed(output.splitlines()) if line.strip()), "")
+        with self.lock:
+            self._touch()
+            if tail and self.last_event - self.last_tail.get(source, -math.inf) >= 1:
+                self.last_tail[source] = self.last_event
+                self.publish("cmd_tail", "" if private else tail[-limit:], {**self.fields(), "stream": source})
+
     def observe(self, ev, value, data, *, private=False):
         with self.lock:
-            self.last_event = time.monotonic()
-            self.last_event_at = now_iso()
-            self.silence_warned = False
+            self._touch()
             if ev in ("tool", "tool_end"):
                 self.action = str(data.get("tool") or ("tool" if private else value))[:200]
             elif ev not in ("usage", "file", "handle"):
@@ -231,7 +249,7 @@ class _TurnActivity:
 
 
 def _stream(argv, cwd, env, stdin_bytes, td, timeout, on_line, on_start, live_in=None, *,
-            should_stop=lambda: False, launch_lock=None, on_idle=lambda: None):
+            should_stop=lambda: False, launch_lock=None, on_idle=lambda: None, on_output=lambda *_: None):
     """Tee raw output while feeding stdin. Return (exit code, timed out, stopped)."""
     stdout_path = config.native_path(td / "events.jsonl")
     stderr_path = config.native_path(td / "stderr.log")
@@ -273,14 +291,34 @@ def _stream(argv, cwd, env, stdin_bytes, td, timeout, on_line, on_start, live_in
         except (OSError, ValueError):
             pass
 
-    def pump(source, path, callback=None):
+    def pump(source, path, name, callback=None):
+        def emit(raw):
+            if abort.is_set():
+                return
+            line = raw.decode("utf-8", "replace").rstrip("\r")
+            if callback is None:
+                on_output(name, line)
+            elif callback(line) == "abort":
+                abort.set()
+
+        pending = bytearray()
         with source, path.open("ab") as target:
-            for raw in iter(source.readline, b""):
+            for raw in iter(source.read1, b""):
                 target.write(raw)
                 target.flush()
-                if callback is not None and not abort.is_set():
-                    if callback(raw.decode("utf-8", "replace").rstrip("\r\n")) == "abort":
-                        abort.set()
+                on_output(name)
+                lines = raw.split(b"\n")
+                pending.extend(lines[0])
+                if len(lines) > 1:
+                    complete = [pending, *lines[1:-1]]
+                    if callback is None:
+                        emit(b"\n".join(complete))
+                    else:
+                        for line in complete:
+                            emit(line)
+                    pending = bytearray(lines[-1])
+            if pending:
+                emit(pending)
 
     def worker(work, *args):
         try:
@@ -290,7 +328,7 @@ def _stream(argv, cwd, env, stdin_bytes, td, timeout, on_line, on_start, live_in
             abort.set()
 
     threads = [threading.Thread(target=worker, args=args, daemon=True) for args in (
-        (feed,), (pump, process.stdout, stdout_path, on_line), (pump, process.stderr, stderr_path))]
+        (feed,), (pump, process.stdout, stdout_path, "stdout", on_line), (pump, process.stderr, stderr_path, "stderr"))]
     for thread in threads:
         thread.start()
     stopped = timed_out = False
@@ -444,7 +482,9 @@ class _LiveInput:
                             and (queue_id is None or row["id"] == queue_id) and not row.get(ev)), None)
             if not pending:
                 return
-            pending[ev] = True
+            states = ("written", ev) if ev == "consumed" and not pending["written"] else (ev,)
+            for state in states:
+                pending[state] = True
             if pending["consumed"]:
                 pending["state"] = "consumed"
             elif pending["written"]:
@@ -453,8 +493,12 @@ class _LiveInput:
             if db.execute("SELECT 1 FROM turn_queue WHERE session_id=? AND id=?",
                           (self.sid, pending["id"])).fetchone():
                 _update_entry_delivery(db, self.sid, pending["seq"], "injected" if pending["consumed"] else "written")
-            _add_live(db, self.sid, self.tid, turn["seat_id"], "inject", "",
-                      {"seq": pending["seq"], "state": ev})
+            for state in states:
+                _add_live(db, self.sid, self.tid, turn["seat_id"], "inject", "",
+                          {"seq": pending["seq"], "state": state})
+                _add_live(db, self.sid, self.tid, turn["seat_id"],
+                          "inject_acked" if state == "consumed" else "inject_written",
+                          data={"seq": pending["seq"], "queue_id": pending["id"]})
             store._defer_projection(db, self.root, self.sid)
         _sync_live(self.root, self.sid, self.tid)
 
@@ -510,16 +554,63 @@ def _prepare_argv(root, name, adapter, mode, access, values):
     return {"argv": adapters.resolve_exe(name, adapter) + adapters.expand_args(adapter[mode], settings), "signals": []}
 
 
-def _lease_mode(turn, seat, ad):
+def _ctx_window(ad, model, observed):
+    effective = getattr(adapters, "effective_ctx_window", None)
+    return effective(ad, model=model, observed=observed) if effective else observed or ad.get("ctx_window")
+
+
+def _lease_plan(turn, seat, ad, *, hub_dir=None):
     lease = seat.get("lease") or {}
     fork = seat.get("forked_from") or {}
-    if not turn["fresh"]:
+    extra = seat.get("extra") or seat
+    golden = extra.get("golden_lease") or {}
+    golden_handle = golden.get("handle") if ad.get("fork") and golden.get("harness") in (None, seat["harness"]) else None
+    if golden_handle and (turn.get("extra") or turn).get("fork_from_golden"):
+        return "fork", golden_handle, None
+    if not turn.get("fresh"):
         if lease.get("handle") and ad.get("resume") and lease.get("harness") in (None, seat["harness"]):
-            return "resume", lease["handle"]
+            policy = {**(config.dflt("seat", "lease_policy", hub_dir=hub_dir) or {}), **(seat.get("lease_policy") or {})}
+            reason = "compact" if policy.get("rotate_on_compact") and lease.get("compacted") else None
+            ratio, ctx = policy.get("max_ctx_ratio"), lease.get("ctx_tokens")
+            if reason is None and type(ratio) in (int, float) and 0 < ratio <= 1 and type(ctx) in (int, float) and ctx > 0:
+                window = _ctx_window(ad, turn.get("model") or seat.get("model"), lease.get("ctx_window"))
+                if type(window) in (int, float) and window > 0 and ctx / window >= ratio:
+                    reason = "ctx_limit"
+            if reason:
+                return ("fork", golden_handle, reason) if golden_handle and extra.get("use_golden_fork") else ("new", None, reason)
+            return "resume", lease["handle"], None
         if (fork.get("handle") and ad.get("fork") and not lease and not seat.get("past_leases")
                 and fork.get("harness") in (None, seat["harness"])):
-            return "fork", fork["handle"]
-    return "new", None
+            return "fork", fork["handle"], None
+    return "new", None, None
+
+
+def _lease_mode(turn, seat, ad):
+    return _lease_plan(turn, seat, ad)[:2]
+
+
+def _read_lease_log(ad, handle):
+    read = getattr(adapters, "read_session_log", None)
+    if not read or not handle:
+        return {}
+    try:
+        return read(ad, handle) or {}
+    except OSError:
+        # The baseline adapter reads a resolved path. The new contract accepts a handle.
+        locate = getattr(adapters, "session_log_path", None)
+        with suppress(OSError):
+            if locate and (path := locate(ad, handle)):
+                return read(ad, path) or {}
+    return {}
+
+
+def _bridge_subagent(root, sid, turn, value, data):
+    ingest = getattr(browser, "ingest_subtask_event", None)
+    if ingest and data.get("task_id") and data.get("event_id"):
+        with suppress(BoardError, OSError, sqlite3.Error, ValueError, TypeError):
+            ingest(root, sid, parent_turn_id=turn["id"], task_id=data["task_id"], event_id=data["event_id"],
+                   attempt_id=data.get("attempt_id", 1), status=data.get("status") or "running",
+                   summary=data.get("summary") or value, payload=data.get("payload"))
 
 
 def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stopped, deadline):
@@ -535,9 +626,14 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
         handoff = prompt.project_handoff(db, sid, turn["project_id"]) if turn["project_id"] else None
     triggers = [turn["trigger_seq"], *(turn.get("drained") or [])]
     prompt_seat = {**seat, "cwd": cwd, "worktree_dir": None}
+    golden = (seat.get("extra") or seat).get("golden_lease") or {}
+    if mode == "fork" and golden.get("handle") == handle:
+        prompt_seat["forked_from"] = golden
+    prompt_metadata = {}
     text, cursor, notes, images = prompt.build_prompt(root, sid, prompt_seat, mode, rows=rows, seats=seats, receipt=rmode,
                                                      trigger_seqs=triggers, session=session, adapter=ad,
-                                                     meta_brief=turn.get("meta_brief"), handoff=handoff)
+                                                     meta_brief=turn.get("meta_brief"), handoff=handoff,
+                                                     metadata=prompt_metadata)
     env = _extra_environment(root, sid, tid, seat, ad, td)
     mcp_args = _turn_mcp(root, sid, turn, seat, ad, td, env)
     if env.get("HARNESS_MCP_URL"):
@@ -559,16 +655,35 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
     native_schema = any(arg == "--output-schema" or arg.startswith("--output-schema=") for arg in argv)
     with store.write_transaction(root) as db:
         _turn_fields(db, sid, tid, images_json=store.dumps(images))
-        _extend_turn(db, sid, tid, mode=mode, argv=argv, trigger_reason=turn.get("trigger_reason") or mode)
+        _extend_turn(db, sid, tid, mode=mode, argv=argv, trigger_reason=turn.get("trigger_reason") or mode,
+                     **prompt_metadata)
     parser = adapters.make_parser(ad)
     live_input = _LiveInput(root, sid, turn, session, ad) if ad.get("live_input") and ad.get("stdin_json") else None
     finals, chunks, errors, evidence = [], [], [], {}
     usage = reported_handle = native = None
-    wrote = terminal_error = lost = acted = False
+    wrote = terminal_error = lost = acted = compacted = False
     activity = _TurnActivity(lambda ev, value, data: _live(root, sid, turn, ev, value, data))
+    live_limit = int(config.dflt("turn", "live_tool_chars", 200, hub_dir=root) or 200)
+    record_call = getattr(store, "record_api_call", None)
+    call_lock = threading.Lock()
+    last_call_live, pending_call = -math.inf, None
+
+    def flush_call(*, force=False):
+        nonlocal last_call_live, pending_call
+        with call_lock:
+            if pending_call is not None and (force or time.monotonic() - last_call_live >= 0.5):
+                _live(root, sid, turn, "usage", data=pending_call)
+                last_call_live, pending_call = time.monotonic(), None
+
+    def on_idle():
+        activity.check_silence()
+        flush_call()
+
+    def on_output(source, line=None):
+        activity.observe_output(source, line, private=rmode == "json", limit=live_limit)
 
     def consume(events):
-        nonlocal usage, reported_handle, native, wrote, terminal_error, lost, acted
+        nonlocal usage, reported_handle, native, wrote, terminal_error, lost, acted, compacted, pending_call
         for ev, value, data in events:
             data = data or {}
             telemetry = activity.observe(ev, value, data, private=rmode == "json")
@@ -608,28 +723,54 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
             elif ev == "usage":
                 if usage is None or usage.get("scope") != "turn" or data.get("scope") == "turn":
                     usage = data
+                if data.get("scope") == "call":
+                    if record_call:
+                        with suppress(BoardError, OSError, sqlite3.Error, ValueError, TypeError):
+                            record_call(root, sid, tid, seat_id, {"harness": turn["harness"], "model": turn["model"], **data})
+                    with call_lock:
+                        pending_call = {**{key: data[key] for key in _CALL_FIELDS if key in data}, **telemetry}
+                    flush_call()
+                    continue
+                flush_call(force=True)
+            elif ev == "compact":
+                compacted = True
+            elif ev == "subagent":
+                _bridge_subagent(root, sid, turn, value, data)
+            elif ev == "cmd_tail":
+                on_output("stderr" if data.get("stream") == "stderr" else "stdout", value or data.get("output"))
             elif ev == "quota":
                 adapters.record_stream_quota(root, turn["harness"], (ev, value, data))
             acted |= ev in ("tool", "tool_end", "file", "final") or ev == "text" and not data.get("raw")
-            if ev in ("text", "thinking", "tool", "tool_end", "file", "usage"):
+            if ev in _LIVE_DETAILS:
+                _live(root, sid, turn, ev, str(value or "")[:live_limit], {**data, **telemetry})
+            elif ev in ("text", "thinking", "tool", "tool_end", "file", "usage"):
                 if ev in ("tool", "tool_end"):
-                    limit = int(config.dflt("turn", "live_tool_chars", 200, hub_dir=root) or 200)
                     if rmode == "json":
                         data = {key: data[key] for key in ("tool", "is_error", "exit_code") if key in data}
                         value = ""
-                    _live(root, sid, turn, ev, value[:limit], {**data, **telemetry})
+                    _live(root, sid, turn, ev, value[:live_limit], {**data, **telemetry})
                 elif rmode != "json" or ev in ("file", "usage"):
                     _live(root, sid, turn, ev, value, {**data, **telemetry})
         return None
 
     def on_line(line):
-        # Some adapters can carry explicit acknowledgments in an otherwise opaque wire event.
-        if live_input and line.startswith("{"):
+        events = parser.feed_line(line)
+        if getattr(parser, "json_lines", False) and line.lstrip().startswith("{"):
             with suppress(ValueError):
                 wire = json.loads(line)
-                if isinstance(wire, dict) and (wire.get("event") or wire.get("type")) == "input_consumed":
-                    live_input.acknowledge(wire.get("input_consumed") or wire)
-        return consume(parser.feed_line(line))
+                name = wire.get("event") or wire.get("type")
+                if isinstance(name, str) and not any(ev == name for ev, _, _ in events):
+                    # Accept the normalized wire envelope even when the dialect parser omits it.
+                    if name in _LIVE_DETAILS or name in ("cmd_tail", "input_consumed"):
+                        body = wire.get(name) or wire.get("data") or wire
+                        if isinstance(body, dict):
+                            events = [*events, (name, wire.get("text") or body.get("text") or "", body)]
+                item = wire.get("item")
+                if isinstance(item, dict) and isinstance(item.get("aggregated_output"), str):
+                    on_output("stdout", item["aggregated_output"])
+        elif line.strip():
+            on_output("stdout", line)
+        return consume(events)
 
     def on_start(process, identity):
         telemetry = activity.observe("start", "", {})
@@ -644,8 +785,10 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
     rc, timed_out, was_stopped = _stream(argv, cwd, env, adapters.stdin_payload(ad, text), td,
                                          deadline - time.monotonic(),
                                          on_line, on_start, live_input, should_stop=stopped,
-                                         launch_lock=_launch_lock(root, sid), on_idle=activity.check_silence)
+                                         launch_lock=_launch_lock(root, sid), on_idle=on_idle,
+                                         on_output=on_output)
     consume(parser.finish())
+    flush_call(force=True)
     raw = "\n\n".join(store.dumps(part) if isinstance(part, dict) else part
                       for part in finals if isinstance(part, dict) or isinstance(part, str) and part.strip())
     if not finals:
@@ -671,10 +814,22 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
     old = seat.get("lease") or {}
     lease = None
     if status == "done":
-        lease = {"handle": reported_handle or new_handle or handle, "cursor": cursor, "harness": seat["harness"],
-                 "born": (old.get("born") if mode == "resume" else None) or now_iso(),
+        final_handle = reported_handle or new_handle or handle
+        observed = _read_lease_log(ad, final_handle)
+        previous = old if mode == "resume" and final_handle == handle else {}
+        ctx = observed.get("ctx") if observed.get("ctx") is not None else previous.get("ctx_tokens")
+        win = _ctx_window(ad, turn["model"], observed.get("window") or previous.get("ctx_window"))
+        context = {"ctx_tokens": ctx, "ctx_window": win,
+                   "compacted": bool(compacted or observed.get("compacted") or previous.get("compacted"))}
+        touched = now_iso()
+        lease = {"handle": final_handle, "cursor": cursor, "harness": seat["harness"],
+                 "born": (old.get("born") if mode == "resume" else None) or touched, "touched": touched,
                  "turns": (old.get("turns", 0) if mode == "resume" else 0) + 1, "mode": mode,
-                 "seen": old.get("seen", []) if mode == "resume" else []}
+                 "seen": old.get("seen", []) if mode == "resume" else [], **context}
+        if usage is not None or ctx is not None or win is not None or context["compacted"]:
+            usage = {**(usage or {}), **context}
+    elif compacted:
+        usage = {**(usage or {}), "compacted": True}
     return {"status": status, "rc": rc, "reply": raw, "usage": usage, "signals": list(dict.fromkeys(notes)),
             "error": error, "lease": lease, "native": native, "lost": lost, "evidence": evidence, "wrote": wrote}
 
@@ -774,7 +929,10 @@ def execute_turn(hub_dir, session_id, turn_id, *, synchronous=True):
                 _probe(root, sid, turn, scope, exclusive)
                 with closing(store.connect(root)) as db:
                     baseline = db.execute("SELECT COALESCE(MAX(n),0) FROM steps WHERE session_id=?", (sid,)).fetchone()[0]
-                cli_mode, handle = _lease_mode(turn, seat, adapter)
+                cli_mode, handle, rotation_reason = _lease_plan(turn, seat, adapter, hub_dir=root)
+                if rotation_reason:
+                    with store.write_transaction(root) as db:
+                        _extend_turn(db, sid, tid, rotation_reason=rotation_reason)
                 result = _run_attempt(root, sid, turn, session, seat, adapter, scope, cli_mode, handle, stopped, deadline)
                 if result["lost"] and cli_mode != "new" and not stopped() and time.monotonic() < deadline:
                     result = _run_attempt(root, sid, turn, session, seat, adapter, scope, "new", None, stopped, deadline)
@@ -1193,6 +1351,8 @@ def _requeue_step(root, sid, turn, plan, db):
                        "WHERE session_id=? AND target_queue_id=?", (turn["id"], sid, item["id"]))
         elif db.execute("SELECT 1 FROM turn_queue WHERE session_id=? AND id=?", (sid, item["id"])).fetchone():
             _update_entry_delivery(db, sid, item["seq"], "queued")
+            _add_live(db, sid, turn["id"], turn["seat_id"], "inject_requeued",
+                      data={"seq": item["seq"], "queue_id": item["id"]})
 
 
 def _turn_end_step(root, sid, turn, plan, db):
@@ -1200,11 +1360,14 @@ def _turn_end_step(root, sid, turn, plan, db):
     seat = _seat(db, sid, turn["seat_id"])
     before = (seat or {}).get("lease")
     if lease and seat:
+        if not lease.get("touched"):
+            lease["touched"] = now_iso()
         lease["seen"] = list(dict.fromkeys([*lease.get("seen", []), *(
             item["seq"] for item in turn["injected"] or [] if item["state"] == "consumed")]))
         history = seat["past_leases"] or []
         if before and lease["mode"] != "resume":
-            history = [*history, {**before, "ended": plan["ended"], "reason": "fresh"}]
+            reason = turn.get("rotation_reason") or before.get("rotation_reason") or "fresh"
+            history = [*history, {**before, "ended": plan["ended"], "reason": reason}]
         db.execute("UPDATE seats SET lease_json=?,past_leases_json=? WHERE session_id=? AND id=?",
                    (store.dumps(lease), store.dumps(history), sid, turn["seat_id"]))
     status = "stopped" if turn["stop_requested"] else plan["status"]
@@ -1212,6 +1375,10 @@ def _turn_end_step(root, sid, turn, plan, db):
     _turn_fields(db, sid, turn["id"], ended_at=plan["ended"], exit_code=plan["rc"], usage_json=store.dumps(plan["usage"]),
                  steps_json=store.dumps(plan["steps"]), waiting_on_json=None, lease_after_json=store.dumps(lease),
                  error_text="stopped" if status == "stopped" else plan["error"], signals_json=store.dumps(signals))
+    context = {key: value for key, value in (plan["usage"] or {}).items()
+               if key in ("ctx_tokens", "ctx_window", "compacted")}
+    if context:
+        _extend_turn(db, sid, turn["id"], **context)
     workspace.release_workspace_lock(root, sid, turn["id"], conn=db)
     mcp_bridge.revoke_turn_token(root, session_id=sid, turn_id=turn["id"], conn=db)
 
@@ -1275,8 +1442,8 @@ def _promote(root, sid, seat, db, *, overrides=None):
     return child
 
 
-def _next_step(root, sid, turn, plan, db):
-    tid, seat_id = turn["id"], turn["seat_id"]
+def _finish_turn(sid, turn, plan, db):
+    tid = turn["id"]
     status = "stopped" if turn["stop_requested"] else plan["status"]
     signals = list(dict.fromkeys([*(turn["signals"] or []), *(["stopped"] if status == "stopped" else [])]))
     late_stop = status == "stopped" and plan["status"] != "stopped"
@@ -1296,6 +1463,10 @@ def _next_step(root, sid, turn, plan, db):
                  signals_json=store.dumps(signals), delivery_status=delivery, frozen_outcome_json=store.dumps(plan))
     verdict = {key: plan[key] for key in ("claimed_receipt_status", "process_exit_code", "effective_delivery_status")}
     _extend_turn(db, sid, tid, **verdict)
+
+
+def _next_step(root, sid, turn, plan, db):
+    tid, seat_id, status = turn["id"], turn["seat_id"], turn["status"]
     released = db.execute("UPDATE seats SET running_turn=NULL WHERE session_id=? AND id=? AND running_turn=?",
                           (sid, seat_id, tid)).rowcount
     child = None
@@ -1314,7 +1485,8 @@ def _next_step(root, sid, turn, plan, db):
         if child is None:
             child = _promote(root, sid, seat_id, db)
     _add_live(db, sid, tid, seat_id, "end", status, {"status": status, "exit_code": plan["rc"],
-              "reply_seq": turn["reply_seq"], "delivery_status": delivery, "signals": signals, **verdict,
+              "reply_seq": turn["reply_seq"], "delivery_status": turn["delivery_status"], "signals": turn["signals"],
+              **{key: plan[key] for key in ("claimed_receipt_status", "process_exit_code", "effective_delivery_status")},
               **({"next_turn": child} if child else {})})
     return child
 
@@ -1336,15 +1508,10 @@ def _project_end(root, sid, tid):
         _extend_turn(db, sid, tid, end_projected=True, reproject_reply=None)
 
 
-def _notify_engine(root, sid, tid):
-    try:
-        result = engine.on_turn_finished(root, sid, tid)
-        for admission in (result or {}).get("fired", []):
-            spawn_admitted(root, sid, admission)
-        with store.write_transaction(root) as db:
-            _extend_turn(db, sid, tid, engine_notified=True)
-    except Exception as error:
-        print(f"[runner] engine turn_end {sid}/{tid}: {error!r}", file=sys.stderr)
+def _notify_engine(root, sid, tid, db):
+    result = engine.on_turn_finished(root, sid, tid, conn=db)
+    children = [admission["turn"]["id"] for admission in (result or {}).get("fired", []) if admission.get("turn")]
+    _extend_turn(db, sid, tid, engine_notified=True, **({"engine_turns": children} if children else {}))
 
 
 def settle(hub_dir, session_id, turn_id, outcome=None, *, roots=()):
@@ -1353,13 +1520,32 @@ def settle(hub_dir, session_id, turn_id, outcome=None, *, roots=()):
     if outcome is not None:
         with store._projection_lock(config.turn_dir(root, sid, tid) / ".freeze.lock"):
             _freeze(root, sid, tid, outcome, roots)
-    for name, handler in _STEPS.items():
+    def apply(name, db):
+        turn = store.get_turn(root, sid, tid, conn=db)
+        _effect(db, sid, tid, f"step:{name}", name,
+                lambda: _STEPS[name](root, sid, turn, turn["frozen_outcome"], db))
+        store._defer_projection(db, root, sid)
+
+    for name in ("reply", "markers"):
         with store.write_transaction(root) as db:
             turn = store.get_turn(root, sid, tid, conn=db)
             if turn["status"] != "settling":
                 break
-            _effect(db, sid, tid, f"step:{name}", name, lambda: handler(root, sid, turn, turn["frozen_outcome"], db))
-            store._defer_projection(db, root, sid)
+            apply(name, db)
+    with store.write_transaction(root) as db:
+        turn = store.get_turn(root, sid, tid, conn=db)
+        if turn["status"] == "settling":
+            # Commit the checkpoint and all successor admissions together. The engine
+            # needs the terminal status, but the seat stays occupied until promotion.
+            for name in ("acts", "requeue", "turn_end"):
+                apply(name, db)
+            turn = store.get_turn(root, sid, tid, conn=db)
+            _finish_turn(sid, turn, turn["frozen_outcome"], db)
+            _notify_engine(root, sid, tid, db)
+            for name in ("relay", "next"):
+                apply(name, db)
+        elif turn["frozen_outcome"] is not None and turn["status"] not in INFLIGHT and not turn.get("engine_notified"):
+            _notify_engine(root, sid, tid, db)
     turn = store.get_turn(root, sid, tid)
     if turn["frozen_outcome"] is not None and turn["status"] not in INFLIGHT:
         if not turn.get("end_projected"):
@@ -1379,14 +1565,13 @@ def settle(hub_dir, session_id, turn_id, outcome=None, *, roots=()):
             child_turn = admitted.get("turn") or admitted
             if child_turn.get("id"):
                 act_children.append(child_turn["id"])
-        for target in dict.fromkeys([*children, *act_children, *([child] if child else [])]):
+        for target in dict.fromkeys([*children, *act_children, *(turn.get("engine_turns") or []),
+                                     *([child] if child else [])]):
             spawn_runner(root, sid, target)
         for action in stop_actions:
             for target in (action or {}).get("stopped", []):
                 if target != tid:
                     _finish_stop(root, sid, target)
-        if not turn.get("engine_notified"):
-            _notify_engine(root, sid, tid)
         turn = store.get_turn(root, sid, tid)
     return turn
 
@@ -1536,10 +1721,7 @@ def recover(hub_dir, session_id):
     for tid in ids:
         turn = store.get_turn(root, sid, tid)
         if turn["status"] not in INFLIGHT:
-            if not turn.get("end_projected"):
-                _project_end(root, sid, tid)
-            if not turn.get("engine_notified"):
-                _notify_engine(root, sid, tid)
+            settle(root, sid, tid)
             recovered.append(tid)
             continue
         if turn["stop_requested"] or not _identity_alive(turn, "runner"):

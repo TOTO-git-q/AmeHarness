@@ -1,6 +1,7 @@
 """Render the SQLite board into a fresh or incremental seat prompt."""
 
 from html import escape
+from hashlib import sha256
 import json
 import mimetypes
 import os
@@ -20,9 +21,11 @@ _FORMATS = {
     "pin_added": "+ {entry}", "pin_removed": "- {entry}", "seat": "- {fields}", "seat_sep": " / ",
     "clipped": "{text}…",
 }
-_FRESH = ("convention", "mounts", "seats", "access_note", "discussion", "pins", "meta_brief", "open_items",
-          "pending", "receipt")
-_RESUME = ("dispatch", "pin_changes", "meta_brief", "open_items", "new", "receipt")
+_FRESH = ("convention", "mounts", "access_note", "pins", "handoff", "seats", "discussion", "meta_brief",
+          "open_items", "pending", "receipt")
+_RESUME = ("convention", "mounts", "handoff", "dispatch", "pin_changes", "meta_brief", "open_items", "new", "receipt")
+_PREFIX_SLOTS = {"convention", "mounts", "access_note", "pins", "me"}
+_TEMPLATE_SLOT = re.compile(r"\{\{#?(\w+)\}\}")
 
 
 def kit_text(hub_dir, name):
@@ -41,13 +44,28 @@ def render_template(template, values, order):
 
     if not template.strip():
         return "\n\n".join(val(key) for key in order if val(key).strip())
-    # Insert the pinned slot even for existing kits that predate it.
-    if val("meta_brief") and "{{meta_brief}}" not in template:
-        template = "{{meta_brief}}\n\n" + template
     skeleton = _SECTION.sub(lambda m: m[2] if val(m[1]).strip() else "", template)
     skeleton = re.sub(r"(?m)^[ \t]*\{\{(\w+)\}\}[ \t]*$\n?",
                       lambda m: m[0] if val(m[1]).strip() else "", skeleton)
     return _SLOT.sub(lambda m: val(m[1]), re.sub(r"\n{3,}", "\n\n", skeleton)).strip()
+
+
+def _render_prompt(template, values, order):
+    if not template.strip():
+        template = "\n\n".join("{{" + key + "}}" for key in order)
+    if "{{handoff}}" not in template:
+        # Older hub kits can place discussion before pins. Insert the handoff after
+        # those pins, while measuring the prefix only up to the first dynamic slot.
+        pending = re.search(r"(?m)^[ \t]*\{\{#?(?:pending|new|receipt)\}\}", template)
+        at = pending.start() if pending else len(template)
+        template = template[:at] + "\n\n{{handoff}}\n\n" + template[at:]
+    dynamic = next(slot.start() for slot in _TEMPLATE_SLOT.finditer(template)
+                   if slot[1] not in _PREFIX_SLOTS)
+    prefix = render_template(template[:dynamic], values, ())
+    suffix = template[dynamic:]
+    if "{{meta_brief}}" not in template:
+        suffix = "{{meta_brief}}\n\n" + suffix
+    return prefix + "\n\n" if prefix else "", render_template(suffix, values, ())
 
 
 class _Blank(dict):
@@ -185,8 +203,8 @@ def project_handoff(db, session_id, project_id):
 
 
 def build_prompt(hub_dir, session_id, seat, mode, rows=None, seats=None, receipt=None, trigger_seqs=None,
-                 drained=(), *, meta_brief=None, session=None, adapter=None, handoff=None):
-    """Return (prompt, last visible sequence, notes, images)."""
+                 drained=(), *, meta_brief=None, session=None, adapter=None, handoff=None, metadata=None):
+    """Return (prompt, last visible sequence, notes, images), optionally filling metadata."""
     if session is None or seats is None:
         state = store.get_state(hub_dir, session_id)
         session = state["session"] if session is None else session
@@ -218,11 +236,18 @@ def build_prompt(hub_dir, session_id, seat, mode, rows=None, seats=None, receipt
                  row.get("state") == "open" and (row["kind"] == "worklog"
                                                 or row["kind"] == "ask" and row.get("from") == me)
                  or row["kind"] == "pin" and row.get("state") == "proposed"]
+    notes, mounts = [], []
+    for path in seat.get("mounts") or []:
+        text = _mount(path, session["cwd"])
+        if text is None:
+            notes.append(f"mount_missing:{path}")
+        else:
+            mounts.append(text)
     values = {"me": me, "meta_brief": brief, "seats": roster,
+              "convention": kit_text(hub_dir, "convention.md"), "mounts": "\n\n".join(mounts),
               "open_items": render(open_rows[-40:]) if me in acting_seats(session, policy) else "",
               "receipt": kit_text(hub_dir, receipt_policy(hub_dir).get("prompt") or "prompt.receipt.md")
               if receipt == "json" else ""}
-    notes = []
     if mode in ("fresh", "new"):
         last_own = max((row["seq"] for row in rel if row.get("from") == me), default=0)
         feed = [row for row in rows if row["seq"] in required or (
@@ -231,24 +256,17 @@ def build_prompt(hub_dir, session_id, seat, mode, rows=None, seats=None, receipt
         pending = {row["seq"] for row in feed}
         discussion = [row for row in rel if row["seq"] not in pending and row["kind"] != "pin"]
         recent = int(cfg.get("recent", 40))
-        mounts = []
-        for path in seat.get("mounts") or []:
-            text = _mount(path, session["cwd"])
-            if text is None:
-                notes.append(f"mount_missing:{path}")
-            else:
-                mounts.append(text)
         adapter = adapter if adapter is not None else adapters.load_adapters(hub_dir).get(seat.get("harness"), {})
         access = (adapter.get("access_meta") or {}).get(seat.get("access")) or {}
-        values.update(convention=kit_text(hub_dir, "convention.md"), mounts="\n\n".join(mounts),
-                      access_note=access.get("prompt"), discussion=render(discussion[-recent:] if recent else discussion),
+        values.update(access_note=access.get("prompt"), discussion=render(discussion[-recent:] if recent else discussion),
                       pending=render(feed), pins=render(row for row in rows if row["kind"] == "pin"
                                                      and row.get("state") == "active" and row["seq"] not in meta_seqs))
         template, order = "prompt.fresh.md", _FRESH
     else:
         lease = seat.get("forked_from") if mode == "fork" else seat.get("lease")
-        since = int((lease or {}).get("seq" if mode == "fork" else "cursor") or 0)
-        seen = set((lease or {}).get("seen") or [])
+        lease = lease or {}
+        since = int((lease.get("seq", lease.get("cursor")) if mode == "fork" else lease.get("cursor")) or 0)
+        seen = set(lease.get("seen") or [])
         visible = {row["seq"] for row in rel}
         feed = [row for row in rows if row["seq"] in required or (
             row["seq"] in visible and row["seq"] > since and row["seq"] not in seen
@@ -258,10 +276,12 @@ def build_prompt(hub_dir, session_id, seat, mode, rows=None, seats=None, receipt
         values.update(new=render(feed), pin_changes=changes, dispatch=roster if me == session.get("lead_seat") else "")
         template, order = "prompt.resume.md", _RESUME
     images = list(dict.fromkeys(path for row in feed for path in ref_images(row)))
-    text = render_template(kit_text(hub_dir, template), values, order)
     if handoff:
         context = escape(json.dumps(handoff, ensure_ascii=False, indent=2), quote=False)
-        text = ("Project checkpoint handoff\n"
-                "Active [pin] constraints stay binding. Keep your voice independent of recent replies.\n"
-                f"<project_checkpoint>\n{context}\n</project_checkpoint>\n\n{text}")
-    return text + "\n", rows[-1]["seq"] if rows else 0, notes, images
+        values["handoff"] = ("Project checkpoint handoff\n"
+                             "Active [pin] constraints stay binding. Keep your voice independent of recent replies.\n"
+                             f"<project_checkpoint>\n{context}\n</project_checkpoint>")
+    prefix, suffix = _render_prompt(kit_text(hub_dir, template), values, order)
+    if metadata is not None:
+        metadata["prefix_hash"] = sha256(prefix.encode("utf-8")).hexdigest()
+    return prefix + suffix + "\n", rows[-1]["seq"] if rows else 0, notes, images
