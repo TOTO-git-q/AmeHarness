@@ -106,6 +106,7 @@ async function boot() {
       openSeat: (id, origin, tab) => W.openSeatWin(store, ui, id, origin, tab),
       // a file anchor clicked anywhere opens on the stage — unfolding the stage first when it is folded away
       openRef: (ref) => { if (ui.layout?.collapsed) ui.layout.setCollapsed(false); ui.stage?.openRef(ref); },
+      openBrowser: (opts = {}) => { ui.layout?.setCollapsed(false); ui.stage?.openBrowser?.(opts); },
       setRecipient: (id) => ui.chat?.setRecipient(id),
       pickSeat: (anchor, cb, cur) => menu(anchor, store.seats.map((s) => ({
         node: h('span.menu-seat', h('i.dot', { style: { background: seatColor(s.id) } }),
@@ -124,6 +125,7 @@ async function boot() {
       stageAnchor: (anchor, w) => ui.stage?.anchorHover(anchor, w),
       stageHint: (seat) => ui.stage?.hint(seat),
       stageReady: () => maybeReady(),
+      stageModeChanged: () => { titlebar.paint(store); ui.wires(); },
     });
 
     let readySet = false;
@@ -285,9 +287,11 @@ function buildTitlebar(ui) {
   const apprBtn = h('button.tb-btn.tb-approvals', { hidden: true }, icon('bell', 16), apprLabel, apprN, blkN);
   const stopAll = h('button.tb-btn.tb-stop-all', { hidden: true }, h('i.sq'), h('span.tb-l', '全部停止'));
   const topoBtn = h('button.tb-btn.topo-toggle-btn', { hidden: true }, h('span.tb-l', '协作'));
+  const browserDot = h('i.br-dot', { hidden: true });
+  const browserBtn = h('button.tb-btn.browser-toggle-btn', { hidden: true }, browserDot, h('span.tb-l', '浏览器'));
   const stageCount = h('span.tb-count', { hidden: true });
   const stageBtn = h('button.tb-btn.stage-toggle-btn', { hidden: true }, h('span.tb-l', '预览'), stageCount);
-  const right = h('div.tb-right', relayBtn, apprBtn, ledgerBtn, stopAll, topoBtn, stageBtn);
+  const right = h('div.tb-right', relayBtn, apprBtn, ledgerBtn, stopAll, topoBtn, browserBtn, stageBtn);
   const el = h('header#titlebar', sessBtn, h('div.tb-drag'), right);
   sessBtn.onclick = () => toggleWindow('sessions', () => ui.openWindow('sessions', sessBtn));
   ledgerBtn.onclick = () => toggleWindow('pins', () => ui.openWindow('pins', ledgerBtn));
@@ -327,6 +331,11 @@ function buildTitlebar(ui) {
     stopAll.disabled = false;
   };
   topoBtn.onclick = () => ui.layout?.toggleTopo();
+  browserBtn.onclick = () => {
+    if (!ui.layout.collapsed && ui.stage?.mode === 'browser') ui.layout.setCollapsed(true);
+    else ui.openBrowser();
+  };
+  tip(browserBtn, () => h('div.tip-text', '打开右侧内嵌浏览器（登录、切换标签页与实时观看）'));
   stageBtn.onclick = () => ui.layout?.toggle();
   relaySw.onchange = async () => {
     const store = ui.store;
@@ -378,6 +387,18 @@ function buildTitlebar(ui) {
     ledgerBtn.classList.toggle('has-open', false);
     paintStop(store);
     const lay = ui.layout;
+    const browserActive = !!lay && !lay.collapsed && ui.stage?.mode === 'browser';
+    browserBtn.hidden = !lay;
+    browserBtn.classList.toggle('active', browserActive);
+    browserBtn.setAttribute('aria-pressed', String(browserActive));
+    const browser = store?.browser;
+    const browserRunning = (browser?.instances || []).some((i) => i.status === 'running');
+    const browserWarn = browserRunning && (browser.takeover_active || (browser.bindings || []).some((b) =>
+      b.takeover_active || b.needs_reconciliation || b.auth_or_captcha_needed ||
+      ['needs_reconciliation', 'auth_or_captcha_needed'].includes(b.submission_state)));
+    browserDot.hidden = !browserRunning;
+    browserDot.classList.toggle('ok', browserRunning && !browserWarn);
+    browserDot.classList.toggle('warn', !!browserWarn);
     topoBtn.hidden = !store?.state || !lay || lay.hasWorkers;
     if (lay && !topoBtn.hidden) {
       topoBtn.classList.toggle('active', !lay.topoHidden);

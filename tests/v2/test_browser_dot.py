@@ -96,7 +96,8 @@ def test_managed_lifecycle_uses_isolated_profile_and_only_stops_owned_process(hu
     exe = app / "chrome.exe"
     exe.touch()
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
-    monkeypatch.delenv("HB_BROWSEROS_EXE", raising=False)
+    for variable in ("HB_BROWSER_EXE", "HB_BROWSEROS_EXE", "PROGRAMFILES", "PROGRAMFILES(X86)"):
+        monkeypatch.delenv(variable, raising=False)
     manager = BrowserManager(hub)
     process_table = {}
     launches = []
@@ -122,15 +123,19 @@ def test_managed_lifecycle_uses_isolated_profile_and_only_stops_owned_process(hu
 
     monkeypatch.setattr(browser.subprocess, "Popen", Process)
     monkeypatch.setattr(browser, "process_create_time", process_table.get)
-    monkeypatch.setattr(browser, "_cdp_json", lambda port, path: {
-        "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/browser/managed"
-    })
+    def cdp_json(port, path):
+        if path == "/json/list":
+            return [{"id": "managed-tab", "type": "page", "url": HOME}]
+        assert path == "/json/version"
+        return {"webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/browser/managed"}
+
+    monkeypatch.setattr(browser, "_cdp_json", cdp_json)
     external = manager.register_external(9999)
     managed = manager.start()
     assert managed["owned"] == 1 and managed["cdp_port"] == 41738 and managed["pid_ctime"] == 5678
     assert launches[0][0] == str(exe)
     assert "--remote-debugging-address=127.0.0.1" in launches[0]
-    assert "--window-position=-32000,-32000" in launches[0]
+    assert "--headless=new" in launches[0] and "--window-size=1280,840" in launches[0]
     assert BrowserManager(hub).start()["id"] == managed["id"]
     assert len(launches) == 1 and not manager.stop(external["id"])
     assert manager.stop(managed["id"]) and process_table == {}
@@ -143,6 +148,68 @@ def test_managed_lifecycle_uses_isolated_profile_and_only_stops_owned_process(hu
     process_table[1234] = 9876
     assert manager.stop(restarted["id"])
     assert process_table == {1234: 9876}
+
+    headless = manager.start()
+    assert manager.active_instance()["id"] == headless["id"]
+    manager.bind("session", "a", headless["id"], "managed-tab", binding_id="visible-test")
+    manager.begin_takeover("visible-test")
+    visible = manager.switch_visibility(True)
+    assert manager.is_visible() and visible["id"] != headless["id"]
+    assert launches[-1][-1] == HOME
+    assert "--window-position=80,80" in launches[-1] and "--window-size=1200,840" in launches[-1]
+    assert "--headless=new" not in launches[-1]
+    assert manager.start(headless=False)["id"] == visible["id"]
+    with closing(store.connect(hub)) as db:
+        previous = db.execute("SELECT status FROM browser_instances WHERE id=?", (headless["id"],)).fetchone()
+        binding = db.execute("SELECT takeover_active,submission_state FROM browser_bindings "
+                             "WHERE id='visible-test'").fetchone()
+    assert previous["status"] == "stopped" and tuple(binding) == (0, "needs_reconciliation")
+
+    headless_again = manager.start(initial_url="about:blank")
+    assert not manager.is_visible() and headless_again["id"] != visible["id"]
+    assert launches[-1][-1] == "about:blank" and "--headless=new" in launches[-1]
+    process_table.clear()
+    assert manager.active_instance()["id"] == external["id"]
+    with closing(store.connect(hub)) as db:
+        assert db.execute("SELECT status FROM browser_instances WHERE id=?", (headless_again["id"],)
+                          ).fetchone()["status"] == "stopped"
+
+
+def test_executable_precedence_and_kind(hub, tmp_path, monkeypatch):
+    local, program, program_x86 = (tmp_path / name for name in ("local", "program", "program-x86"))
+    for name, directory in (("LOCALAPPDATA", local), ("PROGRAMFILES", program), ("PROGRAMFILES(X86)", program_x86)):
+        monkeypatch.setenv(name, str(directory))
+    for name in ("HB_BROWSER_EXE", "HB_BROWSEROS_EXE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(browser.shutil, "which", lambda name: None)
+    manager = BrowserManager(hub)
+    with pytest.raises(BoardError) as error:
+        manager._exe()
+    assert error.value.status == 404 and manager.detect_exe_info() is None
+
+    installs = [
+        (local / "BrowserOS/Application/BrowserOS.exe", "browseros"),
+        (local / "BrowserOS/Application/chrome.exe", "browseros"),
+        (program / "Microsoft/Edge/Application/msedge.exe", "edge"),
+        (program_x86 / "Microsoft/Edge/Application/msedge.exe", "edge"),
+        (program_x86 / "Google/Chrome/Application/chrome.exe", "chrome"),
+        (program / "Google/Chrome/Application/chrome.exe", "chrome"),
+        (local / "Google/Chrome/Application/chrome.exe", "chrome"),
+    ]
+    for executable, kind in installs:
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.touch()
+        assert manager._exe() == executable.resolve()
+        assert manager.detect_exe_info() == {"exe": str(executable.resolve()), "kind": kind}
+
+    legacy, configured = tmp_path / "legacy.exe", tmp_path / "custom.exe"
+    legacy.touch()
+    configured.touch()
+    monkeypatch.setenv("HB_BROWSEROS_EXE", str(legacy))
+    assert manager._exe() == legacy.resolve()
+    monkeypatch.setenv("HB_BROWSER_EXE", str(configured))
+    assert manager.detect_exe_info() == {"exe": str(configured.resolve()), "kind": "custom"}
+    assert BrowserManager(hub, exe=legacy)._exe() == legacy.resolve()
 
 
 def test_failed_launch_is_recorded_and_explicit_executable_is_used(hub, tmp_path, monkeypatch):
@@ -158,6 +225,199 @@ def test_failed_launch_is_recorded_and_explicit_executable_is_used(hub, tmp_path
         BrowserManager(hub, exe=exe).start()
     with closing(store.connect(hub)) as db:
         assert db.execute("SELECT status FROM browser_instances").fetchone()["status"] == "failed"
+
+
+def test_list_tabs_filters_internal_targets_and_joins_bindings(tabs):
+    manager, instance, pages, _ = tabs
+    manager.begin_takeover("a")
+    pages["tab-a"]["title"] = "Seat A"
+    pages["manual"] = {"id": "manual", "type": "page", "url": "about:blank"}
+    for name, url in (
+        ("toolbar", "chrome://webui-toolbar/"), ("tools", "devtools://devtools/"),
+        ("omnibox", "chrome://omnibox-popup/"),
+    ):
+        pages[name] = {"id": name, "type": "page", "url": url}
+    pages["worker"] = {"id": "worker", "type": "worker", "url": HOME}
+    pages["missing-id"] = {"type": "page", "url": HOME}
+
+    first, second, manual = manager.list_tabs()
+    assert first == {"target_id": "tab-a", "url": HOME, "title": "Seat A", "instance_id": instance,
+                     "binding_id": "a", "session_id": "session", "seat_id": "a", "takeover_active": True,
+                     "submission_state": "idle", "conversation_id": None}
+    assert second["binding_id"] == "b" and not second["takeover_active"]
+    assert manual["target_id"] == "manual" and manual["binding_id"] is None
+
+
+def test_open_navigate_preview_and_close_tab(hub, monkeypatch):
+    manager = BrowserManager(hub)
+    instance = manager.register_external(9222)
+    pages = {}
+    calls = []
+
+    def add_page(target, url):
+        pages[target] = {"id": target, "type": "page", "url": url, "title": target,
+                         "webSocketDebuggerUrl": f"ws://127.0.0.1:9222/devtools/page/{target}"}
+
+    def cdp_json(port, path):
+        assert port == 9222
+        if path == "/json/version":
+            return {"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/root"}
+        if path == "/json/new?https%3A//example.org/fallback":
+            add_page("fallback", "https://example.org/fallback")
+            return pages["fallback"]
+        assert path == "/json/list"
+        return list(pages.values())
+
+    class FakeCDP:
+        def __init__(self, endpoint, port):
+            assert port == 9222
+            self.target = endpoint.rsplit("/", 1)[-1]
+
+        def call(self, method, **params):
+            calls.append((self.target, method, params))
+            if method == "Page.navigate":
+                pages[self.target]["url"] = params["url"]
+            elif method == "Target.createTarget":
+                if params["url"].endswith("/fallback"):
+                    raise BoardError("target creation unavailable", 502)
+                add_page("new", params["url"])
+                return {"targetId": "new"}
+            elif method == "Target.closeTarget":
+                return {"success": pages.pop(params["targetId"], None) is not None}
+            elif method == "Page.getNavigationHistory":
+                return {"currentIndex": 1, "entries": [{"id": 11}, {"id": 12}, {"id": 13}]}
+            elif method == "Runtime.evaluate":
+                assert "window.innerWidth" in params["expression"]
+                return {"result": {"value": {"w": 900, "h": 600}}}
+            elif method == "Page.captureScreenshot":
+                return {"data": "ZnJhbWU="}
+            return {}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(browser, "_cdp_json", cdp_json)
+    monkeypatch.setattr(browser, "_CDP", FakeCDP)
+    add_page("blank", "about:blank")
+    assert manager.open_tab(HOME)["target_id"] == "blank"
+    assert calls[-1] == ("blank", "Page.navigate", {"url": HOME})
+    tab = manager.open_tab("https://example.org/")
+    assert (tab["target_id"], tab["url"], tab["instance_id"]) == ("new", "https://example.org/", instance["id"])
+    assert calls[-1] == ("root", "Target.createTarget", {"url": "https://example.org/"})
+    assert manager.open_tab("https://example.org/fallback")["target_id"] == "fallback"
+
+    assert manager.navigate_tab("new", url="example.org/login") == {
+        "target_id": "new", "url": "https://example.org/login", "title": "new",
+    }
+    manager.navigate_tab("new", action="reload")
+    assert calls[-1] == ("new", "Page.reload", {})
+    for action, entry in (("back", 11), ("forward", 13)):
+        manager.navigate_tab("new", action=action)
+        assert calls[-2:] == [("new", "Page.getNavigationHistory", {}),
+                              ("new", "Page.navigateToHistoryEntry", {"entryId": entry})]
+
+    manager.bind("session", "a", instance["id"], "new", binding_id="preview")
+    assert manager.preview_frame(binding_id="preview", quality=42) == {
+        "data": "ZnJhbWU=", "mime": "image/jpeg", "target_id": "new", "title": "new",
+        "url": "https://example.org/login", "width": 900, "height": 600,
+    }
+    assert calls[-1] == ("new", "Page.captureScreenshot", {"format": "jpeg", "quality": 42, "fromSurface": True})
+    assert manager.close_tab("new") == {"closed": True, "target_id": "new"}
+    assert calls[-1] == ("root", "Target.closeTarget", {"targetId": "new"})
+    assert [tab["target_id"] for tab in manager.list_tabs()] == ["blank", "fallback"]
+
+
+def test_view_input_allows_unbound_tabs_and_requires_takeover_for_seats(tabs):
+    manager, _, pages, calls = tabs
+    pages["manual"] = {**pages["tab-a"], "id": "manual", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/manual"}
+    manager.dispatch_view_input("manual", "text", text="login")
+    assert calls == [("manual", "Input.insertText", {"text": "login"})]
+    with pytest.raises(BoardError) as error:
+        manager.dispatch_view_input("tab-a", "text", text="blocked")
+    assert error.value.status == 409 and len(calls) == 1
+    manager.begin_takeover("a")
+    manager.dispatch_view_input("tab-a", "mouse", type="mouseMoved", x=5, y=6)
+    manager.dispatch_view_input("tab-a", "keyboard", type="keyDown", key="Enter")
+    assert calls[-2:] == [("tab-a", "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 5, "y": 6}),
+                          ("tab-a", "Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter"})]
+
+
+def test_login_status_uses_google_host_and_editor(hub, monkeypatch):
+    manager = BrowserManager(hub)
+    stopped = manager.login_status()
+    assert stopped == {"started": False, "visible": False, "state": "stopped", "logged_in": False,
+                       "target_id": None, "url": None, "title": None, "exe": manager.detect_exe_info()}
+    manager.register_external(9222)
+    pages = []
+    monkeypatch.setattr(browser, "_cdp_json", lambda port, path: pages)
+    assert manager.login_status()["state"] == "no_tab"
+    login_url = "https://accounts.google.com/signin"
+    test_tab = {"id": "test", "type": "page", "url": login_url, "title": "Sign in",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/test"}
+    pages.extend([{"id": "blank", "type": "page", "url": "about:blank"}, test_tab])
+    status = manager.login_status()
+    assert status["started"] and not status["logged_in"] and not status["visible"]
+    assert (status["state"], status["target_id"], status["url"]) == ("needs_login", "test", login_url)
+
+    class EditorCDP:
+        reply = {"editor": True, "signIn": False}
+
+        def __init__(self, endpoint, port):
+            assert endpoint == test_tab["webSocketDebuggerUrl"] and port == 9222
+
+        def call(self, method, *, expression, returnByValue):
+            assert method == "Runtime.evaluate" and returnByValue
+            assert "rich-textarea" in expression and "accounts.google.com/ServiceLogin" in expression
+            return {"result": {"value": dict(self.reply)}}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(browser, "_CDP", EditorCDP)
+    test_tab.update(url=HOME, title="Gemini")
+    status = manager.login_status("test")
+    assert status["state"] == "ready" and status["logged_in"]
+    assert (status["target_id"], status["url"], status["title"]) == ("test", HOME, "Gemini")
+    EditorCDP.reply = {"editor": True, "signIn": True}
+    guest = manager.login_status("test")
+    assert guest["state"] == "needs_login" and not guest["logged_in"]
+
+
+def test_stream_yields_screenshot_acks_frames_and_keeps_idle_target_alive(tabs, monkeypatch):
+    manager, _, _, calls = tabs
+    events = iter([{"sessionId": 7, "data": "bGl2ZQ=="}, TimeoutError()])
+
+    class StreamCDP:
+        def __init__(self, endpoint, port, timeout):
+            assert endpoint.endswith("/tab-a") and port == 9222 and timeout == 15
+
+        def call(self, method, **params):
+            calls.append((method, params))
+            return {"data": "c3RpbGw="} if method == "Page.captureScreenshot" else {}
+
+        def next_event(self, name):
+            assert name == "Page.screencastFrame"
+            event = next(events)
+            if isinstance(event, TimeoutError):
+                raise event
+            return event
+
+        def close(self):
+            calls.append(("closed", {}))
+
+    monkeypatch.setattr(browser, "_CDP", StreamCDP)
+    stopped = False
+    with closing(manager.stream_frames("tab-a", stop_check=lambda: stopped)) as stream:
+        assert next(stream) == b"still"
+        assert next(stream) == b"live"
+        assert calls[-1] == ("Page.screencastFrameAck", {"sessionId": 7})
+        assert next(stream) == b"still"
+        stopped = True
+        assert list(stream) == []
+    assert [method for method, _ in calls] == [
+        "Page.captureScreenshot", "Page.startScreencast", "Page.screencastFrameAck",
+        "Page.captureScreenshot", "Page.stopScreencast", "closed",
+    ]
 
 
 def test_binding_exclusivity_and_page_identity(tabs):

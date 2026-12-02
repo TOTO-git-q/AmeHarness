@@ -428,6 +428,7 @@
 - .runner-launch.lock
 - .scan.lock
 - .trash.lock
+- adapter_models_cache.json
 - adapters.json
 - browser-automation.lock
 - candidate.patch

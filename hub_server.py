@@ -564,13 +564,30 @@ class Handler(BaseHTTPRequestHandler):
     def _browser(self, method, action, q):
         manager = self.server.browser_manager()
         if action == 'status' and method == 'GET':
+            tabs = []
+            with contextlib.suppress(*browser._CDP_ERRORS):
+                tabs = manager.list_tabs()
             with store._read_snapshot(B.hub()) as db:
                 instances = store._select_all(db, 'SELECT * FROM browser_instances WHERE hub_id=? ORDER BY created_at',
                                               manager.hub_id)
                 bindings = store._select_all(db, 'SELECT b.* FROM browser_bindings b JOIN browser_instances i '
                                              'ON b.instance_id=i.id WHERE i.hub_id=? ORDER BY b.updated_at', manager.hub_id)
             return self._json({'ok': True, 'instances': instances, 'bindings': bindings,
-                               'takeover_active': any(binding['takeover_active'] for binding in bindings)})
+                               'takeover_active': any(binding['takeover_active'] for binding in bindings),
+                               'tabs': tabs, 'visible': manager.is_visible(), 'exe': manager.detect_exe_info()})
+        if action == 'tabs' and method == 'GET':
+            return self._json({'ok': True, 'tabs': manager.list_tabs()})
+        if action == 'login-status' and method == 'GET':
+            return self._json({'ok': True, **manager.login_status(q.get('target_id'))})
+        if action == 'view/frame' and method == 'GET':
+            frame = manager.preview_frame(q.get('target_id'), binding_id=q.get('binding_id'),
+                                          quality=int(q.get('quality', 65)))
+            return self._json({'ok': True, 'frame': frame})
+        if action == 'view/stream' and method == 'GET':
+            if not q.get('target_id'):
+                raise B.BoardError('target_id is required')
+            return self._browser_stream(manager, q['target_id'], quality=int(q.get('quality', 60)),
+                                        max_width=int(q.get('max_width', 1280)), max_height=int(q.get('max_height', 840)))
         if action == 'frame' and method == 'GET':
             binding = q.get('binding_id')
             if not binding:
@@ -584,7 +601,31 @@ class Handler(BaseHTTPRequestHandler):
             if action == 'takeover/abandon':
                 return self._json({'ok': True, **browser.abandon_takeover(B.hub(), **body)})
             if action == 'start':
-                return self._json({'ok': True, 'instance': manager.start()})
+                options = {}
+                if 'headless' in body:
+                    options['headless'] = bool(body['headless'])
+                if 'url' in body:
+                    options['initial_url'] = body['url'] or 'about:blank'
+                return self._json({'ok': True, 'instance': manager.start(**options)})
+            if action == 'visibility':
+                if 'visible' not in body:
+                    raise B.BoardError('visible is required')
+                instance = manager.switch_visibility(bool(body['visible']), initial_url=body.get('url'))
+                return self._json({'ok': True, 'instance': instance, 'visible': manager.is_visible()})
+            if action == 'tabs/open':
+                tab = manager.open_tab(body.get('url') or browser._GEMINI_URL, headless=bool(body.get('headless', True)))
+                return self._json({'ok': True, 'tab': tab})
+            if action in ('tabs/close', 'tabs/navigate', 'view/input'):
+                target = body.get('target_id')
+                if not target:
+                    raise B.BoardError('target_id is required')
+                if action == 'tabs/close':
+                    return self._json({'ok': True, **manager.close_tab(target)})
+                if action == 'tabs/navigate':
+                    tab = manager.navigate_tab(target, url=body.get('url'), action=body.get('action'))
+                    return self._json({'ok': True, 'tab': tab})
+                result = manager.dispatch_view_input(target, body.get('kind'), **(body.get('params') or {}))
+                return self._json({'ok': True, 'result': result})
             if action == 'stop':
                 if not body.get('instance_id'):
                     raise B.BoardError('instance_id is required')
@@ -600,6 +641,29 @@ class Handler(BaseHTTPRequestHandler):
                 change = manager.begin_takeover if action.endswith('/begin') else manager.end_takeover
                 return self._json({'ok': True, 'binding': change(binding)})
         raise B.BoardError('not found', 404)
+
+    def _browser_stream(self, manager, target_id, **options):
+        epoch = self.server.hub_epoch
+
+        def stopped():
+            return self.server.stopping or self.server.hub_epoch != epoch
+
+        self.close_connection = True
+        try:
+            self.connection.settimeout(BODY_TIMEOUT)
+            self.send_response(200)
+            self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=ameframe')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            with contextlib.closing(manager.stream_frames(target_id, stop_check=stopped, **options)) as frames:
+                for frame in frames:
+                    if stopped():
+                        break
+                    header = f'--ameframe\r\nContent-Type: image/jpeg\r\nContent-Length: {len(frame)}\r\n\r\n'
+                    self.wfile.write(header.encode('ascii') + frame + b'\r\n')
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+            pass
 
     def _sse(self, sid, after):
         root, epoch = B.hub(), self.server.hub_epoch
@@ -722,6 +786,10 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = False
     stopping = False
     hub_epoch = 0
+
+    def shutdown(self):
+        self.stopping = True
+        super().shutdown()
 
     def browser_manager(self):
         root = B.hub()

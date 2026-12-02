@@ -91,11 +91,320 @@ function breakable(name) {
 /** A version record with no stored bytes (only its size was noted) cannot be shown at that step. */
 const snapless = (rec) => !!rec && rec.change !== 'D' && (rec.stored === false || !rec.sha);
 
+/* ---------------------------------------------------------------- embedded browser */
+const GEMINI_URL = 'https://gemini.google.com/app';
+const BROWSER_KEYS = new Map(Object.entries({
+  Backspace: 8, Enter: 13, Tab: 9, Escape: 27, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39,
+}));
+
+function initBrowserPane(store) {
+  let api = null, timer = null, status = null, instance = null, tabs = [];
+  let targetId = null, wantedSeat = null, loginStatus = null, streamTarget = null;
+  let refreshRequest = null, loginRequest = null, action = null;
+  let tabsSig = '', urlTarget = null, shownUrl = '';
+  let composing = false, committedText = null, pointer = null, lastMove = -Infinity;
+  let inputTail = Promise.resolve(), inputGeneration = 0;
+  const current = () => api !== null && api === store.api;
+  const selectedTab = () => tabs.find((tab) => tab.target_id === targetId);
+  const watching = (tab) => !!tab?.binding_id && !tab.takeover_active;
+  const button = (label, onclick, primary = false) =>
+    h(primary ? 'button.ngo-btn.primary' : 'button.ngo-btn', { type: 'button', onclick }, label);
+  const startBrowser = (headless) => run((client) => client.browserStart({ headless, url: GEMINI_URL }));
+  const inlineStart = button('启动并前往 Gemini 登录', () => startBrowser(true), true);
+  const windowStart = button('弹窗启动登录', () => startBrowser(false));
+  const guide = h('div.br-guide.ngo-box', { hidden: true },
+    h('div.br-guide-h', '内嵌浏览器'),
+    h('div.br-guide-steps',
+      h('div', '1. 启动独立托管浏览器（本机 Chrome / Edge，不干扰日常浏览器）'),
+      h('div', '2. 登录 Google / Gemini 账号（登录一次即可长期记住）'),
+      h('div', '3. 登录后可在此随时切换标签页，实时观看 AI 操作')),
+    h('div.br-guide-acts', inlineStart, windowStart));
+  const addTab = button('+ 新建', () => run((client) => client.browserOpenTab(GEMINI_URL), { selectNew: true }));
+  const tabBar = h('div.br-tabs', { hidden: true });
+  const recall = button('收回内嵌观看', () => changeVisibility(false));
+  const popout = button('弹出完整窗口登录', () => changeVisibility(true));
+  const recheck = button('重新检测登录', () => detectLogin());
+  const visibleBanner = h('div.br-banner', { hidden: true },
+    '当前已弹出独立浏览器窗口方便登录或验证，完成后点击右侧切回内嵌实时观看', recall);
+  const loginBanner = h('div.br-banner', { hidden: true },
+    '检测到需要登录 Google 账号：可直接点击下方画面操作，或弹窗完成两步验证 / Passkey', popout, recheck);
+  const back = button('←', () => navigate({ action: 'back' }));
+  const forward = button('→', () => navigate({ action: 'forward' }));
+  const reload = button('↻', () => navigate({ action: 'reload' }));
+  const urlInput = h('input.ngo-input.br-url', { type: 'text', 'aria-label': 'URL' });
+  const takeover = button('接管操作', () => {
+    const tab = selectedTab();
+    if (tab?.binding_id) run((client) => tab.takeover_active
+      ? client.browserTakeoverEnd(tab.binding_id) : client.browserTakeoverBegin(tab.binding_id));
+  });
+  const visibility = button('弹窗登录', () => changeVisibility(!status?.visible));
+  const loginBadge = h('span.br-ok-badge', { hidden: true }, '✓ 已登录');
+  const close = button('关闭', () => {
+    if (instance) run((client) => client.browserStop(instance.id), { pauseStream: true });
+  });
+  const bar = h('div.br-bar', { hidden: true }, back, forward, reload, urlInput, takeover, visibility, loginBadge, close);
+  const img = h('img.br-stream', { alt: '', draggable: false });
+  const ime = h('input.br-ime', { type: 'text', tabIndex: -1, autocomplete: 'off' });
+  const watchTag = h('span.br-watch-tag', { hidden: true }, '实时观看中');
+  const viewport = h('div.br-viewport', { hidden: true }, img, ime, watchTag);
+  const el = h('div.br-pane', { hidden: true }, guide, tabBar, visibleBanner, loginBanner, bar, viewport);
+
+  function clearStream() {
+    if (streamTarget === null) return;
+    streamTarget = null;
+    inputGeneration++;
+    img.src = '';
+    if (pointer && img.hasPointerCapture(pointer.id)) img.releasePointerCapture(pointer.id);
+    pointer = null;
+    lastMove = -Infinity;
+    composing = false;
+    committedText = null;
+    ime.value = '';
+    ime.blur();
+  }
+  img.addEventListener('error', clearStream);
+
+  function paint() {
+    const tab = selectedTab();
+    const running = !!instance;
+    const visible = status?.visible === true;
+    const busy = action !== null;
+    guide.hidden = running;
+    inlineStart.disabled = windowStart.disabled = busy;
+    tabBar.hidden = bar.hidden = !running;
+    visibleBanner.hidden = !running || !visible;
+    loginBanner.hidden = !running || visible || loginStatus?.state !== 'needs_login';
+    loginBadge.hidden = loginStatus?.state !== 'ready';
+    viewport.hidden = !running || !tab || visible || !!action?.pauseStream;
+    watchTag.hidden = !watching(tab);
+    const labels = tabs.map((t) => t.seat_id
+      ? `${store.label(t.seat_id)} · ${t.takeover_active ? '接管中' : '自动'}` : t.title || t.url || '新标签页');
+    const sig = JSON.stringify([tabs.map((t) => t.target_id), labels]);
+    if (sig !== tabsSig) {
+      tabsSig = sig;
+      fill(tabBar, tabs.map((t, i) => {
+        const select = () => { wantedSeat = null; selectTab(t.target_id); paint(); detectLogin(); };
+        return h('div.br-tab', { onclick: select },
+          h('span.br-tab-t', { role: 'button', tabIndex: 0, onkeydown: (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); select(); }
+          } }, labels[i]),
+          h('button.br-tab-x', { type: 'button', onclick: (ev) => {
+            ev.stopPropagation();
+            if (tabs.length > 1) run((client) => client.browserCloseTab(t.target_id));
+          } }, '×'));
+      }), addTab);
+    }
+    tabs.forEach((t, i) => {
+      const node = tabBar.children[i];
+      const active = t.target_id === targetId;
+      node.classList.toggle('active', active);
+      node.firstElementChild.setAttribute('aria-pressed', String(active));
+      node.lastElementChild.disabled = busy || tabs.length < 2;
+    });
+    addTab.disabled = recall.disabled = popout.disabled = recheck.disabled = visibility.disabled = close.disabled = busy;
+    back.disabled = forward.disabled = reload.disabled = urlInput.disabled = busy || !tab;
+    takeover.hidden = !tab?.binding_id;
+    takeover.disabled = busy;
+    takeover.textContent = tab?.takeover_active ? '交回托管' : '接管操作';
+    visibility.textContent = visible ? '收回内嵌' : '弹窗登录';
+    const url = tab?.url || '';
+    if (urlTarget !== targetId || (shownUrl !== url && document.activeElement !== urlInput)) {
+      urlTarget = targetId;
+      shownUrl = url;
+      urlInput.value = url;
+    }
+    const stream = current() && !viewport.hidden ? targetId : null;
+    if (stream !== streamTarget) {
+      clearStream();
+      if (stream) { streamTarget = stream; img.src = api.browserStreamUrl(stream); }
+    } else if (watching(tab) && document.activeElement === ime) {
+      ime.blur();
+    }
+  }
+
+  function selectTab(id) {
+    if (id === targetId) return;
+    clearStream();
+    targetId = id;
+    loginStatus = loginRequest = null;
+  }
+  function pickTab(preferred = targetId) {
+    const seatTab = wantedSeat && tabs.find((t) => t.seat_id === wantedSeat && (!t.session_id || t.session_id === store.sid));
+    if (seatTab) wantedSeat = null;
+    selectTab(seatTab?.target_id || tabs.find((t) => t.target_id === preferred)?.target_id || tabs[0]?.target_id || null);
+  }
+  async function detectLogin() {
+    if (!current() || action || !targetId || loginRequest) return;
+    const request = loginRequest = {};
+    const result = await api.browserLoginStatus(targetId).catch(() => null);
+    if (!current() || loginRequest !== request) return;
+    loginRequest = null;
+    loginStatus = result;
+    paint();
+  }
+  async function refresh(preferred) {
+    if (!current() || action || refreshRequest) return;
+    const request = refreshRequest = {};
+    const [nextStatus, nextTabs] = await Promise.all([
+      store.refreshBrowser(), api.browserTabs().catch(() => null),
+    ]);
+    if (!current() || refreshRequest !== request) return;
+    refreshRequest = null;
+    status = nextStatus;
+    tabs = nextTabs?.tabs ?? status?.tabs ?? [];
+    const running = (status?.instances || []).filter((i) => i.status === 'running');
+    instance = running.find((i) => i.id === tabs[0]?.instance_id) || running.findLast((i) => i.owned) || running.at(-1) || null;
+    pickTab(preferred);
+    paint();
+    detectLogin();
+  }
+  async function run(change, { pauseStream = false, selectNew = false } = {}) {
+    if (!current() || action) return;
+    const client = api;
+    const operation = action = { pauseStream };
+    refreshRequest = loginRequest = null;
+    inputGeneration++;
+    paint();
+    let result;
+    try { result = await change(client); }
+    catch (e) { if (current() && api === client) toast(e.message, 'bad'); }
+    if (store.api !== client || action !== operation) return;
+    action = null;
+    if (current()) {
+      if (selectNew && result?.tab) wantedSeat = null;
+      refresh(selectNew ? result?.tab?.target_id : undefined);
+    } else {
+      store.refreshBrowser();
+    }
+  }
+  function changeVisibility(visible) {
+    const url = selectedTab()?.url || GEMINI_URL;
+    run((client) => client.browserVisibility(visible, visible ? url : undefined), { pauseStream: true });
+  }
+  function navigate(opts) {
+    if (targetId) run((client) => client.browserNavigate(targetId, opts));
+  }
+  urlInput.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Enter' || ev.isComposing) return;
+    ev.preventDefault();
+    const url = urlInput.value.trim();
+    if (url) navigate({ url });
+    urlInput.blur();
+  });
+
+  const canInput = () => current() && !!streamTarget && !action && !watching(selectedTab());
+  function sendInput(kind, params) {
+    if (!canInput()) return;
+    const client = api, id = streamTarget, generation = inputGeneration;
+    inputTail = inputTail.then(() => {
+      if (canInput() && api === client && streamTarget === id && inputGeneration === generation) {
+        return client.browserViewInput(id, kind, params);
+      }
+    }).catch(() => {});
+  }
+  function imagePoint(ev, dragging = false) {
+    const rect = img.getBoundingClientRect();
+    const width = img.naturalWidth || 1280, height = img.naturalHeight || 840;
+    const scale = Math.min(rect.width / width, rect.height / height);
+    if (!scale) return null;
+    const x = (ev.clientX - rect.left - (rect.width - width * scale) / 2) / scale;
+    const y = (ev.clientY - rect.top - (rect.height - height * scale) / 2) / scale;
+    if (!dragging && (x < 0 || y < 0 || x >= width || y >= height)) return null;
+    return { x: clamp(x, 0, width - 1), y: clamp(y, 0, height - 1) };
+  }
+  img.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0 || pointer || !current()) return;
+    ev.preventDefault();
+    if (watching(selectedTab())) {
+      toast('正在实时观看，点上方「接管操作」即可直接操作', 'warn', 2400);
+      return;
+    }
+    const point = imagePoint(ev);
+    if (!point || !canInput()) return;
+    ime.focus({ preventScroll: true });
+    img.setPointerCapture(ev.pointerId);
+    pointer = { id: ev.pointerId, point };
+    sendInput('mouse', { type: 'mousePressed', button: 'left', buttons: 1, clickCount: 1, ...point });
+  });
+  img.addEventListener('pointermove', (ev) => {
+    if (ev.pointerId !== pointer?.id || !(ev.buttons & 1) || ev.timeStamp - lastMove < 50) return;
+    const point = imagePoint(ev, true);
+    if (!point) return;
+    lastMove = ev.timeStamp;
+    pointer.point = point;
+    sendInput('mouse', { type: 'mouseMoved', button: 'left', buttons: 1, ...point });
+  });
+  const release = (ev) => {
+    if (ev.pointerId !== pointer?.id) return;
+    const point = ev.type === 'pointerup' ? imagePoint(ev, true) || pointer.point : pointer.point;
+    pointer = null;
+    sendInput('mouse', { type: 'mouseReleased', button: 'left', buttons: 0, clickCount: 1, ...point });
+  };
+  for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) img.addEventListener(event, release);
+  img.addEventListener('wheel', (ev) => {
+    const point = imagePoint(ev);
+    if (!point || !canInput()) return;
+    ev.preventDefault();
+    sendInput('mouse', { type: 'mouseWheel', ...point, deltaX: ev.deltaX, deltaY: ev.deltaY });
+  }, { passive: false });
+
+  function commitText(text) {
+    if (text) sendInput('text', { text });
+    ime.value = '';
+  }
+  ime.addEventListener('compositionstart', () => { composing = true; committedText = null; });
+  ime.addEventListener('compositionend', (ev) => {
+    if (!composing) return;
+    composing = false;
+    committedText = ev.data || null;
+    commitText(committedText);
+  });
+  ime.addEventListener('input', (ev) => {
+    if (composing || ev.isComposing) return;
+    const repeatedCommit = committedText !== null && ev.data === committedText && /Composition/.test(ev.inputType);
+    committedText = null;
+    commitText(repeatedCommit ? '' : ime.value);
+  });
+  ime.addEventListener('keydown', (ev) => {
+    if (composing || ev.isComposing || ev.keyCode === 229 || !BROWSER_KEYS.has(ev.key)) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const key = ev.key, windowsVirtualKeyCode = BROWSER_KEYS.get(key);
+    for (const type of ['rawKeyDown', 'keyUp']) sendInput('keyboard', { type, key, windowsVirtualKeyCode });
+  });
+
+  function start() {
+    if (current()) return;
+    stop();
+    api = store.api;
+    timer = setInterval(() => { if (current()) refresh(); else stop(); }, 2500);
+    refresh();
+  }
+  function stop() {
+    clearInterval(timer);
+    timer = api = refreshRequest = loginRequest = null;
+    clearStream();
+  }
+  function focusSeat(seatId) {
+    if (!seatId) return;
+    wantedSeat = seatId;
+    if (current()) { pickTab(); paint(); detectLogin(); }
+  }
+  function reset() {
+    stop();
+    action = status = instance = wantedSeat = null;
+    tabs = [];
+    selectTab(null);
+    paint();
+  }
+  return { el, start, stop, focusSeat, reset };
+}
+
 /* ================================================================ stage */
 export function initStage(root, store, ui) {
   const P = store.params;
   const S = {
-    target: null, viewStep: null, lensPick: new Map(), annotate: P.get('annotate') === '1', follow: P.get('follow') !== '0',
+    mode: 'files', target: null, viewStep: null, lensPick: new Map(), annotate: P.get('annotate') === '1', follow: P.get('follow') !== '0',
     compare: false, split: 0.5, frames: [], states: new Map(), readyReported: false, pendingFocus: null, temp: null, hintSeat: null,
     lastPt: null, sel: null, hoverSaved: null, info: null, noSnap: false,
   };
@@ -126,14 +435,43 @@ export function initStage(root, store, ui) {
   tip(liveBtn, () => h('div.tip-text', '离开回看，回到文件的最新实时内容'));
   tip(cmpBtn, () => h('div.tip-text', '左右拖动分界线，对比这一版和上一版'));
   const timeline = h('div.timeline', { hidden: true }, tlTrack, cmpBtn, liveBtn);
-  const main = h('div.stage-main', stageBar, view, timeline);
+  const filesTab = h('button.ngo-tab.active', { type: 'button', 'aria-pressed': 'true', onclick: () => setMode('files') }, '文件');
+  const browserTab = h('button.ngo-tab', { type: 'button', 'aria-pressed': 'false', onclick: () => setMode('browser') }, '浏览器');
+  const modeBar = h('div.stage-mode-bar', filesTab, browserTab);
+  const browser = initBrowserPane(store);
+  const main = h('div.stage-main', modeBar, stageBar, view, timeline, browser.el);
   root.append(rail, main);
   function paintLayout() {
     const wide = !!ui.layout?.wide;
     fill(wideBtn, h('span', wide ? '⤡ 还原' : '⤢ 宽屏'));
     wideBtn.setAttribute('aria-pressed', String(wide));
   }
-  ui.layout?.onChange(() => { paintLayout(); applySplit(); });
+  function syncBrowser() {
+    if (S.mode === 'browser' && !ui.layout?.collapsed) browser.start();
+    else browser.stop();
+  }
+  ui.layout?.onChange(() => { paintLayout(); applySplit(); syncBrowser(); });
+
+  function setMode(mode) {
+    if (mode === S.mode || (mode !== 'files' && mode !== 'browser')) return;
+    S.mode = mode;
+    const inBrowser = mode === 'browser';
+    filesTab.classList.toggle('active', !inBrowser);
+    filesTab.setAttribute('aria-pressed', String(!inBrowser));
+    browserTab.classList.toggle('active', inBrowser);
+    browserTab.setAttribute('aria-pressed', String(inBrowser));
+    rail.hidden = view.hidden = inBrowser;
+    browser.el.hidden = !inBrowser;
+    syncBrowser();
+    paintBar();
+    paintTimeline();
+    if (!inBrowser) applySplit();
+    ui.stageModeChanged?.();
+  }
+  function openBrowser({ seatId } = {}) {
+    browser.focusSeat(seatId);
+    setMode('browser');
+  }
 
   /* ---------- helpers */
   const lensList = () => store.lenses.list || [];
@@ -669,7 +1007,7 @@ export function initStage(root, store, ui) {
   /* ---------- top bar: the artefact's name, live / reviewing, lens switch, annotate */
   function paintBar() {
     const t = S.target;
-    stageBar.hidden = !t;
+    stageBar.hidden = S.mode === 'browser' || !t;
     if (!t) return;
     const lens = currentLens();
     const reviewing = S.viewStep != null;
@@ -706,7 +1044,7 @@ export function initStage(root, store, ui) {
   }
   function paintTimeline(autoScroll = false) {
     const steps = store.steps;
-    timeline.hidden = !S.target && !steps.some((s) => !s.baseline);
+    timeline.hidden = S.mode === 'browser' || (!S.target && !steps.some((s) => !s.baseline));
     const head = headStep();
     const cur = S.viewStep ?? head?.n;
     const tch = new Set(touching(S.target).map((s) => s.n));
@@ -762,6 +1100,7 @@ export function initStage(root, store, ui) {
   /** Look at step n — explicitly, so its stored snapshot is what is shown, also when n is the newest step (the file
    *  on disk may have moved on since without a new step). Only the "back to live" key returns to the live file. */
   function review(n) {
+    setMode('files');
     S.viewStep = n;
     const st = store.steps.find((s) => s.n === n);
     if (S.target && S.target.kind === 'file' && st) {
@@ -775,6 +1114,7 @@ export function initStage(root, store, ui) {
   function open(raw, { step = undefined, lens = null } = {}) {
     let t = normTarget(raw);
     if (!t) return;
+    setMode('files');
     const known = store.targets.map(normTarget).find((x) => x && x.key === t.key);
     if (known) t = known;
     if (lens && lensById(lens)) S.lensPick.set(t.key, lens);
@@ -788,6 +1128,7 @@ export function initStage(root, store, ui) {
   function openRef(ref) {
     const raw = ref.path ? (isUrl(ref.path) ? { kind: 'url', url: ref.path } : ref.path) : ref.url;
     if (!raw) return;
+    setMode('files');
     const t = normTarget(raw);
     // a reference that names a step is opened at that step's snapshot — never quietly turned into the live file
     const step = ref.step != null && t.kind === 'file' && Number.isFinite(Number(ref.step)) ? Number(ref.step) : null;
@@ -875,6 +1216,8 @@ export function initStage(root, store, ui) {
     if (!want || !f || f.lensId !== want.id || f.sig !== sig(want)) load(); else paintBar();
   });
   store.on('session-switched', () => {
+    browser.reset();
+    setMode('files');
     S.target = null; S.viewStep = null; S.compare = false; S.states.clear(); S.hoverSaved = null; S.temp = null;
     R.far = null; R.farQ = '';
     const recent = [...store.steps].reverse().filter((s) => !s.baseline);
@@ -911,7 +1254,7 @@ export function initStage(root, store, ui) {
     load();
   })();
 
-  const api_ = { open, openRef, review, setAnnotate, anchorHover, hint, carry, pushAnnotations, paintRail,
+  const api_ = { open, openRef, review, setMode, openBrowser, get mode() { return S.mode; }, setAnnotate, anchorHover, hint, carry, pushAnnotations, paintRail,
     get S() { return S; }, frames: () => S.frames, rail, view, setCompare: (on) => { S.compare = on; load(); }, setSplit: (x) => { S.split = x; applySplit(); } };
   if (window.hbShell?.headless) window.__HB_STAGE = api_; // test hook: automated shell runs only (see main.js)
   return api_;

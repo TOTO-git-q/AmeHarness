@@ -3,7 +3,7 @@
 
 Harness runs it like any other CLI (kit/adapters.json "gemini-web"): the prompt comes on stdin, the answer goes to
 stdout in the agy stream format the kernel already reads (init with the conversation id, text deltas, one result).
-The browser is BrowserOS, driven through its MCP endpoint over plain HTTP; nothing outside the standard library.
+The driver uses the Hub's managed browser over CDP, with BrowserOS MCP available as a fallback.
 
     python gemini_web.py [--model hydrogen|neon|carbon|auto] [--effort low|medium|high] [--mode task|chat]
                          [--conversation ID] < prompt
@@ -158,8 +158,160 @@ class Browser:
             pass
 
 
+class CDPBrowser:
+    """Use the Hub's managed browser directly, with driver-local page numbers."""
+
+    _keys = {
+        'Escape': 27, 'Enter': 13, 'Tab': 9,
+        'ArrowDown': 40, 'ArrowUp': 38, 'Backspace': 8,
+    }
+
+    def __init__(self, hub_dir):
+        self.hub_dir = hub_dir
+        self.manager = hub_browser.BrowserManager(hub_dir)
+        self._pages = {}
+        self._next_page = 1
+        self.instance_id = None
+        self.cdp_port = None
+
+    def available(self):
+        if self.manager.detect_exe_info() is None:
+            return False
+        with automation_guard(self.hub_dir):
+            inst = self.manager.active_instance()
+            if inst is None or inst['owned']:
+                return True
+            # An external registration can expose page targets for MCP binding
+            # without the browser endpoint needed to manage tabs directly.
+            try:
+                version = hub_browser._cdp_json(inst['cdp_port'], '/json/version')
+            except hub_browser._CDP_ERRORS:
+                return False
+            return isinstance(version, dict) and bool(version.get('webSocketDebuggerUrl'))
+
+    def _ensure_instance(self):
+        try:
+            inst = self.manager.active_instance() or self.manager.start()
+        except BoardError as ex:
+            if isinstance(ex, BrowserPaused) or ex.status == 404:
+                raise
+            raise Unavailable(str(ex)) from ex
+        except OSError as ex:
+            raise Unavailable(str(ex)) from ex
+        if self.instance_id != inst['id']:
+            self._pages.clear()
+        self.instance_id, self.cdp_port = inst['id'], inst['cdp_port']
+
+    def target_id(self, page):
+        return self._pages.get(page)
+
+    def _targets(self):
+        return hub_browser._cdp_json(self.cdp_port, '/json/list')
+
+    def _tab_info(self, page):
+        target_id = self.target_id(page)
+        if target_id:
+            for target in self._targets():
+                if target.get('type') == 'page' and target.get('id') == target_id:
+                    return target
+        raise BoardError('browser tab not found', 404)
+
+    def _tab_cdp(self, page, timeout):
+        return closing(hub_browser._CDP(self._tab_info(page)['webSocketDebuggerUrl'], self.cdp_port, timeout=timeout))
+
+    def _remember(self, target_id):
+        page = self._next_page
+        self._next_page += 1
+        self._pages[page] = target_id
+        return page
+
+    def _tabs(self, args):
+        action = args.get('action')
+        if action == 'list':
+            targets = self._targets()
+            pages = {target_id: page for page, target_id in self._pages.items()}
+            self._pages.clear()
+            listing = []
+            for target in targets:
+                target_id, url = target.get('id'), target.get('url') or ''
+                if not target_id or target.get('type') != 'page' or url.startswith(hub_browser._HIDDEN_TAB_PREFIXES):
+                    continue
+                page = pages.get(target_id) or self._remember(target_id)
+                self._pages[page] = target_id
+                listing.append(f'{page}: {url}')
+            return '\n'.join(listing)
+        if action == 'new':
+            tab = self.manager.open_tab(args.get('url') or CFG['url'], headless=True)
+            target_id = tab['target_id']
+            # The manager can reuse the initial about:blank tab.
+            self._pages = {page: tid for page, tid in self._pages.items() if tid != target_id}
+            return str(self._remember(target_id))
+        if action == 'close':
+            target_id = self.target_id(args['page'])
+            if target_id:
+                try:
+                    self.manager.close_tab(target_id)
+                except BrowserPaused:
+                    raise
+                except (*hub_browser._CDP_ERRORS, RuntimeError):
+                    pass
+                self._pages.pop(args['page'])
+        return ''
+
+    def call(self, name, args, timeout=90, *, before_call=None):
+        # BrowserManager.start takes the same lock as automation_guard.
+        if name == 'tabs' and args.get('action') in ('list', 'new'):
+            self._ensure_instance()
+        with automation_guard(self.hub_dir):
+            if before_call:
+                before_call()
+            if name == 'tabs':
+                return self._tabs(args)
+            if name == 'act' and args.get('kind') == 'click_at':
+                with self._tab_cdp(args['page'], min(timeout, 30)) as cdp:
+                    pos = {'x': args['x'], 'y': args['y']}
+                    cdp.call('Input.dispatchMouseEvent', type='mouseMoved', **pos)
+                    cdp.call('Input.dispatchMouseEvent', type='mousePressed', button='left', buttons=1,
+                             clickCount=1, **pos)
+                    cdp.call('Input.dispatchMouseEvent', type='mouseReleased', button='left', clickCount=1, **pos)
+            elif name == 'act' and args.get('kind') == 'press' and (key := args.get('key')) in self._keys:
+                with self._tab_cdp(args['page'], min(timeout, 30)) as cdp:
+                    for event in ('rawKeyDown', 'keyUp'):
+                        cdp.call('Input.dispatchKeyEvent', type=event, key=key, code=key,
+                                 windowsVirtualKeyCode=self._keys[key])
+        return ''
+
+    def js(self, page, code, timeout_ms=25000):
+        with automation_guard(self.hub_dir):
+            try:
+                with self._tab_cdp(page, max(5.0, timeout_ms / 1000.0)) as cdp:
+                    result = cdp.call('Runtime.evaluate', expression=f'(async () => {{\n{code}\n}})()',
+                                      awaitPromise=True, returnByValue=True)
+            except BoardError as ex:
+                if ex.status != 502:  # A navigation can destroy the execution context during evaluation.
+                    raise
+                raise RuntimeError(str(ex)) from ex
+            except TimeoutError as ex:
+                raise RuntimeError(str(ex)) from ex
+            if 'exceptionDetails' in result:
+                details = result['exceptionDetails']
+                raise RuntimeError((details.get('exception') or {}).get('description') or details.get('text', ''))
+            return result.get('result', {}).get('value')
+
+    def click(self, page, x, y, *, before_click=None):
+        self.call('act', {'page': page, 'kind': 'click_at', 'x': x, 'y': y}, before_call=before_click)
+
+    def pump(self, page):
+        try:
+            with automation_guard(self.hub_dir), self._tab_cdp(page, 15) as cdp:
+                cdp.call('Page.captureScreenshot', format='jpeg', quality=int((CFG.get('pump') or {}).get('quality', 10)),
+                         fromSurface=True)
+        except (*hub_browser._CDP_ERRORS, RuntimeError):
+            pass
+
+
 class HubSubmission:
-    """Identify the MCP tab in CDP and journal each send for the current Hub job."""
+    """Bind the browser tab in the Hub and journal each send for the current job."""
 
     def __init__(self, browser, prompt, conversation):
         self.browser = browser
@@ -173,24 +325,28 @@ class HubSubmission:
         self.seat = seat or os.getenv('HARNESS_BOARD_SEAT')
         if not (browser.hub_dir and self.session and self.seat):
             return
-        self.manager = hub_browser.BrowserManager(browser.hub_dir)
+        direct = isinstance(browser, CDPBrowser)
+        self.manager = browser.manager if direct else hub_browser.BrowserManager(browser.hub_dir)
         root = self.manager.hub_dir
         self.job = (os.getenv('HARNESS_JOB_ID') or os.getenv('HARNESS_TURN_ID') or os.getenv('HARNESS_TURN')
                     or os.getenv('HARNESS_BOARD_TURN')
                     or hashlib.sha256(json.dumps([conversation, prompt]).encode('utf-8')).hexdigest())
-        cdp_port = os.getenv('HB_BROWSEROS_CDP_PORT')
+        cdp_port = None if direct else os.getenv('HB_BROWSEROS_CDP_PORT')
         with closing(store.connect(root)) as db:
             hub_browser._require_automation(db)
             prior = db.execute(
                 'SELECT 1 FROM browser_bindings WHERE session_id=? AND seat_id=? AND job_id=? AND message_ordinal>0',
                 (self.session, self.seat, self.job),
             ).fetchone()
-            self.instances = [dict(row) for row in db.execute(
-                "SELECT * FROM browser_instances WHERE hub_id=? AND status='running' AND cdp_port IS NOT NULL",
-                (self.manager.hub_id,),
-            )]
+            if not direct:
+                self.instances = [dict(row) for row in db.execute(
+                    "SELECT * FROM browser_instances WHERE hub_id=? AND status='running' AND cdp_port IS NOT NULL",
+                    (self.manager.hub_id,),
+                )]
         if prior:
             raise NeedsPerson('Hub 已记录此任务的发送，请先核对原标签页')
+        if direct:
+            return
         if cdp_port:
             try:
                 port = hub_browser._port(int(cdp_port))
@@ -199,9 +355,33 @@ class HubSubmission:
             if not any(instance['cdp_port'] == port for instance in self.instances):
                 self.instances.append(self.manager.register_external(port, instance_id=f'gemini-web-cdp-{port}'))
         if not self.instances and explicit:
-            raise NeedsPerson('Hub 找不到用于绑定 Gemini 标签页的 BrowserOS CDP 端口')
+            instance = self.manager.active_instance()
+            if not instance or not instance.get('cdp_port'):
+                raise NeedsPerson('Hub 找不到用于绑定 Gemini 标签页的 BrowserOS CDP 端口')
+            self.instances.append(instance)
 
     def bind(self, page, conversation):
+        if self.manager is None:
+            return
+        if isinstance(self.browser, CDPBrowser):
+            with automation_guard(self.manager.hub_dir):
+                url = self.browser._tab_info(page)['url']
+                for attempt in range(2):
+                    try:
+                        self.binding = hub_browser.bind_target(
+                            self.manager.hub_dir, instance_id=self.browser.instance_id, session_id=self.session,
+                            seat_id=self.seat, target_id=self.browser.target_id(page), url=url,
+                            conversation_id=conversation,
+                        )
+                        return
+                    except BoardError as ex:
+                        if attempt or conversation is not None or isinstance(ex, BrowserPaused) or ex.status != 409:
+                            raise
+                        # A login redirect may land between reading and verifying the initial URL.
+                        observed = self.browser._tab_info(page)['url']
+                        if not observed or observed == url:
+                            raise
+                        url = observed
         if not self.instances:
             return
         # MCP page numbers are not CDP target IDs. A per-page marker verifies
@@ -353,6 +533,9 @@ def tab_conversation(s):
 def check_tab(s, expected, *, binding_id=None, readiness=False, allow_new=True):
     """Validate the current page before trusting its editor, receipt, or reply."""
     host, url = s.get('host'), s.get('url')
+    if readiness and (host in CFG['signin_hosts'] or s.get('blocked') == 'sign-in'):
+        tab_problem('auth_or_captcha_needed', s, 'sign-in', binding_id)
+        raise NeedsPerson('Gemini 需要登录：请点击右上角「浏览器」面板完成登录（支持直接操作或弹窗登录），完成后重试')
     blocked = s.get('blocked') or ('sign-in' if host in CFG['signin_hosts'] else None)
     if blocked:
         tab_problem('auth_or_captcha_needed', s, blocked, binding_id)
@@ -828,10 +1011,13 @@ def final_markdown(b, page, seen=None):
                ' n.replaceWith(f); }'
                'el.setAttribute("data-hb-read", "1"); return {length: el.innerText.length};')
     long_reply = isinstance(length, dict) and length.get('length', 0) > 5000
-    if long_reply:
+    direct = isinstance(b, CDPBrowser)
+    if direct or long_reply:
         full = full_dom_reply(b, page)
         if full is not None:
             return tidy(full)
+        if direct:
+            raise RuntimeError('Gemini 网页的回答无法完整读出')
     raw = b.call('read', {'page': page, 'format': 'markdown', 'selector': '[data-hb-read="1"]'})
     cut = TRUNCATED_RX.search(raw)
     if not long_reply and (cut or len(MARKERS.sub('', raw).strip()) >= 5000):
@@ -949,20 +1135,32 @@ def main():
     if not prompt:
         fail('没有收到要发的内容')
     files, skipped = collect_files(prompt, a.file, [os.getcwd(), *a.root])
-    b = Browser(os.environ.get('HB_BROWSEROS_MCP') or CFG['mcp'])
+    mcp = os.environ.get('HB_BROWSEROS_MCP')
+    hub_dir = os.environ.get('HARNESS_HUB_DIR') or os.environ.get('HARNESS_BOARD_HUB')
+    b = None
     try:
+        if not mcp and hub_dir:
+            direct = CDPBrowser(hub_dir)
+            if direct.available():
+                b = direct
+        if b is None:
+            b = Browser(mcp or CFG['mcp'])
         submission = HubSubmission(b, prompt, a.conversation)
         b.call('tabs', {'action': 'list'})
         url = CFG['conversation_url'].format(id=a.conversation) if a.conversation else CFG['url']
         page = int(re.search(r'\d+', b.call('tabs', {'action': 'new', 'url': url, 'background': True})).group())
     except (BrowserPaused, NeedsPerson) as ex:
         fail(str(ex), 4)
-    except Unavailable:
-        fail('连不上 BrowserOS（要先打开 BrowserOS 浏览器）', 2)
-    except (BoardError, RuntimeError) as ex:
+    except Unavailable as ex:
+        fail(str(ex) if isinstance(b, CDPBrowser) else '连不上 BrowserOS（要先打开 BrowserOS 浏览器）', 2)
+    except BoardError as ex:
+        fail(str(ex), 3 if isinstance(b, CDPBrowser) and ex.status == 404 else 1)
+    except (*hub_browser._CDP_ERRORS, RuntimeError) as ex:
         fail(str(ex))
     keep = False
     try:
+        if isinstance(b, CDPBrowser):
+            submission.bind(page, None)
         before = wait_ready(b, page, a.conversation)
         initial_conversation = tab_conversation(before)
         submission.bind(page, initial_conversation)
@@ -1062,17 +1260,17 @@ def main():
         if not submission.binding:
             try:
                 submission.bind(page, None)
-            except (BrowserPaused, BoardError, NeedsPerson, Unavailable, RuntimeError):
+            except (*hub_browser._CDP_ERRORS, NeedsPerson, Unavailable, RuntimeError):
                 pass
         fail(str(ex), 4 if isinstance(ex, NeedsPerson) else 1)
     except BrowserPaused as ex:
         keep = True
         fail(str(ex), 4)
-    except Unavailable:
-        fail('BrowserOS 中途断开了', 2)
+    except Unavailable as ex:
+        fail(str(ex) if isinstance(b, CDPBrowser) else 'BrowserOS 中途断开了', 2)
     except BoardError as ex:
         fail(str(ex), 3 if ex.status == 404 else 1)
-    except RuntimeError as ex:
+    except (*hub_browser._CDP_ERRORS, RuntimeError) as ex:
         fail(str(ex))
     finally:
         if not keep:

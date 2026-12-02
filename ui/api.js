@@ -217,7 +217,16 @@ export class Api {
     return r ? list(r, 'conflicts') : [];
   }
   browserStatus() { return this._req('GET', '/api/browser/status', undefined, { quiet404: true }); }
-  browserStart() { return this._req('POST', '/api/browser/start', {}); }
+  browserStart({ headless = true, url = undefined } = {}) { return this._req('POST', '/api/browser/start', url ? { headless, url } : { headless }); }
+  browserVisibility(visible, url = undefined) { return this._req('POST', '/api/browser/visibility', url ? { visible: !!visible, url } : { visible: !!visible }); }
+  browserTabs() { return this._req('GET', '/api/browser/tabs'); }
+  browserOpenTab(url = 'https://gemini.google.com/app') { return this._req('POST', '/api/browser/tabs/open', { url }); }
+  browserCloseTab(target_id) { return this._req('POST', '/api/browser/tabs/close', { target_id }); }
+  browserNavigate(target_id, opts = {}) { return this._req('POST', '/api/browser/tabs/navigate', { target_id, ...opts }); }
+  browserLoginStatus(target_id = null) { return this._req('GET', '/api/browser/login-status' + (target_id ? `?target_id=${encodeURIComponent(target_id)}` : '')); }
+  browserViewFrame(target_id) { return this._req('GET', `/api/browser/view/frame?target_id=${encodeURIComponent(target_id)}`); }
+  browserViewInput(target_id, kind, params = {}) { return this._req('POST', '/api/browser/view/input', { target_id, kind, params }); }
+  browserStreamUrl(target_id) { return `/api/browser/view/stream?target_id=${encodeURIComponent(target_id)}&t=${Date.now()}`; }
   browserStop(instance_id) { return this._req('POST', '/api/browser/stop', { instance_id }); }
   browserFrame(binding_id) { return this._req('GET', `/api/browser/frame?binding_id=${encodeURIComponent(binding_id)}`); }
   browserInput(binding_id, kind, params = {}, human = true) { return this._req('POST', '/api/browser/input', { binding_id, kind, human, params }); }

@@ -10,8 +10,13 @@ import os
 import subprocess
 import sys
 import threading
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 import board as B
 
@@ -504,3 +509,213 @@ def test_tools_can_be_switched_off_per_seat():
     finally:
         srv.shutdown()
     assert rc == 0 and page.messages == ['你好']
+
+
+@pytest.fixture
+def fake_cdp(hub, monkeypatch):
+    port = 9222
+    base = f'ws://127.0.0.1:{port}/devtools'
+    calls, targets = [], {}
+
+    def add_target(target_id, url, kind='page'):
+        targets[target_id] = {'id': target_id, 'url': url, 'type': kind,
+                              'webSocketDebuggerUrl': f'{base}/page/{target_id}'}
+
+    add_target('existing', 'https://example.test/')
+    add_target('worker', G.CFG['url'], 'service_worker')
+    fake = SimpleNamespace(calls=calls, targets=targets, evaluate=lambda: {'result': {'value': True}})
+
+    def cdp_json(port_arg, path):
+        if (port_arg, path) == (port, '/json/list'):
+            return list(targets.values())
+        if (port_arg, path) == (port, '/json/version'):
+            return {'webSocketDebuggerUrl': f'{base}/browser/root'}
+        raise AssertionError((port_arg, path))
+
+    class FakeCDP:
+        def __init__(self, ws, port_arg, timeout=3):
+            if port_arg != port or not ws.startswith(base):
+                raise AssertionError((ws, port_arg))
+            self.target = ws.rsplit('/', 1)[-1]
+            calls.append(('connect', self.target, timeout))
+
+        def call(self, method, **params):
+            calls.append((self.target, method, params))
+            if method == 'Target.createTarget':
+                add_target('new', params['url'])
+                return {'targetId': 'new'}
+            if method == 'Target.closeTarget':
+                return {'success': bool(targets.pop(params['targetId']))}
+            if method == 'Runtime.evaluate':
+                return fake.evaluate()
+            return {}
+
+        def close(self):
+            calls.append(('close', self.target))
+
+    # Keep the real manager methods and locking, substituting only process launch and CDP I/O.
+    monkeypatch.setattr(G.hub_browser.BrowserManager, '_start',
+                        lambda self, **kwargs: self.register_external(port, instance_id='instance'))
+    monkeypatch.setattr(G.hub_browser, '_cdp_json', cdp_json)
+    monkeypatch.setattr(G.hub_browser, '_CDP', FakeCDP)
+    return fake
+
+
+def test_cdp_browser_tracks_page_ids_across_tab_operations(hub, fake_cdp):
+    b = G.CDPBrowser(hub)
+    assert b.call('tabs', {'action': 'list'}) == '1: https://example.test/'
+    page = int(b.call('tabs', {'action': 'new'}))
+    assert b.target_id(page) == 'new'
+    assert b.call('tabs', {'action': 'list'}).splitlines() == [
+        '1: https://example.test/', f'{page}: {G.CFG["url"]}',
+    ]
+    b.call('tabs', {'action': 'close', 'page': page})
+    assert b.target_id(page) is None
+    assert 'new' not in fake_cdp.targets
+    assert b.call('tabs', {'action': 'list'}) == '1: https://example.test/'
+
+
+def test_cdp_browser_evaluates_async_code_and_reports_exceptions(hub, fake_cdp):
+    b = G.CDPBrowser(hub)
+    page = int(b.call('tabs', {'action': 'new'}))
+    fake_cdp.calls.clear()
+    code = 'return await Promise.resolve({ready: true});'
+    fake_cdp.evaluate = lambda: {'result': {'value': {'ready': True}}}
+    assert b.js(page, code, timeout_ms=12000) == {'ready': True}
+    assert fake_cdp.calls == [
+        ('connect', 'new', 12.0),
+        ('new', 'Runtime.evaluate', {'expression': f'(async () => {{\n{code}\n}})()',
+                                     'awaitPromise': True, 'returnByValue': True}),
+        ('close', 'new'),
+    ]
+    fake_cdp.evaluate = lambda: {'exceptionDetails': {'text': 'Uncaught',
+                                                      'exception': {'description': 'Error: failed'}}}
+    with pytest.raises(RuntimeError, match='Error: failed'):
+        b.js(page, 'throw new Error("failed");')
+
+
+def test_cdp_browser_dispatches_input_and_pumps_a_frame(hub, fake_cdp):
+    b = G.CDPBrowser(hub)
+    page = int(b.call('tabs', {'action': 'new'}))
+    fake_cdp.calls.clear()
+    b.click(page, 21, 37, before_click=lambda: fake_cdp.calls.append(('before click',)))
+    b.call('act', {'page': page, 'kind': 'press', 'key': 'Escape'})
+    b.pump(page)
+    mouse, key = 'Input.dispatchMouseEvent', 'Input.dispatchKeyEvent'
+    pos = {'x': 21, 'y': 37}
+    escape = {'key': 'Escape', 'code': 'Escape', 'windowsVirtualKeyCode': 27}
+    assert fake_cdp.calls == [
+        ('before click',),
+        ('connect', 'new', 30),
+        ('new', mouse, {'type': 'mouseMoved', **pos}),
+        ('new', mouse, {'type': 'mousePressed', 'button': 'left', 'buttons': 1, 'clickCount': 1, **pos}),
+        ('new', mouse, {'type': 'mouseReleased', 'button': 'left', 'clickCount': 1, **pos}),
+        ('close', 'new'),
+        ('connect', 'new', 30),
+        ('new', key, {'type': 'rawKeyDown', **escape}),
+        ('new', key, {'type': 'keyUp', **escape}),
+        ('close', 'new'),
+        ('connect', 'new', 15),
+        ('new', 'Page.captureScreenshot', {'format': 'jpeg', 'quality': G.CFG['pump']['quality'],
+                                           'fromSurface': True}),
+        ('close', 'new'),
+    ]
+
+
+def test_cdp_browser_reads_the_final_reply_without_an_mcp_read_tool(hub, fake_cdp):
+    b = G.CDPBrowser(hub)
+    page = int(b.call('tabs', {'action': 'new'}))
+    reply = 'Done.\n\n```python\nprint(1)\n```'
+    values = iter([{'length': len(reply)}, {'chunk': reply, 'done': True}])
+    fake_cdp.evaluate = lambda: {'result': {'value': next(values)}}
+    assert G.final_markdown(b, page) == reply
+
+
+def test_hub_binds_cdp_target_and_updates_its_conversation(hub, fake_cdp, monkeypatch):
+    monkeypatch.setenv('HARNESS_SESSION', 'session')
+    monkeypatch.setenv('HARNESS_SEAT', 'gemini')
+    b = G.CDPBrowser(hub)
+    submission = G.HubSubmission(b, 'prompt', None)
+    page = int(b.call('tabs', {'action': 'new'}))
+    fake_cdp.calls.clear()
+    signin = 'https://accounts.google.com/ServiceLogin'
+    bind_target = G.hub_browser.bind_target
+
+    def bind_after_redirect(root, **kwargs):
+        if kwargs['conversation_id'] is None:
+            fake_cdp.targets['new']['url'] = signin
+        return bind_target(root, **kwargs)
+
+    monkeypatch.setattr(G.hub_browser, 'bind_target', bind_after_redirect)
+    submission.bind(page, None)
+    initial = submission.binding
+    assert (initial['instance_id'], initial['session_id'], initial['seat_id'], initial['cdp_target_id'],
+            initial['page_url'], initial['conversation_id']) == ('instance', 'session', 'gemini', 'new', signin, None)
+    conversation = '0123456789ab'
+    url = G.CFG['conversation_url'].format(id=conversation)
+    fake_cdp.targets['new']['url'] = url
+    submission.bind(page, conversation)
+    with closing(G.store.connect(hub)) as db:
+        rows = db.execute('SELECT id, page_url, conversation_id FROM browser_bindings').fetchall()
+        assert [tuple(row) for row in rows] == [(initial['id'], url, conversation)]
+    assert fake_cdp.calls == []  # binding never connects to the page to inject a marker
+
+
+@pytest.mark.parametrize('paused', [False, True])
+def test_main_defaults_to_cdp_and_keeps_the_bound_tab_for_human_help(hub, fake_cdp, monkeypatch, capsys, paused):
+    monkeypatch.setenv('HARNESS_SESSION', 'session')
+    monkeypatch.setenv('HARNESS_SEAT', 'gemini')
+    monkeypatch.delenv('HB_BROWSEROS_MCP', raising=False)
+    monkeypatch.setattr(G.hub_browser.BrowserManager, 'detect_exe_info', lambda self: {'kind': 'chrome'})
+    monkeypatch.setattr(sys, 'argv', [str(DRIVER)])
+    monkeypatch.setattr(sys, 'stdin', SimpleNamespace(buffer=BytesIO(b'prompt')))
+    signin = 'https://accounts.google.com/ServiceLogin'
+
+    def evaluate():
+        with closing(G.store.connect(hub)) as db:
+            binding = db.execute('SELECT cdp_target_id, conversation_id FROM browser_bindings').fetchone()
+            assert tuple(binding) == ('new', None)  # the page was bound before readiness was polled
+        if paused:
+            raise G.BrowserPaused()
+        fake_cdp.targets['new']['url'] = signin
+        return {'result': {'value': {'host': 'accounts.google.com', 'url': signin, 'blocked': 'sign-in'}}}
+
+    fake_cdp.evaluate = evaluate
+    with pytest.raises(SystemExit) as stop:
+        G.main()
+    assert stop.value.code == 4
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    if paused:
+        assert events[-1]['result']['error'] == str(G.BrowserPaused())
+    else:
+        assert events[-1]['result']['error'] == (
+            'Gemini 需要登录：请点击右上角「浏览器」面板完成登录（支持直接操作或弹窗登录），完成后重试'
+        )
+        assert events[0]['event'] == 'auth_or_captcha_needed'
+        assert events[0]['url'] == signin
+    assert 'new' in fake_cdp.targets
+
+
+@pytest.mark.parametrize('override', [None, 'http://127.0.0.1:9876/mcp'])
+def test_main_uses_mcp_without_a_local_executable_or_with_an_explicit_override(hub, monkeypatch, override):
+    monkeypatch.delenv('HARNESS_SESSION', raising=False)
+    monkeypatch.delenv('HARNESS_SEAT', raising=False)
+    if override:
+        monkeypatch.setenv('HB_BROWSEROS_MCP', override)
+    else:
+        monkeypatch.delenv('HB_BROWSEROS_MCP', raising=False)
+    monkeypatch.setattr(G.hub_browser.BrowserManager, 'detect_exe_info',
+                        lambda self: {'kind': 'chrome'} if override else None)
+    monkeypatch.setattr(sys, 'argv', [str(DRIVER)])
+    monkeypatch.setattr(sys, 'stdin', SimpleNamespace(buffer=BytesIO(b'prompt')))
+    calls = []
+
+    def call(self, name, args, timeout):
+        calls.append((self.url, name, args))
+        raise G.Unavailable('MCP is offline')
+
+    monkeypatch.setattr(G.Browser, '_call', call)
+    with pytest.raises(SystemExit) as stop:
+        G.main()
+    assert stop.value.code == 2
+    assert calls == [(override or G.CFG['mcp'], 'tabs', {'action': 'list'})]

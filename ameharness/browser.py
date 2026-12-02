@@ -1,21 +1,22 @@
-"""Hub-owned BrowserOS, tab operations, and the Dot subtask journal."""
+"""Hub-owned browsers, tab operations, and the Dot subtask journal."""
 
 import base64
 import hashlib
 import http.client
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
 import time
 import uuid
 from collections import deque
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from functools import wraps
 from pathlib import Path
 from threading import Lock
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from . import config, store
 from .contracts import BoardError, now_iso
@@ -29,6 +30,10 @@ class BrowserPaused(BoardError):
 
 _CDP_ERRORS = (BoardError, OSError, ValueError, http.client.HTTPException)
 _UNCONFIRMED = ("pending", "sending", "needs_reconciliation")
+_GEMINI_URL = "https://gemini.google.com/app"
+_HIDDEN_TAB_PREFIXES = ("chrome://webui-toolbar", "devtools://", "chrome://omnibox-popup")
+_INPUT_METHODS = {"mouse": "Input.dispatchMouseEvent", "keyboard": "Input.dispatchKeyEvent",
+                  "text": "Input.insertText"}
 
 
 def _taken_over(db):
@@ -60,11 +65,15 @@ def automation_guard(hub_dir):
 
 def _cdp_json(port, path):
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=2)) as connection:
-        connection.request("GET", path)
-        with connection.getresponse() as response:
-            if response.status != 200:
-                raise BoardError(f"CDP HTTP status {response.status}", 502)
-            return json.loads(response.read(2 ** 20 + 1))
+        methods = ("GET", "PUT") if path.startswith("/json/new?") else ("GET",)
+        for method in methods:
+            connection.request(method, path)
+            with connection.getresponse() as response:
+                if response.status == 200:
+                    return json.loads(response.read(2 ** 20 + 1))
+                if response.status != 405 or method == methods[-1]:
+                    raise BoardError(f"CDP HTTP status {response.status}", 502)
+                connection.close()
 
 
 class _CDP:
@@ -78,7 +87,8 @@ class _CDP:
             raise BoardError("CDP target is outside the local browser endpoint", 409)
         self.deadline = time.monotonic() + timeout
         self.socket = socket.create_connection(("127.0.0.1", port), timeout=timeout)
-        self.reader = self.socket.makefile("rb")
+        self._incoming = bytearray()
+        self._fragments = bytearray()
         self.sequence = 0
         self.events = deque(maxlen=8)
         try:
@@ -90,12 +100,10 @@ class _CDP:
             self._send(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                        f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
                        "Sec-WebSocket-Version: 13\r\n\r\n".encode("ascii"))
-            self._set_timeout()
-            status = self.reader.readline(4096).split()
+            status = self._readline().split()
             headers = {}
             for _ in range(32):
-                self._set_timeout()
-                line = self.reader.readline(4096)
+                line = self._readline()
                 if line == b"\r\n":
                     break
                 name, _, value = line.partition(b":")
@@ -107,7 +115,6 @@ class _CDP:
             raise
 
     def close(self):
-        self.reader.close()
         self.socket.close()
 
     def _set_timeout(self):
@@ -128,32 +135,55 @@ class _CDP:
         mask = os.urandom(4)
         self._send(header + mask + bytes(byte ^ mask[i % 4] for i, byte in enumerate(data)))
 
-    def _read(self, count):
+    def _receive(self):
         self._set_timeout()
-        data = self.reader.read(count)
-        if len(data) != count:
+        data = self.socket.recv(65536)
+        if not data:
             raise ConnectionError("CDP WebSocket closed")
-        return data
+        self._incoming.extend(data)
+
+    def _readline(self):
+        while True:
+            end = self._incoming.find(b"\n", 0, 4096)
+            if end >= 0:
+                line = bytes(self._incoming[:end + 1])
+                del self._incoming[:end + 1]
+                return line
+            if len(self._incoming) >= 4096:
+                raise ConnectionError("CDP WebSocket header exceeds buffer limit")
+            self._receive()
+
+    def _fill(self, count):
+        while len(self._incoming) < count:
+            self._receive()
 
     def _message(self):
-        message = bytearray()
         while True:
-            flags, size = self._read(2)
+            self._fill(2)
+            flags, size = self._incoming[:2]
             if size & 0x80 or flags & 0x70:
                 raise ConnectionError("invalid CDP WebSocket frame")
+            header_size = 2
             if size >= 126:
-                size = int.from_bytes(self._read(2 if size == 126 else 8), "big")
-            if len(message) + size > self._max_message:
+                header_size = 4 if size == 126 else 10
+                self._fill(header_size)
+                size = int.from_bytes(self._incoming[2:header_size], "big")
+            if len(self._fragments) + size > self._max_message:
                 raise ConnectionError("CDP message exceeds buffer limit")
-            data = self._read(size)
+            # Retain a partial frame across an idle read timeout.
+            self._fill(header_size + size)
+            data = self._incoming[header_size:header_size + size]
+            del self._incoming[:header_size + size]
             opcode = flags & 0x0F
             if opcode == 8:
                 raise ConnectionError("CDP WebSocket closed")
             if opcode == 9:
                 self._frame(10, data)
             elif opcode in (0, 1):
-                message.extend(data)
+                self._fragments.extend(data)
                 if flags & 0x80:
+                    message = self._fragments
+                    self._fragments = bytearray()
                     return json.loads(message)
 
     def call(self, method, **params):
@@ -241,23 +271,52 @@ class BrowserManager:
             raise ValueError("frame_limit must be between 1 and 32")
         self.hub_dir = config.hub(hub_dir)
         self.hub_id = str(self.hub_dir) if hub_id is None else hub_id
-        self.configured_exe = exe or os.environ.get("HB_BROWSEROS_EXE")
+        self.configured_exe = exe
         self.profile_dir = self.hub_dir / "browseros_profile"
         self._process = None
+        self._visible = False
         self._frames = deque(maxlen=frame_limit)
         self._frames_lock = Lock()
 
     def _exe(self):
-        if self.configured_exe:
-            candidates = [Path(self.configured_exe).expanduser()]
-        else:
-            local = os.environ.get("LOCALAPPDATA")
-            app = Path(local) / "BrowserOS" / "Application" if local else None
-            candidates = [app / "chrome.exe", app / "BrowserOS.exe"] if app else []
-        for candidate in candidates:
+        configured = self.configured_exe or os.environ.get("HB_BROWSER_EXE") or os.environ.get("HB_BROWSEROS_EXE")
+        if configured:
+            candidate = Path(configured).expanduser()
             if candidate.is_file():
                 return candidate.resolve()
-        raise BoardError("BrowserOS executable not found", 404)
+
+        for directories, executable in (
+            (("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"), "Google/Chrome/Application/chrome.exe"),
+            (("PROGRAMFILES(X86)", "PROGRAMFILES"), "Microsoft/Edge/Application/msedge.exe"),
+            (("LOCALAPPDATA",), "BrowserOS/Application/chrome.exe"),
+            (("LOCALAPPDATA",), "BrowserOS/Application/BrowserOS.exe"),
+        ):
+            for directory in directories:
+                root = os.environ.get(directory)
+                if root and (candidate := Path(root) / executable).is_file():
+                    return candidate.resolve()
+
+        if os.name != "nt":
+            for name in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge"):
+                if executable := shutil.which(name):
+                    return Path(executable).absolute()
+        raise BoardError("未找到可用的本地浏览器（Chrome / Edge / BrowserOS）", 404)
+
+    def detect_exe_info(self):
+        try:
+            exe = self._exe()
+        except BoardError:
+            return None
+        name = exe.stem.lower()
+        if name == "browseros" or any(part.lower() == "browseros" for part in exe.parts[:-1]):
+            kind = "browseros"
+        elif name in ("msedge", "microsoft-edge"):
+            kind = "edge"
+        elif name in ("chrome", "google-chrome", "chromium", "chromium-browser"):
+            kind = "chrome"
+        else:
+            kind = "custom"
+        return {"exe": str(exe), "kind": kind}
 
     def _set_instance(self, instance_id, status, **fields):
         values = {"status": status, "updated_at": now_iso(), **fields}
@@ -266,55 +325,101 @@ class BrowserManager:
             db.execute(f"UPDATE browser_instances SET {updates} WHERE id=?", (*values.values(), instance_id))
             return dict(db.execute("SELECT * FROM browser_instances WHERE id=?", (instance_id,)).fetchone())
 
-    def start(self, *, startup_timeout=20):
+    def start(self, *, startup_timeout=20, headless=True, initial_url="about:blank"):
         """Start or reuse the hub's managed instance. Chromium selects a loopback port."""
         with _browser_lock(self.hub_dir):
-            with closing(store.connect(self.hub_dir)) as db:
-                _require_automation(db)
-                rows = db.execute(
-                    "SELECT * FROM browser_instances WHERE profile_dir=? AND owned=1 AND status IN ('starting','running')",
-                    (str(self.profile_dir),),
-                ).fetchall()
+            return self._start(startup_timeout=startup_timeout, headless=headless, initial_url=initial_url)
+
+    def _start(self, *, startup_timeout, headless, initial_url):
+        with closing(store.connect(self.hub_dir)) as db:
+            rows = db.execute(
+                "SELECT * FROM browser_instances WHERE profile_dir=? AND owned=1 AND status IN ('starting','running')",
+                (str(self.profile_dir),),
+            ).fetchall()
             for row in rows:
                 if row["hub_id"] != self.hub_id:
                     raise BoardError("BrowserOS profile already belongs to another hub identity", 409)
                 if row["status"] == "starting" and not row["pid"]:
                     raise BoardError("managed BrowserOS startup has an unresolved outcome", 409)
-                if _same_process(row):
-                    if row["status"] == "running":
-                        return dict(row)
-                    return self._wait_for_port(row, startup_timeout)
-                self._set_instance(row["id"], "stopped")
-
-            exe = self._exe()
-            config.native_path(self.profile_dir).mkdir(parents=True, exist_ok=True)
-            config.native_path(self.profile_dir / "DevToolsActivePort").unlink(missing_ok=True)
-            instance_id, stamp = uuid.uuid4().hex, now_iso()
-            with store.write_transaction(self.hub_dir) as db:
-                db.execute(
-                    "INSERT INTO browser_instances (id,hub_id,profile_dir,owned,status,created_at,updated_at) "
-                    "VALUES (?,?,?,1,'starting',?,?)", (instance_id, self.hub_id, str(self.profile_dir), stamp, stamp),
-                )
-            process = None
-            try:
-                process = subprocess.Popen(
-                    [str(exe), f"--user-data-dir={self.profile_dir}", "--remote-debugging-port=0",
-                     "--remote-debugging-address=127.0.0.1", "--window-position=-32000,-32000",
-                     "--no-first-run", "--no-default-browser-check", "about:blank"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                )
-                self._process = (instance_id, process)
-                created = process_create_time(process.pid)
-                if created in (None, -1):
-                    raise BoardError("cannot identify the new BrowserOS process", 502)
-                row = self._set_instance(instance_id, "starting", pid=process.pid, pid_ctime=created)
+                if not _same_process(row):
+                    self._set_instance(row["id"], "stopped")
+                    continue
+                if self._visible != (not headless):
+                    if row["status"] == "starting":
+                        self._wait_for_port(row, startup_timeout)
+                    return self._switch_visibility(not headless, initial_url, startup_timeout)
+                _require_automation(db)
+                if row["status"] == "running":
+                    return dict(row)
                 return self._wait_for_port(row, startup_timeout)
-            except BaseException:
-                if process is not None and process.poll() is None:
-                    process.terminate()
-                    process.wait(timeout=5)
-                self._set_instance(instance_id, "failed")
-                raise
+            _require_automation(db)
+
+        exe = self._exe()
+        config.native_path(self.profile_dir).mkdir(parents=True, exist_ok=True)
+        config.native_path(self.profile_dir / "DevToolsActivePort").unlink(missing_ok=True)
+        instance_id, stamp = uuid.uuid4().hex, now_iso()
+        with store.write_transaction(self.hub_dir) as db:
+            db.execute(
+                "INSERT INTO browser_instances (id,hub_id,profile_dir,owned,status,created_at,updated_at) "
+                "VALUES (?,?,?,1,'starting',?,?)", (instance_id, self.hub_id, str(self.profile_dir), stamp, stamp),
+            )
+        window = (["--headless=new", "--window-size=1280,840"] if headless else
+                  ["--window-position=80,80", "--window-size=1200,840"])
+        process = None
+        self._visible = False
+        try:
+            process = subprocess.Popen(
+                [str(exe), f"--user-data-dir={self.profile_dir}", *window, "--remote-debugging-port=0",
+                 "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check", initial_url],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, close_fds=True,
+            )
+            self._process = (instance_id, process)
+            created = process_create_time(process.pid)
+            if created in (None, -1):
+                raise BoardError("cannot identify the new BrowserOS process", 502)
+            row = self._set_instance(instance_id, "starting", pid=process.pid, pid_ctime=created)
+            instance = self._wait_for_port(row, startup_timeout)
+            self._visible = not headless
+            return instance
+        except BaseException:
+            if process is not None and process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+            self._process = None
+            self._set_instance(instance_id, "failed")
+            raise
+
+    def active_instance(self):
+        with closing(store.connect(self.hub_dir)) as db:
+            rows = db.execute(
+                "SELECT * FROM browser_instances WHERE hub_id=? AND status='running' "
+                "ORDER BY owned DESC, updated_at DESC", (self.hub_id,),
+            ).fetchall()
+        for row in rows:
+            if not row["owned"] or _same_process(row):
+                return dict(row)
+            self._set_instance(row["id"], "stopped")
+        return None
+
+    def is_visible(self) -> bool:
+        instance = self.active_instance() if self._visible else None
+        return bool(instance and instance["owned"])
+
+    def switch_visibility(self, visible: bool, *, initial_url=None, startup_timeout=20):
+        with _browser_lock(self.hub_dir):
+            return self._switch_visibility(visible, initial_url, startup_timeout)
+
+    def _switch_visibility(self, visible, initial_url, startup_timeout):
+        with store.write_transaction(self.hub_dir) as db:
+            rows = db.execute(
+                "SELECT id FROM browser_instances WHERE hub_id=? AND owned=1 AND status='running'", (self.hub_id,),
+            ).fetchall()
+            for row in rows:
+                abandon_takeover(self.hub_dir, row["id"], conn=db)
+            _require_automation(db)
+        for row in rows:
+            self._stop(row["id"])
+        return self._start(startup_timeout=startup_timeout, headless=not visible, initial_url=initial_url or _GEMINI_URL)
 
     def _wait_for_port(self, instance, timeout):
         port_file = config.native_path(self.profile_dir / "DevToolsActivePort")
@@ -349,26 +454,228 @@ class BrowserManager:
     def stop(self, instance_id):
         """Stop an owned browser only if its recorded process identity still matches."""
         with _browser_lock(self.hub_dir):
+            return self._stop(instance_id)
+
+    def _stop(self, instance_id):
+        with closing(store.connect(self.hub_dir)) as db:
+            row = db.execute("SELECT * FROM browser_instances WHERE id=? AND hub_id=?",
+                             (instance_id, self.hub_id)).fetchone()
+            if not row or not row["owned"] or row["status"] not in ("starting", "running"):
+                return False
+            _require_automation(db)
+        if not row["pid"]:
+            raise BoardError("managed BrowserOS startup has an unresolved outcome", 409)
+        if _same_process(row):
+            if self._process and self._process[0] == instance_id:
+                process = self._process[1]
+                process.terminate()
+                process.wait(timeout=5)
+            elif os.name == "nt":
+                _terminate_windows(row)
+            else:
+                raise BoardError("cannot stop a recovered managed browser on this platform", 409)
+        if self._process and self._process[0] == instance_id:
+            self._process = None
+            self._visible = False
+        self._set_instance(instance_id, "stopped")
+        return True
+
+    def _browser_cdp_ws(self, inst):
+        return _cdp_json(inst["cdp_port"], "/json/version")["webSocketDebuggerUrl"]
+
+    def _require_instance(self):
+        inst = self.active_instance()
+        if inst is None:
+            raise BoardError("browser instance not found", 404)
+        return inst
+
+    def _list_tabs(self, inst):
+        targets = _cdp_json(inst["cdp_port"], "/json/list")
+        with closing(store.connect(self.hub_dir)) as db:
+            bindings = {row["cdp_target_id"]: dict(row) for row in db.execute(
+                "SELECT * FROM browser_bindings WHERE instance_id=?", (inst["id"],),
+            )}
+        tabs = []
+        for target in targets:
+            tid, url = target.get("id"), target.get("url") or ""
+            if not tid or target.get("type") != "page" or url.startswith(_HIDDEN_TAB_PREFIXES):
+                continue
+            binding = bindings.get(tid, {})
+            tabs.append({
+                "target_id": tid, "url": url, "title": target.get("title") or "", "instance_id": inst["id"],
+                "binding_id": binding.get("id"), "session_id": binding.get("session_id"),
+                "seat_id": binding.get("seat_id"), "takeover_active": bool(binding.get("takeover_active")),
+                "submission_state": binding.get("submission_state"), "conversation_id": binding.get("conversation_id"),
+            })
+        return tabs
+
+    def list_tabs(self):
+        inst = self.active_instance()
+        return self._list_tabs(inst) if inst else []
+
+    def open_tab(self, url=_GEMINI_URL, *, headless=True):
+        inst = self.active_instance()
+        if inst is None:
+            inst = self.start(headless=headless, initial_url=url)
+            tabs = self._list_tabs(inst)
+            if tabs:
+                return next((tab for tab in tabs if tab["url"] == url), tabs[0])
+        else:
+            tabs = self._list_tabs(inst)
+            if len(tabs) == 1 and tabs[0]["url"] == "about:blank":
+                return {**tabs[0], **self._navigate_tab(inst, tabs[0]["target_id"], url=url)}
+
+        port = inst["cdp_port"]
+        try:
+            with closing(_CDP(self._browser_cdp_ws(inst), port)) as cdp:
+                tid = cdp.call("Target.createTarget", url=url)["targetId"]
+        except (*_CDP_ERRORS, KeyError):
+            tid = _cdp_json(port, f"/json/new?{quote(url)}")["id"]
+        for tab in self._list_tabs(inst):
+            if tab["target_id"] == tid:
+                return tab
+        raise BoardError("browser tab not found", 404)
+
+    def close_tab(self, target_id):
+        inst = self._require_instance()
+        with closing(_CDP(self._browser_cdp_ws(inst), inst["cdp_port"])) as cdp:
+            if not cdp.call("Target.closeTarget", targetId=target_id).get("success"):
+                raise BoardError("browser tab could not be closed", 409)
+        return {"closed": True, "target_id": target_id}
+
+    def navigate_tab(self, target_id, *, url=None, action=None):
+        return self._navigate_tab(self._require_instance(), target_id, url=url, action=action)
+
+    def _navigate_tab(self, inst, target_id, *, url=None, action=None):
+        tab = self._target(inst, target_id, require_url=False)
+        with closing(_CDP(tab["webSocketDebuggerUrl"], inst["cdp_port"])) as cdp:
+            if action == "reload":
+                cdp.call("Page.reload")
+            elif action in ("back", "forward"):
+                history = cdp.call("Page.getNavigationHistory")
+                index = history["currentIndex"] + (-1 if action == "back" else 1)
+                if 0 <= index < len(history["entries"]):
+                    cdp.call("Page.navigateToHistoryEntry", entryId=history["entries"][index]["id"])
+            elif url:
+                if "://" not in url and not url.startswith("about:"):
+                    url = "https://" + url
+                result = cdp.call("Page.navigate", url=url)
+                if result.get("errorText"):
+                    raise BoardError(result["errorText"], 502)
+        tab = self._target(inst, target_id, require_url=False)
+        return {"target_id": target_id, "url": tab.get("url") or url or "", "title": tab.get("title") or ""}
+
+    def preview_frame(self, target_id=None, *, binding_id=None, quality=65):
+        if binding_id:
             with closing(store.connect(self.hub_dir)) as db:
-                row = db.execute("SELECT * FROM browser_instances WHERE id=? AND hub_id=?",
-                                 (instance_id, self.hub_id)).fetchone()
-                if not row or not row["owned"] or row["status"] not in ("starting", "running"):
-                    return False
-                _require_automation(db)
-            if not row["pid"]:
-                raise BoardError("managed BrowserOS startup has an unresolved outcome", 409)
-            if _same_process(row):
-                if self._process and self._process[0] == instance_id:
-                    process = self._process[1]
-                    process.terminate()
-                    process.wait(timeout=5)
-                    self._process = None
-                elif os.name == "nt":
-                    _terminate_windows(row)
-                else:
-                    raise BoardError("cannot stop a recovered managed browser on this platform", 409)
-            self._set_instance(instance_id, "stopped")
-            return True
+                inst = self._binding(db, binding_id)
+            target_id = inst["cdp_target_id"]
+        else:
+            inst = self._require_instance()
+            if not target_id:
+                tabs = self._list_tabs(inst)
+                if not tabs:
+                    raise BoardError("browser tab not found", 404)
+                target_id = tabs[0]["target_id"]
+        tab = self._target(inst, target_id, require_url=False)
+        with closing(_CDP(tab["webSocketDebuggerUrl"], inst["cdp_port"])) as cdp:
+            size = {}
+            with suppress(*_CDP_ERRORS):
+                size = cdp.call(
+                    "Runtime.evaluate", expression="({w: window.innerWidth || 1280, h: window.innerHeight || 840})",
+                    returnByValue=True,
+                ).get("result", {}).get("value") or {}
+            cdp.deadline = time.monotonic() + 3.0
+            data = cdp.call("Page.captureScreenshot", format="jpeg", quality=quality, fromSurface=True)["data"]
+        return {"data": data, "mime": "image/jpeg", "target_id": target_id, "url": tab.get("url") or "",
+                "title": tab.get("title") or "", "width": size.get("w", 1280), "height": size.get("h", 840)}
+
+    def stream_frames(self, target_id, *, quality=60, max_width=1280, max_height=840, stop_check=None):
+        try:
+            if stop_check and stop_check():
+                return
+            inst = self._require_instance()
+            tab = self._target(inst, target_id, require_url=False)
+            with closing(_CDP(tab["webSocketDebuggerUrl"], inst["cdp_port"], timeout=15)) as cdp:
+                screenshot = {"format": "jpeg", "quality": quality, "fromSurface": True}
+                yield base64.b64decode(cdp.call("Page.captureScreenshot", **screenshot)["data"])
+                if stop_check and stop_check():
+                    return
+                try:
+                    cdp.deadline = time.monotonic() + 5.0
+                    cdp.call("Page.startScreencast", format="jpeg", quality=quality, maxWidth=max_width,
+                             maxHeight=max_height, everyNthFrame=1)
+                    while not (stop_check and stop_check()):
+                        cdp.deadline = time.monotonic() + 5.0
+                        try:
+                            frame = cdp.next_event("Page.screencastFrame")
+                        except TimeoutError:
+                            if stop_check and stop_check():
+                                break
+                            self._target(inst, target_id, require_url=False)
+                            cdp.deadline = time.monotonic() + 5.0
+                            yield base64.b64decode(cdp.call("Page.captureScreenshot", **screenshot)["data"])
+                        else:
+                            cdp.deadline = time.monotonic() + 5.0
+                            cdp.call("Page.screencastFrameAck", sessionId=frame["sessionId"])
+                            yield base64.b64decode(frame["data"])
+                finally:
+                    with suppress(*_CDP_ERRORS):
+                        cdp.deadline = time.monotonic() + 1.0
+                        cdp.call("Page.stopScreencast")
+        except _CDP_ERRORS:
+            return
+
+    def dispatch_view_input(self, target_id, kind, **params):
+        if kind not in _INPUT_METHODS:
+            raise BoardError("unsupported browser input kind")
+        with _browser_lock(self.hub_dir):
+            inst = self._require_instance()
+            with closing(store.connect(self.hub_dir)) as db:
+                binding = db.execute(
+                    "SELECT takeover_active FROM browser_bindings WHERE instance_id=? AND cdp_target_id=?",
+                    (inst["id"], target_id),
+                ).fetchone()
+            if binding is not None and not binding["takeover_active"]:
+                raise BoardError("请先点击「接管操作」再直接操作席位标签页", 409)
+            tab = self._target(inst, target_id, require_url=False)
+            with closing(_CDP(tab["webSocketDebuggerUrl"], inst["cdp_port"])) as cdp:
+                return cdp.call(_INPUT_METHODS[kind], **params)
+
+    def login_status(self, target_id=None):
+        inst = self.active_instance()
+        visible = bool(inst and inst["owned"] and self._visible)
+        status = {"started": inst is not None, "visible": visible, "state": "stopped", "logged_in": False,
+                  "target_id": None, "url": None, "title": None, "exe": self.detect_exe_info()}
+        if inst is None:
+            return status
+        tabs = self._list_tabs(inst)
+        if target_id:
+            selected = next((tab for tab in tabs if tab["target_id"] == target_id), None)
+        else:
+            selected = next((tab for tab in tabs if urlsplit(tab["url"]).hostname in
+                             ("gemini.google.com", "accounts.google.com")), tabs[0] if tabs else None)
+        if selected is None:
+            return {**status, "state": "no_tab"}
+        url = selected["url"]
+        status.update(target_id=selected["target_id"], url=url, title=selected["title"], state="loading")
+        if urlsplit(url).hostname == "accounts.google.com":
+            return {**status, "state": "needs_login"}
+        expression = """({
+            editor: location.hostname === 'gemini.google.com' &&
+                !!document.querySelector('rich-textarea, .ql-editor, [contenteditable="true"][role="textbox"]'),
+            signIn: !!document.querySelector('a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/signin"]')
+        })"""
+        with suppress(*_CDP_ERRORS):
+            tab = self._target(inst, selected["target_id"])
+            with closing(_CDP(tab["webSocketDebuggerUrl"], inst["cdp_port"])) as cdp:
+                observed = cdp.call("Runtime.evaluate", expression=expression, returnByValue=True)
+            detected = observed.get("result", {}).get("value") or {}
+            if detected.get("signIn"):
+                status["state"] = "needs_login"
+            elif detected.get("editor"):
+                status.update(state="ready", logged_in=True)
+        return status
 
     def _binding(self, db, binding_id):
         row = db.execute(
@@ -380,13 +687,13 @@ class BrowserManager:
             raise BoardError("browser binding not found", 404)
         return dict(row)
 
-    def _target(self, instance, target_id):
+    def _target(self, instance, target_id, *, require_url=True):
         status = instance.get("instance_status", instance.get("status"))
         if status != "running" or instance["owned"] and not _same_process(instance):
             raise BoardError("browser instance is unavailable", 409)
         port = instance["cdp_port"]
         for target in _cdp_json(port, "/json/list"):
-            if target.get("id") == target_id and target.get("type") == "page" and target.get("url"):
+            if target.get("id") == target_id and target.get("type") == "page" and (not require_url or target.get("url")):
                 return target
         raise BoardError("bound browser tab could not be verified", 409)
 
@@ -520,9 +827,7 @@ class BrowserManager:
 
     def send_input(self, binding_id, kind, *, human=False, **params):
         """Send CDP mouse, keyboard or text input. Human input requires takeover."""
-        methods = {"mouse": "Input.dispatchMouseEvent", "keyboard": "Input.dispatchKeyEvent",
-                   "text": "Input.insertText"}
-        if kind not in methods:
+        if kind not in _INPUT_METHODS:
             raise BoardError("unsupported browser input kind")
         with _browser_lock(self.hub_dir):
             with closing(store.connect(self.hub_dir)) as db:
@@ -534,7 +839,7 @@ class BrowserManager:
                     _require_automation(db)
             tab = self._tab(binding, url=None if human else binding["page_url"])
             with closing(_CDP(tab["webSocketDebuggerUrl"], binding["cdp_port"])) as cdp:
-                return cdp.call(methods[kind], **params)
+                return cdp.call(_INPUT_METHODS[kind], **params)
 
     def record_submission(self, binding_id, job_id, message_ordinal, *, conn=None, submission_state="pending"):
         """Persist send intent before clicking. Only a fresh intent authorizes a click."""

@@ -256,8 +256,11 @@ export function initChat(root, store, ui) {
     const label = STATUS_WORD[status] || '执行出错';
     const detail = d.error || d.receipt?.blocker;
     const more = d.turn ? h('button.be-more', { type: 'button', onclick: (ev) => { ev.stopPropagation(); ui.inspectTurn?.(d.turn, 'stderr'); } }, '查看 stderr / 详情 ›') : null;
+    const browser = /BrowserOS|浏览器|登录|验证|输入框暂未就绪/i.test(String(detail || '')) && typeof ui.openBrowser === 'function'
+      ? h('button.be-more', { type: 'button', onclick: (ev) => { ev.stopPropagation(); ui.openBrowser({ seatId: e.from }); } }, '打开右侧浏览器 ›')
+      : null;
     return h(`div.b-err${status === 'stopped' ? '.stopped' : ''}`,
-      h('div.be-head', icon('warning', 16), h('b.be-label', label), d.exit_code != null ? h('span.be-code', `退出码 ${d.exit_code}`) : null, h('span.grow'), more),
+      h('div.be-head', icon('warning', 16), h('b.be-label', label), d.exit_code != null ? h('span.be-code', `退出码 ${d.exit_code}`) : null, h('span.grow'), more, browser),
       detail ? h('div.be-text', String(detail).slice(0, 1200)) : null);
   }
 
