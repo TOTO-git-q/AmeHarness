@@ -1,0 +1,68 @@
+{
+  "_doc": "Selectors and page words for Google AI Studio Web Playground (drivers/aistudio_web.py). Update this file when AI Studio updates its UI.",
+  "url": "https://aistudio.google.com/prompts/new_chat",
+  "conversation_url": "https://aistudio.google.com/prompts/{id}",
+  "conversation_rx": "/prompts/(?!new_chat\\b)([A-Za-z0-9_-]{8,})",
+  "editor_selectors": [
+    "ms-prompt-input-wrapper textarea",
+    "ms-autosize-textarea textarea",
+    "textarea[aria-label*='prompt' i]",
+    "textarea[aria-label*='Type something' i]",
+    "footer textarea",
+    "main textarea",
+    "[contenteditable='true'][role='textbox']"
+  ],
+  "run_button_selectors": [
+    "ms-run-button button",
+    "button[aria-label*='Run' i]",
+    "button.run-button"
+  ],
+  "stop_button_selectors": [
+    "ms-run-button button[aria-label*='Stop' i]",
+    "button[aria-label*='Stop' i]",
+    "button.stoppable"
+  ],
+  "model_turn_selectors": [
+    "ms-chat-turn .chat-turn-container.model",
+    "ms-chat-turn[data-turn-role='Model']",
+    "[data-turn-role='Model']",
+    ".chat-turn-container.model"
+  ],
+  "thought_selectors": [
+    "ms-thought-chunk",
+    ".thought-container",
+    ".thoughts-wrapper"
+  ],
+  "signin_hosts": [
+    "accounts.google.com"
+  ],
+  "signin_selectors": [
+    "a[href*='accounts.google.com/ServiceLogin']",
+    "a[href*='accounts.google.com/signin']",
+    "button[aria-label*='Sign in' i]"
+  ],
+  "blocked": [
+    "unusual traffic",
+    "not a robot",
+    "captcha",
+    "verify it's you",
+    "异常流量",
+    "不是机器人",
+    "验证您的身份"
+  ],
+  "limit": [
+    "reached your rate limit",
+    "quota exceeded",
+    "resource_exhausted",
+    "too many requests",
+    "rate limit exceeded",
+    "用量上限",
+    "配额已用尽",
+    "请求过多"
+  ],
+  "poll_sec": 0.8,
+  "stable_polls": 3,
+  "ready_timeout_sec": 120,
+  "answer_timeout_sec": 1800,
+  "min_gap_sec": 3.0
+}

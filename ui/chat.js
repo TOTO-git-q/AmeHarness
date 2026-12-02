@@ -258,7 +258,7 @@ export function initChat(root, store, ui) {
     const label = STATUS_WORD[status] || '执行出错';
     const detail = d.error || d.receipt?.blocker;
     const more = d.turn ? h('button.be-more', { type: 'button', onclick: (ev) => { ev.stopPropagation(); ui.inspectTurn?.(d.turn, 'stderr'); } }, '查看 stderr / 详情 ›') : null;
-    const browser = /BrowserOS|浏览器|登录|验证|输入框暂未就绪/i.test(String(detail || '')) && typeof ui.openBrowser === 'function'
+    const browser = /AI Studio|aistudio|BrowserOS|浏览器|登录|验证|输入框暂未就绪/i.test(String(detail || '')) && typeof ui.openBrowser === 'function'
       ? h('button.be-more', { type: 'button', onclick: (ev) => { ev.stopPropagation(); ui.openBrowser({ seatId: e.from }); } }, '打开右侧浏览器 ›')
       : null;
     const apiCfg = /API Key|API 密钥|x-api-key|x-goog-api-key|invalid_api_key|Incorrect API key/i.test(String(detail || '')) && typeof ui.openProviders === 'function'

@@ -31,6 +31,7 @@ class BrowserPaused(BoardError):
 _CDP_ERRORS = (BoardError, OSError, ValueError, http.client.HTTPException)
 _UNCONFIRMED = ("pending", "sending", "needs_reconciliation")
 _GEMINI_URL = "https://gemini.google.com/app"
+_AISTUDIO_URL = "https://aistudio.google.com/prompts/new_chat"
 _HIDDEN_TAB_PREFIXES = ("chrome://webui-toolbar", "devtools://", "chrome://omnibox-popup")
 _INPUT_METHODS = {"mouse": "Input.dispatchMouseEvent", "keyboard": "Input.dispatchKeyEvent",
                   "text": "Input.insertText"}
@@ -654,7 +655,7 @@ class BrowserManager:
             selected = next((tab for tab in tabs if tab["target_id"] == target_id), None)
         else:
             selected = next((tab for tab in tabs if urlsplit(tab["url"]).hostname in
-                             ("gemini.google.com", "accounts.google.com")), tabs[0] if tabs else None)
+                             ("aistudio.google.com", "gemini.google.com", "accounts.google.com")), tabs[0] if tabs else None)
         if selected is None:
             return {**status, "state": "no_tab"}
         url = selected["url"]
@@ -662,9 +663,11 @@ class BrowserManager:
         if urlsplit(url).hostname == "accounts.google.com":
             return {**status, "state": "needs_login"}
         expression = """({
-            editor: location.hostname === 'gemini.google.com' &&
-                !!document.querySelector('rich-textarea, .ql-editor, [contenteditable="true"][role="textbox"]'),
-            signIn: !!document.querySelector('a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/signin"]')
+            editor: (location.hostname === 'gemini.google.com' &&
+                !!document.querySelector('rich-textarea, .ql-editor, [contenteditable="true"][role="textbox"]')) ||
+                (location.hostname === 'aistudio.google.com' &&
+                !!document.querySelector('ms-prompt-input-wrapper textarea, ms-autosize-textarea textarea, textarea[aria-label*="prompt" i], textarea[aria-label*="Type something" i], ms-run-button')),
+            signIn: !!document.querySelector('a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/signin"], button[aria-label*="Sign in" i]')
         })"""
         with suppress(*_CDP_ERRORS):
             tab = self._target(inst, selected["target_id"])

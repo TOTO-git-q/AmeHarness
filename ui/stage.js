@@ -93,13 +93,14 @@ const snapless = (rec) => !!rec && rec.change !== 'D' && (rec.stored === false |
 
 /* ---------------------------------------------------------------- embedded browser */
 const GEMINI_URL = 'https://gemini.google.com/app';
+const AISTUDIO_URL = 'https://aistudio.google.com/prompts/new_chat';
 const BROWSER_KEYS = new Map(Object.entries({
   Backspace: 8, Enter: 13, Tab: 9, Escape: 27, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39,
 }));
 
 function initBrowserPane(store) {
   let api = null, timer = null, status = null, instance = null, tabs = [];
-  let targetId = null, wantedSeat = null, loginStatus = null, streamTarget = null;
+  let targetId = null, wantedSeat = null, preferredUrl = GEMINI_URL, loginStatus = null, streamTarget = null;
   let refreshRequest = null, loginRequest = null, action = null;
   let tabsSig = '', urlTarget = null, shownUrl = '';
   let composing = false, committedText = null, pointer = null, lastMove = -Infinity;
@@ -109,17 +110,19 @@ function initBrowserPane(store) {
   const watching = (tab) => !!tab?.binding_id && !tab.takeover_active;
   const button = (label, onclick, primary = false) =>
     h(primary ? 'button.ngo-btn.primary' : 'button.ngo-btn', { type: 'button', onclick }, label);
-  const startBrowser = (headless) => run((client) => client.browserStart({ headless, url: GEMINI_URL }));
-  const inlineStart = button('启动并前往 Gemini 登录', () => startBrowser(true), true);
-  const windowStart = button('弹窗启动登录', () => startBrowser(false));
+  const startBrowser = (headless, url = preferredUrl) => run((client) => client.browserStart({ headless, url }));
+  const inlineAiStudio = button('启动并前往 AI Studio', () => startBrowser(true, AISTUDIO_URL), true);
+  const inlineGemini = button('启动并前往 Gemini', () => startBrowser(true, GEMINI_URL));
+  const windowStart = button('弹窗启动登录', () => startBrowser(false, preferredUrl));
   const guide = h('div.br-guide.ngo-box', { hidden: true },
     h('div.br-guide-h', '内嵌浏览器'),
     h('div.br-guide-steps',
       h('div', '1. 启动独立托管浏览器（本机 Chrome / Edge，不干扰日常浏览器）'),
-      h('div', '2. 登录 Google / Gemini 账号（登录一次即可长期记住）'),
+      h('div', '2. 登录 Google AI Studio / Gemini 账号（登录一次即可长期记住）'),
       h('div', '3. 登录后可在此随时切换标签页，实时观看 AI 操作')),
-    h('div.br-guide-acts', inlineStart, windowStart));
-  const addTab = button('+ 新建', () => run((client) => client.browserOpenTab(GEMINI_URL), { selectNew: true }));
+    h('div.br-guide-acts', inlineAiStudio, inlineGemini, windowStart));
+  const addAiStudio = button('+ AI Studio', () => run((client) => client.browserOpenTab(AISTUDIO_URL), { selectNew: true }));
+  const addGemini = button('+ Gemini', () => run((client) => client.browserOpenTab(GEMINI_URL), { selectNew: true }));
   const tabBar = h('div.br-tabs', { hidden: true });
   const recall = button('收回内嵌观看', () => changeVisibility(false));
   const popout = button('弹出完整窗口登录', () => changeVisibility(true));
@@ -170,7 +173,7 @@ function initBrowserPane(store) {
     const visible = status?.visible === true;
     const busy = action !== null;
     guide.hidden = running;
-    inlineStart.disabled = windowStart.disabled = busy;
+    inlineAiStudio.disabled = inlineGemini.disabled = windowStart.disabled = busy;
     tabBar.hidden = bar.hidden = !running;
     visibleBanner.hidden = !running || !visible;
     loginBanner.hidden = !running || visible || loginStatus?.state !== 'needs_login';
@@ -192,7 +195,7 @@ function initBrowserPane(store) {
             ev.stopPropagation();
             if (tabs.length > 1) run((client) => client.browserCloseTab(t.target_id));
           } }, '×'));
-      }), addTab);
+      }), addAiStudio, addGemini);
     }
     tabs.forEach((t, i) => {
       const node = tabBar.children[i];
@@ -201,7 +204,7 @@ function initBrowserPane(store) {
       node.firstElementChild.setAttribute('aria-pressed', String(active));
       node.lastElementChild.disabled = busy || tabs.length < 2;
     });
-    addTab.disabled = recall.disabled = popout.disabled = recheck.disabled = visibility.disabled = close.disabled = busy;
+    addAiStudio.disabled = addGemini.disabled = recall.disabled = popout.disabled = recheck.disabled = visibility.disabled = close.disabled = busy;
     back.disabled = forward.disabled = reload.disabled = urlInput.disabled = busy || !tab;
     takeover.hidden = !tab?.binding_id;
     takeover.disabled = busy;
@@ -278,7 +281,7 @@ function initBrowserPane(store) {
     }
   }
   function changeVisibility(visible) {
-    const url = selectedTab()?.url || GEMINI_URL;
+    const url = selectedTab()?.url || preferredUrl;
     run((client) => client.browserVisibility(visible, visible ? url : undefined), { pauseStream: true });
   }
   function navigate(opts) {
@@ -386,8 +389,9 @@ function initBrowserPane(store) {
     clearStream();
   }
   function focusSeat(seatId) {
-    if (!seatId) return;
+    if (!seatId) { preferredUrl = GEMINI_URL; return; }
     wantedSeat = seatId;
+    preferredUrl = store.seat(seatId)?.harness === 'aistudio-web' ? AISTUDIO_URL : GEMINI_URL;
     if (current()) { pickTab(); paint(); detectLogin(); }
   }
   function reset() {
