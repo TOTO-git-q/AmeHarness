@@ -350,5 +350,233 @@
       "high"
     ],
     "timeout_sec": 2400
+  },
+  "gemini-api": {
+    "vendor": "Google",
+    "label": "Gemini API (AI Studio)",
+    "capabilities": {"mcp": false, "mcp_transport": null, "quota": null, "browser": false, "api": true},
+    "dispatch": {"access": {"read": ["local-read", "image-input"], "coord": ["local-read", "image-input"], "write": ["local-read", "local-write", "local-shell", "image-input"], "full": ["local-read", "local-write", "local-shell", "image-input"]}},
+    "exe": [["{python}", "{root}/drivers/llm_api.py"]],
+    "new": ["--provider", "gemini-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "{access_args}", "{extra_args}"],
+    "resume": ["--provider", "gemini-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--conversation", "{handle}", "{access_args}", "{extra_args}"],
+    "fork": ["--provider", "gemini-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--fork-from", "{handle}", "{access_args}", "{extra_args}"],
+    "access": {
+      "read": {"args": ["--access", "read"], "lock": "shared"},
+      "coord": {"args": ["--access", "coord"], "lock": "shared"},
+      "write": {"args": ["--access", "write"]},
+      "full": {"args": ["--access", "full"]}
+    },
+    "access_meta": {
+      "read": {"label": "只读审阅", "desc": "只读检索工程文件，不改文件、不占写锁", "lock": "shared"},
+      "coord": {"label": "协调", "desc": "只读工程文件；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "你的沙盒是只读的。建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
+      "write": {"label": "读写施工", "desc": "可在工作区内读写文件、运行命令（自动占写锁）"},
+      "full": {"label": "完全放权", "desc": "不限制目录边界，可执行本地读写与命令（自动占写锁）"}
+    },
+    "default_access": "write",
+    "clear_env": [],
+    "handle": "stream",
+    "resume_handle_check": true,
+    "resume_fail": ["conversation not found"],
+    "parser": "agy-stream",
+    "result_usage_cumulative": false,
+    "file_tools": ["write_file", "edit_file"],
+    "api_provider": {
+      "protocol": "gemini",
+      "env_keys": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+      "base_url_env": "GEMINI_BASE_URL",
+      "default_base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "default_wire_mode": "auto",
+      "supports_wire_mode": false,
+      "key_placeholder": "AIzaSy...",
+      "docs_hint": "可在 Google AI Studio 获取免费或付费 API Key，支持原生工具调用与思考链。"
+    },
+    "model_discovery": {
+      "kind": "cli-json",
+      "args": ["--provider", "gemini-api", "--list-models"],
+      "items_path": "models",
+      "timeout_sec": 12
+    },
+    "models": ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-pro-preview", "gemini-3-flash-preview"],
+    "model_catalog": [
+      {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro", "ctx_window": 1048576, "efforts": ["low", "medium", "high"]},
+      {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash", "ctx_window": 1048576, "efforts": ["low", "medium", "high"]},
+      {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash-Lite", "ctx_window": 1048576, "efforts": ["low", "medium", "high"]},
+      {"id": "gemini-3-pro-preview", "label": "Gemini 3 Pro Preview", "ctx_window": 1048576, "efforts": ["low", "medium", "high"]},
+      {"id": "gemini-3-flash-preview", "label": "Gemini 3 Flash Preview", "ctx_window": 1048576, "efforts": ["low", "medium", "high"]}
+    ],
+    "efforts": ["low", "medium", "high"],
+    "ctx_window": 1048576,
+    "timeout_sec": 2400
+  },
+  "claude-api": {
+    "vendor": "Anthropic",
+    "label": "Claude API",
+    "capabilities": {"mcp": false, "mcp_transport": null, "quota": null, "browser": false, "api": true},
+    "dispatch": {"access": {"read": ["local-read", "image-input"], "coord": ["local-read", "image-input"], "write": ["local-read", "local-write", "local-shell", "image-input"], "full": ["local-read", "local-write", "local-shell", "image-input"]}},
+    "exe": [["{python}", "{root}/drivers/llm_api.py"]],
+    "new": ["--provider", "claude-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "{access_args}", "{extra_args}"],
+    "resume": ["--provider", "claude-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--conversation", "{handle}", "{access_args}", "{extra_args}"],
+    "fork": ["--provider", "claude-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--fork-from", "{handle}", "{access_args}", "{extra_args}"],
+    "access": {
+      "read": {"args": ["--access", "read"], "lock": "shared"},
+      "coord": {"args": ["--access", "coord"], "lock": "shared"},
+      "write": {"args": ["--access", "write"]},
+      "full": {"args": ["--access", "full"]}
+    },
+    "access_meta": {
+      "read": {"label": "只读审阅", "desc": "只读检索工程文件，不改文件、不占写锁", "lock": "shared"},
+      "coord": {"label": "协调", "desc": "只读工程文件；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "你的沙盒是只读的。建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
+      "write": {"label": "读写施工", "desc": "可在工作区内读写文件、运行命令（自动占写锁）"},
+      "full": {"label": "完全放权", "desc": "不限制目录边界，可执行本地读写与命令（自动占写锁）"}
+    },
+    "default_access": "write",
+    "clear_env": [],
+    "handle": "stream",
+    "resume_handle_check": true,
+    "resume_fail": ["conversation not found"],
+    "parser": "agy-stream",
+    "result_usage_cumulative": false,
+    "file_tools": ["write_file", "edit_file"],
+    "api_provider": {
+      "protocol": "anthropic",
+      "env_keys": ["ANTHROPIC_API_KEY"],
+      "base_url_env": "ANTHROPIC_BASE_URL",
+      "default_base_url": "https://api.anthropic.com",
+      "default_wire_mode": "auto",
+      "supports_wire_mode": false,
+      "key_placeholder": "sk-ant-...",
+      "docs_hint": "支持 Anthropic 官方 Key 或兼容 /v1/messages 的中转站，已启用 Prompt Caching。"
+    },
+    "model_discovery": {
+      "kind": "cli-json",
+      "args": ["--provider", "claude-api", "--list-models"],
+      "items_path": "models",
+      "timeout_sec": 12
+    },
+    "models": ["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5", "claude-sonnet-4-5"],
+    "model_catalog": [
+      {"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6", "ctx_window": 200000, "efforts": ["low", "medium", "high"]},
+      {"id": "claude-opus-4-6", "label": "Claude Opus 4.6", "ctx_window": 200000, "efforts": ["low", "medium", "high"]},
+      {"id": "claude-haiku-4-5", "label": "Claude Haiku 4.5", "ctx_window": 200000, "efforts": ["low", "medium", "high"]},
+      {"id": "claude-sonnet-4-5", "label": "Claude Sonnet 4.5", "ctx_window": 200000, "efforts": ["low", "medium", "high"]}
+    ],
+    "efforts": ["low", "medium", "high"],
+    "ctx_window": 200000,
+    "cache_ttl_sec": 300,
+    "timeout_sec": 2400
+  },
+  "openai-api": {
+    "vendor": "OpenAI",
+    "label": "OpenAI / Codex API",
+    "capabilities": {"mcp": false, "mcp_transport": null, "quota": null, "browser": false, "api": true},
+    "dispatch": {"access": {"read": ["local-read", "image-input"], "coord": ["local-read", "image-input"], "write": ["local-read", "local-write", "local-shell", "image-input"], "full": ["local-read", "local-write", "local-shell", "image-input"]}},
+    "exe": [["{python}", "{root}/drivers/llm_api.py"]],
+    "new": ["--provider", "openai-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "{access_args}", "{extra_args}"],
+    "resume": ["--provider", "openai-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--conversation", "{handle}", "{access_args}", "{extra_args}"],
+    "fork": ["--provider", "openai-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--fork-from", "{handle}", "{access_args}", "{extra_args}"],
+    "access": {
+      "read": {"args": ["--access", "read"], "lock": "shared"},
+      "coord": {"args": ["--access", "coord"], "lock": "shared"},
+      "write": {"args": ["--access", "write"]},
+      "full": {"args": ["--access", "full"]}
+    },
+    "access_meta": {
+      "read": {"label": "只读审阅", "desc": "只读检索工程文件，不改文件、不占写锁", "lock": "shared"},
+      "coord": {"label": "协调", "desc": "只读工程文件；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "你的沙盒是只读的。建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
+      "write": {"label": "读写施工", "desc": "可在工作区内读写文件、运行命令（自动占写锁）"},
+      "full": {"label": "完全放权", "desc": "不限制目录边界，可执行本地读写与命令（自动占写锁）"}
+    },
+    "default_access": "write",
+    "clear_env": [],
+    "handle": "stream",
+    "resume_handle_check": true,
+    "resume_fail": ["conversation not found"],
+    "parser": "agy-stream",
+    "result_usage_cumulative": false,
+    "file_tools": ["write_file", "edit_file"],
+    "api_provider": {
+      "protocol": "openai",
+      "env_keys": ["OPENAI_API_KEY"],
+      "base_url_env": "OPENAI_BASE_URL",
+      "default_base_url": "https://api.openai.com/v1",
+      "default_wire_mode": "auto",
+      "supports_wire_mode": true,
+      "key_placeholder": "sk-proj-...",
+      "docs_hint": "支持 OpenAI Responses API 与 Chat Completions，可填入官方 Key 或自定义 Base URL。"
+    },
+    "model_discovery": {
+      "kind": "cli-json",
+      "args": ["--provider", "openai-api", "--list-models"],
+      "items_path": "models",
+      "timeout_sec": 12
+    },
+    "models": ["gpt-5.4", "gpt-5.3-codex", "gpt-5-mini", "o3", "o4-mini", "gpt-4.1"],
+    "model_catalog": [
+      {"id": "gpt-5.4", "label": "GPT-5.4", "ctx_window": 400000, "efforts": ["low", "medium", "high"]},
+      {"id": "gpt-5.3-codex", "label": "GPT-5.3 Codex", "ctx_window": 400000, "efforts": ["low", "medium", "high"]},
+      {"id": "gpt-5-mini", "label": "GPT-5 mini", "ctx_window": 400000, "efforts": ["low", "medium", "high"]},
+      {"id": "o3", "label": "o3", "ctx_window": 200000, "efforts": ["low", "medium", "high"]},
+      {"id": "o4-mini", "label": "o4-mini", "ctx_window": 200000, "efforts": ["low", "medium", "high"]},
+      {"id": "gpt-4.1", "label": "GPT-4.1", "ctx_window": 1047576, "efforts": []}
+    ],
+    "efforts": ["low", "medium", "high"],
+    "ctx_window": 400000,
+    "timeout_sec": 2400
+  },
+  "openai-compat": {
+    "vendor": "自定义 API",
+    "label": "OpenAI 兼容接口",
+    "capabilities": {"mcp": false, "mcp_transport": null, "quota": null, "browser": false, "api": true},
+    "dispatch": {"access": {"read": ["local-read", "image-input"], "coord": ["local-read", "image-input"], "write": ["local-read", "local-write", "local-shell", "image-input"], "full": ["local-read", "local-write", "local-shell", "image-input"]}},
+    "exe": [["{python}", "{root}/drivers/llm_api.py"]],
+    "new": ["--provider", "openai-compat", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "{access_args}", "{extra_args}"],
+    "resume": ["--provider", "openai-compat", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--conversation", "{handle}", "{access_args}", "{extra_args}"],
+    "fork": ["--provider", "openai-compat", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--fork-from", "{handle}", "{access_args}", "{extra_args}"],
+    "access": {
+      "read": {"args": ["--access", "read"], "lock": "shared"},
+      "coord": {"args": ["--access", "coord"], "lock": "shared"},
+      "write": {"args": ["--access", "write"]},
+      "full": {"args": ["--access", "full"]}
+    },
+    "access_meta": {
+      "read": {"label": "只读审阅", "desc": "只读检索工程文件，不改文件、不占写锁", "lock": "shared"},
+      "coord": {"label": "协调", "desc": "只读工程文件；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "你的沙盒是只读的。建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
+      "write": {"label": "读写施工", "desc": "可在工作区内读写文件、运行命令（自动占写锁）"},
+      "full": {"label": "完全放权", "desc": "不限制目录边界，可执行本地读写与命令（自动占写锁）"}
+    },
+    "default_access": "write",
+    "clear_env": [],
+    "handle": "stream",
+    "resume_handle_check": true,
+    "resume_fail": ["conversation not found"],
+    "parser": "agy-stream",
+    "result_usage_cumulative": false,
+    "file_tools": ["write_file", "edit_file"],
+    "api_provider": {
+      "protocol": "openai",
+      "env_keys": ["OPENAI_COMPAT_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY"],
+      "base_url_env": "OPENAI_COMPAT_BASE_URL",
+      "default_base_url": "https://openrouter.ai/api/v1",
+      "default_wire_mode": "chat",
+      "supports_wire_mode": true,
+      "key_placeholder": "sk-or-...",
+      "docs_hint": "可对接 OpenRouter、DeepSeek、OneAPI / NewAPI 中转站或本地 Ollama / vLLM。"
+    },
+    "model_discovery": {
+      "kind": "cli-json",
+      "args": ["--provider", "openai-compat", "--list-models"],
+      "items_path": "models",
+      "timeout_sec": 12
+    },
+    "models": ["deepseek/deepseek-chat-v3-0324", "anthropic/claude-sonnet-4", "google/gemini-2.5-pro", "openai/gpt-4.1"],
+    "model_catalog": [
+      {"id": "deepseek/deepseek-chat-v3-0324", "label": "DeepSeek Chat v3", "ctx_window": 128000, "efforts": []},
+      {"id": "anthropic/claude-sonnet-4", "label": "Claude Sonnet 4 (Relay)", "ctx_window": 200000, "efforts": ["low", "medium", "high"]},
+      {"id": "google/gemini-2.5-pro", "label": "Gemini 2.5 Pro (Relay)", "ctx_window": 1048576, "efforts": ["low", "medium", "high"]},
+      {"id": "openai/gpt-4.1", "label": "GPT-4.1 (Relay)", "ctx_window": 1047576, "efforts": []}
+    ],
+    "efforts": ["low", "medium", "high"],
+    "ctx_window": 128000,
+    "timeout_sec": 2400
   }
 }

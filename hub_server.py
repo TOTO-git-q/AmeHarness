@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
-from ameharness import adapters, browser, config, engine, facade as B, files, inbox, mcp_bridge, runner, store
+from ameharness import adapters, browser, config, engine, facade as B, files, inbox, mcp_bridge, providers, runner, store
 
 LOOPBACK = {'127.0.0.1', 'localhost', '::1', '[::1]'}
 WRITE_METHODS = {'POST', 'PUT', 'PATCH', 'DELETE'}
@@ -332,6 +332,26 @@ class Handler(BaseHTTPRequestHandler):
             refresh = str(q.get('refresh') or '').lower() in ('1', 'true', 'yes')
             return self._json({'ok': True, 'adapters': adapters.adapters_public(
                 refresh=refresh, hub_dir=B.hub(), non_blocking=not refresh)})
+        if path == '/api/providers' and method == 'GET':
+            return self._json({'ok': True, 'providers': providers.list_providers(B.hub())})
+        prov = re.fullmatch(r'/api/providers/([^/]+)(?:/(test))?', path)
+        if prov:
+            pid = config.path_component(unquote(prov[1]))
+            if prov[2] == 'test' and method == 'POST':
+                return self._json({'ok': True, **providers.test_provider(B.hub(), pid, self._body())})
+            if prov[2] is None:
+                if method == 'PUT':
+                    return self._json({
+                        'ok': True,
+                        'provider': providers.save_provider(B.hub(), pid, self._body()),
+                        'adapters': adapters.adapters_public(hub_dir=B.hub(), non_blocking=True),
+                    })
+                if method == 'DELETE':
+                    return self._json({
+                        'ok': True,
+                        'provider': providers.clear_provider(B.hub(), pid),
+                        'adapters': adapters.adapters_public(hub_dir=B.hub(), non_blocking=True),
+                    })
         if path == '/api/lenses' and method == 'GET':
             rev, lenses = files.lenses_scan(q.get('session') or None)
             return self._json({'ok': True, 'rev': rev, 'lenses': lenses})

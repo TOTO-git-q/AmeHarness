@@ -92,6 +92,10 @@ export class Api {
     return { rev: r.rev ?? null, lenses: list(r, 'lenses') };
   }
   async adapters(refresh = false) { const r = await this._req('GET', refresh ? '/api/adapters?refresh=1' : '/api/adapters').catch(() => null); return (r && r.adapters) || {}; }
+  async providers() { return list(await this._req('GET', '/api/providers'), 'providers'); }
+  saveProvider(id, body) { return this._req('PUT', `/api/providers/${encodeURIComponent(id)}`, body); }
+  clearProvider(id) { return this._req('DELETE', `/api/providers/${encodeURIComponent(id)}`); }
+  testProvider(id, body = {}) { return this._req('POST', `/api/providers/${encodeURIComponent(id)}/test`, body); }
   async kitGet(name) { const r = await this._req('GET', `/api/kit/${encodeURIComponent(name)}`); return typeof r === 'string' ? r : r?.text ?? ''; }
   kitPut(name, text) { return this._req('PUT', `/api/kit/${encodeURIComponent(name)}`, { text }); }
 

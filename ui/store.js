@@ -596,6 +596,15 @@ export class Store extends Bus {
     if (b) { this.browser = b; this.emit('browser'); this.emit('v2'); }
     return this.browser;
   }
+  async refreshAdapters(refresh = false) {
+    const api = this.api;
+    const ads = await api.adapters(refresh).catch(() => null);
+    if (this.api !== api || !ads || !Object.keys(ads).length) return this.adapters;
+    this.adapters = ads;
+    this.emit('adapters');
+    this.emit('state');
+    return this.adapters;
+  }
   async refreshTargets() {
     const sw = this._switchGen, sid = this.sid, api = this.api;
     const targets = await api.targets().catch(() => null);

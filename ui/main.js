@@ -33,7 +33,10 @@ async function pickSession() {
 
 async function boot() {
   const app = document.getElementById('app');
-  const ui = { openWindow: (name, origin, opts) => ui.store && W.open(name, ui.store, ui, origin, opts) };
+  const ui = {
+    openWindow: (name, origin, opts) => ui.store && W.open(name, ui.store, ui, origin, opts),
+    openProviders: (providerId, origin) => toggleWindow('providers', () => ui.openWindow('providers', origin || null, { providerId })),
+  };
   initWindows(document.getElementById('windows'));
   initInspector(document.getElementById('inspector'), ui);
   const titlebar = buildTitlebar(ui);
@@ -287,17 +290,20 @@ function buildTitlebar(ui) {
   const apprBtn = h('button.tb-btn.tb-approvals', { hidden: true }, icon('bell', 16), apprLabel, apprN, blkN);
   const stopAll = h('button.tb-btn.tb-stop-all', { hidden: true }, h('i.sq'), h('span.tb-l', '全部停止'));
   const topoBtn = h('button.tb-btn.topo-toggle-btn', { hidden: true }, h('span.tb-l', '协作'));
+  const apiBtn = h('button.tb-btn.api-keys-btn', icon('lock', 16), h('span.tb-l', 'API'));
   const browserDot = h('i.br-dot', { hidden: true });
   const browserBtn = h('button.tb-btn.browser-toggle-btn', { hidden: true }, browserDot, h('span.tb-l', '浏览器'));
   const stageCount = h('span.tb-count', { hidden: true });
   const stageBtn = h('button.tb-btn.stage-toggle-btn', { hidden: true }, h('span.tb-l', '预览'), stageCount);
-  const right = h('div.tb-right', relayBtn, apprBtn, ledgerBtn, stopAll, topoBtn, browserBtn, stageBtn);
+  const right = h('div.tb-right', relayBtn, apprBtn, ledgerBtn, stopAll, topoBtn, apiBtn, browserBtn, stageBtn);
   const el = h('header#titlebar', sessBtn, h('div.tb-drag'), right);
   sessBtn.onclick = () => toggleWindow('sessions', () => ui.openWindow('sessions', sessBtn));
   ledgerBtn.onclick = () => toggleWindow('pins', () => ui.openWindow('pins', ledgerBtn));
   apprBtn.onclick = () => toggleWindow('approvals', () => ui.openWindow('approvals', apprBtn));
+  apiBtn.onclick = () => toggleWindow('providers', () => ui.openWindow('providers', apiBtn));
+  tip(apiBtn, () => h('div.tip-text', '配置 Gemini / Claude / OpenAI 及自定义 API 密钥'));
   const paintWindows = () => {
-    for (const [btn, id] of [[sessBtn, 'sessions'], [ledgerBtn, 'pins'], [apprBtn, 'approvals']]) {
+    for (const [btn, id] of [[sessBtn, 'sessions'], [ledgerBtn, 'pins'], [apprBtn, 'approvals'], [apiBtn, 'providers']]) {
       const active = !!findWin(id);
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', String(active));

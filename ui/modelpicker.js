@@ -66,11 +66,12 @@ export function accessOf(ad) {
  * lockHarness: only the seat's own harness is offered (a one-off run can change model / effort, not the vendor).
  * value = {harness, model, effort}; model / effort are '' when left to the harness's own default.
  */
-export function createModelPicker({ adapters = {}, quotas = null, harness = '', model = '', effort = '', onChange = null, compact = false, lockHarness = false } = {}) {
-  const ads = adapters || {};
+export function createModelPicker({ adapters = {}, quotas = null, harness = '', model = '', effort = '', onChange = null, onConfigureApi = null, onRefreshModels = null, compact = false, lockHarness = false } = {}) {
+  let ads = adapters || {};
   const V = { harness: harness || Object.keys(ads).find((k) => ads[k]?.available !== false) || '', model: model || '', effort: effort || '' };
   const vendorsEl = h('div.mp-vendors', { role: 'listbox' });
   const searchIn = h('input.ngo-input.mp-search', { spellcheck: false, placeholder: '搜索或输入模型 ID…' });
+  const apiBarEl = h('div.mp-api-bar', { hidden: true });
   const listEl = h('div.mp-list', { role: 'listbox' });
   const effortsEl = h('div.ngo-seg.mp-efforts', { role: 'radiogroup' });
   const effHint = h('span.mp-eff-none');
@@ -78,7 +79,7 @@ export function createModelPicker({ adapters = {}, quotas = null, harness = '', 
   const el = h(`div.mp${compact ? '.compact' : ''}${lockHarness ? '.locked' : ''}`,
     h('div.mp-cols',
       h('div.mp-col.mp-col-v', h('div.mp-h', '厂商'), vendorsEl),
-      h('div.mp-col.mp-col-m', h('div.mp-h', '模型'), searchIn, listEl)),
+      h('div.mp-col.mp-col-m', h('div.mp-h', '模型'), apiBarEl, searchIn, listEl)),
     effortRow);
 
   const adOf = () => ads[V.harness] || {};
@@ -100,6 +101,7 @@ export function createModelPicker({ adapters = {}, quotas = null, harness = '', 
   }
 
   function vendorQuotaBadge(k, ad) {
+    if (ad?.api_auth) return ad.api_auth.configured ? 'API 已就绪' : '未配 Key';
     if (!ad?.capabilities?.quota) return '';
     if (!Array.isArray(quotas) || !quotas.length) return '';
     const own = quotas.flatMap((x) => x.pools || []).filter((p) => p.harness === k);
@@ -207,7 +209,36 @@ export function createModelPicker({ adapters = {}, quotas = null, harness = '', 
       all.map((x) => h('button', { type: 'button', role: 'radio', 'aria-checked': String(x === V.effort), dataset: { effort: x }, onclick: () => { V.effort = x; paintEfforts(); emit(); } }, x)));
     effHint.textContent = !V.effort ? (m?.default_effort ? `默认 (${m.default_effort})` : '默认') : '';
   }
-  function paint() { paintVendors(); paintModels(); paintEfforts(); }
+  function paintApiBar() {
+    const ad = adOf();
+    const auth = ad?.api_auth;
+    if (!auth) {
+      apiBarEl.hidden = true;
+      fill(apiBarEl);
+      return;
+    }
+    apiBarEl.hidden = false;
+    apiBarEl.classList.toggle('unconfigured', !auth.configured);
+    if (!auth.configured) {
+      fill(apiBarEl,
+        h('span.mp-api-msg', `尚未配置 ${ad.label || V.harness} 的 API Key`),
+        onConfigureApi ? h('button.ngo-btn.mp-api-btn', { type: 'button', onclick: () => onConfigureApi(V.harness, el) }, '配置 API 密钥 ›') : null);
+      return;
+    }
+    const refreshBtn = onRefreshModels ? h('button.ngo-btn.mp-api-btn', { type: 'button', onclick: async () => {
+      refreshBtn.disabled = true;
+      try {
+        const nextAds = await onRefreshModels(V.harness);
+        if (nextAds && typeof nextAds === 'object') { ads = nextAds; paint(); }
+      } finally { if (refreshBtn.isConnected) refreshBtn.disabled = false; }
+    } }, '刷新模型') : null;
+    const srcText = auth.masked_key || (auth.source === 'env' ? '环境变量' : '本地');
+    fill(apiBarEl,
+      h('span.mp-api-msg', `API 已就绪（${srcText}）`),
+      refreshBtn,
+      onConfigureApi ? h('button.ngo-btn.mp-api-btn', { type: 'button', onclick: () => onConfigureApi(V.harness, el) }, '密钥设置') : null);
+  }
+  function paint() { paintVendors(); paintApiBar(); paintModels(); paintEfforts(); }
 
   searchIn.addEventListener('input', paintModels);
   searchIn.addEventListener('keydown', (e) => {
@@ -226,15 +257,25 @@ export function createModelPicker({ adapters = {}, quotas = null, harness = '', 
     el,
     get value() { return { ...V }; },
     set(v = {}) { Object.assign(V, { harness: v.harness ?? V.harness, model: v.model ?? V.model, effort: v.effort ?? V.effort }); paint(); },
+    setAdapters(nextAds = {}) { ads = nextAds || {}; paint(); },
   };
 }
 
 const modelPopup = anchoredPopup();
 
 /** The picker in a small floating box under `anchor`, with 应用 / 取消. onApply(value) may return a promise. */
-export function openModelPickerPopover(anchor, { adapters, quotas = null, harness, model, effort, title = '切换模型', onApply } = {}) {
+export function openModelPickerPopover(anchor, { adapters, quotas = null, harness, model, effort, title = '切换模型', onApply, onConfigureApi = null, onRefreshModels = null } = {}) {
   if (modelPopup.toggleClose(anchor)) return;
-  const picker = createModelPicker({ adapters, quotas, harness, model, effort });
+  let picker;
+  picker = createModelPicker({
+    adapters, quotas, harness, model, effort,
+    onConfigureApi: onConfigureApi ? (pid) => onConfigureApi(pid, anchor) : null,
+    onRefreshModels: onRefreshModels ? async (pid) => {
+      const next = await onRefreshModels(pid);
+      if (next) picker.setAdapters(next);
+      return next;
+    } : null,
+  });
   const applyBtn = h('button.ngo-btn.primary.mp-apply', { type: 'button' }, '应用');
   const cancelBtn = h('button.ngo-btn', { type: 'button' }, '取消');
   const pop = h('div.mp-pop.ngo-box.ngo-pop', { role: 'dialog' }, h('div.mp-pop-h', title), picker.el, h('div.mp-pop-btns', cancelBtn, applyBtn));

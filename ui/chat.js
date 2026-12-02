@@ -159,6 +159,8 @@ export function initChat(root, store, ui) {
     if (!s || store.archived) return;
     openModelPickerPopover(anchor, {
       adapters: store.adapters, quotas: store.quotas, harness: s.harness, model: s.model || '', effort: s.effort || '', title: `切换「${s.label || id}」的模型`,
+      onConfigureApi: (pid, el) => ui.openProviders?.(pid, el || anchor),
+      onRefreshModels: async () => await store.refreshAdapters?.(true),
       onApply: async (v) => {
         const nextHarness = v.harness || s.harness;
         const patch = { model: v.model || null, effort: v.effort || null };
@@ -259,8 +261,11 @@ export function initChat(root, store, ui) {
     const browser = /BrowserOS|浏览器|登录|验证|输入框暂未就绪/i.test(String(detail || '')) && typeof ui.openBrowser === 'function'
       ? h('button.be-more', { type: 'button', onclick: (ev) => { ev.stopPropagation(); ui.openBrowser({ seatId: e.from }); } }, '打开右侧浏览器 ›')
       : null;
+    const apiCfg = /API Key|API 密钥|x-api-key|x-goog-api-key|invalid_api_key|Incorrect API key/i.test(String(detail || '')) && typeof ui.openProviders === 'function'
+      ? h('button.be-more', { type: 'button', onclick: (ev) => { ev.stopPropagation(); ui.openProviders(store.seat(e.from)?.harness || null, ev.currentTarget); } }, '配置 API 密钥 ›')
+      : null;
     return h(`div.b-err${status === 'stopped' ? '.stopped' : ''}`,
-      h('div.be-head', icon('warning', 16), h('b.be-label', label), d.exit_code != null ? h('span.be-code', `退出码 ${d.exit_code}`) : null, h('span.grow'), more, browser),
+      h('div.be-head', icon('warning', 16), h('b.be-label', label), d.exit_code != null ? h('span.be-code', `退出码 ${d.exit_code}`) : null, h('span.grow'), more, browser, apiCfg),
       detail ? h('div.be-text', String(detail).slice(0, 1200)) : null);
   }
 

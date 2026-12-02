@@ -1,6 +1,6 @@
 """Adapter configuration, stream events, CLI capabilities and quota observations."""
 
-from contextlib import closing
+from contextlib import closing, suppress
 import glob
 import hashlib
 import json
@@ -96,6 +96,54 @@ def _write_disk_model_cache(hub_dir, key_str, items):
             pass
 
 
+def invalidate_model_cache(name: str | None = None, hub_dir=None):
+    with _MODEL_DISCOVER_LOCK:
+        if name is None:
+            _MODEL_DISCOVER_CACHE.clear()
+        else:
+            for key in [k for k in _MODEL_DISCOVER_CACHE if k[0] == name]:
+                _MODEL_DISCOVER_CACHE.pop(key, None)
+    path = _disk_cache_path(hub_dir)
+    if path is None:
+        return
+    with _MODEL_DISK_CACHE_LOCK:
+        if name is None:
+            with suppress(OSError):
+                native_path(path).unlink(missing_ok=True)
+            return
+        try:
+            data = read_json(native_path(path))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        ad = load_adapters(hub_dir).get(name) or {}
+        spec = ad.get('model_discovery')
+        if isinstance(spec, dict):
+            key_str = hashlib.sha256(json.dumps(_model_cache_key(name, ad, spec)).encode('utf-8')).hexdigest()
+            if data.pop(key_str, None) is not None:
+                try:
+                    atomic_write(path, json.dumps(data).encode('utf-8'))
+                except (OSError, ValueError):
+                    pass
+
+
+def set_discovered_models(name: str, ad: dict, items: list, hub_dir=None):
+    spec = (ad or {}).get('model_discovery')
+    if not isinstance(spec, dict) or not isinstance(items, list) or not items:
+        return
+    clean = [dict(m) for m in items if isinstance(m, dict) and isinstance(m.get('id'), str) and m['id']]
+    if not clean:
+        return
+    cache_key = _model_cache_key(name, ad, spec)
+    with _MODEL_DISCOVER_LOCK:
+        _MODEL_DISCOVER_CACHE[cache_key] = (time.monotonic(), clean)
+    kind = str(spec.get('kind') or '').strip()
+    if kind in _CLI_MODEL_DISCOVER_KINDS:
+        key_str = hashlib.sha256(json.dumps(cache_key).encode('utf-8')).hexdigest()
+        _write_disk_model_cache(hub_dir, key_str, clean)
+
+
 def _dot_get(obj, path: str):
     cur = obj
     for part in str(path or '').split('.'):
@@ -155,11 +203,13 @@ def _extract_catalog_items(raw_items, spec: dict) -> list:
     return out
 
 
-def _run_discover_cli(name: str, ad: dict, spec: dict) -> str:
+def _run_discover_cli(name: str, ad: dict, spec: dict, *, hub_dir=None) -> str:
     argv = resolve_exe(name, ad) + [str(x) for x in (spec.get('args') or [])]
     env = os.environ.copy()
     for k in ad.get('clear_env') or []:
         env.pop(k, None)
+    if hub_dir is not None:
+        env['HARNESS_HUB_DIR'] = str(hub(hub_dir))
     kw = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if IS_WIN else {}
     res = subprocess.run(argv, capture_output=True, text=True, encoding='utf-8', errors='replace',
                          timeout=float(spec.get('timeout_sec') or 10), env=env, **kw)
@@ -204,7 +254,7 @@ def _group_by_effort_suffix(items: list, spec: dict) -> list:
     return out
 
 
-def _collect_models(name, ad, spec, kind) -> list:
+def _collect_models(name, ad, spec, kind, *, hub_dir=None) -> list:
     items: list = []
     try:
         if kind == 'json-file':
@@ -237,13 +287,13 @@ def _collect_models(name, ad, spec, kind) -> list:
                 if items:
                     break
         elif kind == 'cli-json':
-            raw = _run_discover_cli(name, ad, spec)
+            raw = _run_discover_cli(name, ad, spec, hub_dir=hub_dir)
             data = json.loads(raw) if raw.strip() else None
             if data is not None:
                 raw_items = _dot_get(data, spec['items_path']) if spec.get('items_path') else data
                 items = _extract_catalog_items(raw_items, spec)
         elif kind in ('cli-tsv', 'cli-lines'):
-            raw = _run_discover_cli(name, ad, spec)
+            raw = _run_discover_cli(name, ad, spec, hub_dir=hub_dir)
             skip_re = re.compile(spec['skip_regex']) if spec.get('skip_regex') else None
             seen = set()
             for line in raw.splitlines():
@@ -275,7 +325,7 @@ def _collect_models(name, ad, spec, kind) -> list:
 
 def _refresh_model_cache(name, ad, spec, kind, cache_key, key_str=None, hub_dir=None) -> list:
     try:
-        items = _collect_models(name, ad, spec, kind)
+        items = _collect_models(name, ad, spec, kind, hub_dir=hub_dir)
         with _MODEL_DISCOVER_LOCK:
             cached = _MODEL_DISCOVER_CACHE.get(cache_key)
             if not items and cached:
@@ -388,7 +438,14 @@ def adapters_public(refresh: bool = False, *, hub_dir=None, non_blocking: bool =
             entry['available'] = bool(resolve_exe(k, v))
         except BoardError:
             entry['available'] = False
-        if isinstance(v.get('model_discovery'), dict):
+        api_spec = v.get('api_provider')
+        api_configured = True
+        if isinstance(api_spec, dict):
+            from . import providers
+            api_auth = providers.provider_public(k, v, hub_dir=hub_dir)
+            entry['api_auth'] = api_auth
+            api_configured = bool(api_auth.get('configured'))
+        if isinstance(v.get('model_discovery'), dict) and (not isinstance(api_spec, dict) or api_configured):
             found = discover_models(k, v, refresh=refresh, non_blocking=non_blocking, hub_dir=hub_dir)
             if non_blocking and is_discovering(k, v):
                 entry['discovering'] = True
@@ -902,8 +959,8 @@ class StepStream(_JsonParser):
 
     @staticmethod
     def _usage(u, scope):
-        return _u(u.get('input_tokens'), u.get('cache_read_tokens'), 0, u.get('output_tokens'), scope,
-                  thinking=int(u.get('thinking_tokens') or 0))
+        return _u(u.get('input_tokens'), u.get('cache_read_tokens'), u.get('cache_write_tokens'),
+                  u.get('output_tokens'), scope, thinking=int(u.get('thinking_tokens') or 0))
 
 
 _KIT_KERNEL = read_json(ROOT / 'kit' / 'adapters.json')['_kernel']

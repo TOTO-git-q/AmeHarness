@@ -69,12 +69,17 @@
 - /api/kit
 - /api/lenses
 - /api/mcp/([A-Za-z0-9_-]+)
+- /api/providers
+- /api/providers/([^/]+)(?:/(test))?
 - /api/quota
 - /api/sessions
 - /api/sessions/([^/]+)(/.*)?$
 
 ## ENV
 
+- HARNESS_API_TEST_BASE_URL
+- HARNESS_API_TEST_KEY
+- HARNESS_API_TEST_WIRE_MODE
 - HARNESS_BOARD_CLI
 - HARNESS_BOARD_HUB
 - HARNESS_BOARD_OUT
@@ -124,6 +129,33 @@
 - adapters: agy.timeout_sec
 - adapters: agy.vendor
 - adapters: claude
+- adapters: claude-api
+- adapters: claude-api.access
+- adapters: claude-api.access_meta
+- adapters: claude-api.api_provider
+- adapters: claude-api.cache_ttl_sec
+- adapters: claude-api.capabilities
+- adapters: claude-api.clear_env
+- adapters: claude-api.ctx_window
+- adapters: claude-api.default_access
+- adapters: claude-api.dispatch
+- adapters: claude-api.efforts
+- adapters: claude-api.exe
+- adapters: claude-api.file_tools
+- adapters: claude-api.fork
+- adapters: claude-api.handle
+- adapters: claude-api.label
+- adapters: claude-api.model_catalog
+- adapters: claude-api.model_discovery
+- adapters: claude-api.models
+- adapters: claude-api.new
+- adapters: claude-api.parser
+- adapters: claude-api.result_usage_cumulative
+- adapters: claude-api.resume
+- adapters: claude-api.resume_fail
+- adapters: claude-api.resume_handle_check
+- adapters: claude-api.timeout_sec
+- adapters: claude-api.vendor
 - adapters: claude.access
 - adapters: claude.access_meta
 - adapters: claude.cache_ttl_sec
@@ -175,6 +207,32 @@
 - adapters: codex.timeout_sec
 - adapters: codex.usage_cumulative
 - adapters: codex.vendor
+- adapters: gemini-api
+- adapters: gemini-api.access
+- adapters: gemini-api.access_meta
+- adapters: gemini-api.api_provider
+- adapters: gemini-api.capabilities
+- adapters: gemini-api.clear_env
+- adapters: gemini-api.ctx_window
+- adapters: gemini-api.default_access
+- adapters: gemini-api.dispatch
+- adapters: gemini-api.efforts
+- adapters: gemini-api.exe
+- adapters: gemini-api.file_tools
+- adapters: gemini-api.fork
+- adapters: gemini-api.handle
+- adapters: gemini-api.label
+- adapters: gemini-api.model_catalog
+- adapters: gemini-api.model_discovery
+- adapters: gemini-api.models
+- adapters: gemini-api.new
+- adapters: gemini-api.parser
+- adapters: gemini-api.result_usage_cumulative
+- adapters: gemini-api.resume
+- adapters: gemini-api.resume_fail
+- adapters: gemini-api.resume_handle_check
+- adapters: gemini-api.timeout_sec
+- adapters: gemini-api.vendor
 - adapters: gemini-web
 - adapters: gemini-web.access
 - adapters: gemini-web.capabilities
@@ -196,6 +254,58 @@
 - adapters: gemini-web.seat_presets
 - adapters: gemini-web.timeout_sec
 - adapters: gemini-web.vendor
+- adapters: openai-api
+- adapters: openai-api.access
+- adapters: openai-api.access_meta
+- adapters: openai-api.api_provider
+- adapters: openai-api.capabilities
+- adapters: openai-api.clear_env
+- adapters: openai-api.ctx_window
+- adapters: openai-api.default_access
+- adapters: openai-api.dispatch
+- adapters: openai-api.efforts
+- adapters: openai-api.exe
+- adapters: openai-api.file_tools
+- adapters: openai-api.fork
+- adapters: openai-api.handle
+- adapters: openai-api.label
+- adapters: openai-api.model_catalog
+- adapters: openai-api.model_discovery
+- adapters: openai-api.models
+- adapters: openai-api.new
+- adapters: openai-api.parser
+- adapters: openai-api.result_usage_cumulative
+- adapters: openai-api.resume
+- adapters: openai-api.resume_fail
+- adapters: openai-api.resume_handle_check
+- adapters: openai-api.timeout_sec
+- adapters: openai-api.vendor
+- adapters: openai-compat
+- adapters: openai-compat.access
+- adapters: openai-compat.access_meta
+- adapters: openai-compat.api_provider
+- adapters: openai-compat.capabilities
+- adapters: openai-compat.clear_env
+- adapters: openai-compat.ctx_window
+- adapters: openai-compat.default_access
+- adapters: openai-compat.dispatch
+- adapters: openai-compat.efforts
+- adapters: openai-compat.exe
+- adapters: openai-compat.file_tools
+- adapters: openai-compat.fork
+- adapters: openai-compat.handle
+- adapters: openai-compat.label
+- adapters: openai-compat.model_catalog
+- adapters: openai-compat.model_discovery
+- adapters: openai-compat.models
+- adapters: openai-compat.new
+- adapters: openai-compat.parser
+- adapters: openai-compat.result_usage_cumulative
+- adapters: openai-compat.resume
+- adapters: openai-compat.resume_fail
+- adapters: openai-compat.resume_handle_check
+- adapters: openai-compat.timeout_sec
+- adapters: openai-compat.vendor
 - defaults: act
 - defaults: act.commands
 - defaults: act.deny_flags
@@ -430,6 +540,7 @@
 - .trash.lock
 - adapter_models_cache.json
 - adapters.json
+- api_keys.json
 - browser-automation.lock
 - candidate.patch
 - defaults.json

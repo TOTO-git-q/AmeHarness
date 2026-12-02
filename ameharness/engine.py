@@ -1137,7 +1137,10 @@ def collect(hub_dir, session_id, now=None):
     counts = Counter(" ".join(entry["text"].casefold().split()) for entry in _consensus(entries) if entry["text"].strip())
     total = sum(counts.values())
     entropy = -sum((count / total) * math.log2(count / total) for count in counts.values())
-    by_vendor = {definition["vendor"]: [] for definition in definitions.values() if definition.get("vendor")}
+    by_vendor = {
+        definition["vendor"]: [] for definition in definitions.values()
+        if definition.get("vendor") and (definition.get("capabilities") or {}).get("quota")
+    }
     for row in pools:
         if row["vendor"] in by_vendor:
             by_vendor[row["vendor"]].append(row)

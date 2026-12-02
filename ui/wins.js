@@ -11,7 +11,7 @@ import { stateWord, plainWord, stateGroups, opsFor, opKey } from './words.js';
 
 export function open(name, store, ui, origin, opts = {}) {
   if (name === 'pins' || name === 'ledger') return openPinsAndLedgerWin(store, ui, origin, opts, name);
-  const f = { relay: openRelayWin, sessions: openSessionsWin, hub: openHubWin, newsession: openNewSessionWin, step: openStepWin, seatform: openSeatForm, kit: openKitWin, approvals: openOpsOverviewWin }[name];
+  const f = { relay: openRelayWin, sessions: openSessionsWin, hub: openHubWin, newsession: openNewSessionWin, step: openStepWin, seatform: openSeatForm, kit: openKitWin, approvals: openOpsOverviewWin, providers: openProvidersWin }[name];
   if (!f) { toast(name, 'warn'); return null; }
   return f(store, ui, origin, opts);
 }
@@ -272,7 +272,15 @@ function shiftsTab(page, store, ui, id) {
 function opsTab(page, store, ui, id, win) {
   const s = store.seat(id);
   const ro = store.archived;
-  const picker = createModelPicker({ adapters: store.adapters, quotas: store.quotas, harness: s.harness, model: s.model || '', effort: s.effort || '', compact: true, lockHarness: true });
+  const picker = createModelPicker({
+    adapters: store.adapters, quotas: store.quotas, harness: s.harness, model: s.model || '', effort: s.effort || '', compact: true, lockHarness: true,
+    onConfigureApi: (pid, el) => ui.openProviders?.(pid, el || page),
+    onRefreshModels: async () => {
+      const next = await store.refreshAdapters?.(true);
+      if (next) picker.setAdapters(next);
+      return next;
+    },
+  });
   const textIn = h('textarea.ngo-textarea', { rows: 2, spellcheck: false, placeholder: '补充指令' });
   const reasonIn = h('input.ngo-input', { spellcheck: false, placeholder: '换班原因' });
   const forkId = h('input.ngo-input', { value: `${id}-b`, spellcheck: false });
@@ -301,6 +309,7 @@ function opsTab(page, store, ui, id, win) {
     setLeadBtn.disabled = archived || store.session.lead === id;
   };
   syncControls();
+  win?.own(store.on('adapters', () => { if (page.isConnected && store.adapters) picker.setAdapters(store.adapters); }));
   const wt = s.worktree || s.worktree_dir ? h('div.wt-box', h('div.wt-line', '正在读取分支状态…')) : null;
   const hasBrowser = !!store.adapters?.[s.harness]?.capabilities?.browser || (store.browser?.bindings || []).some((b) => b.seat_id === id);
   const browserBox = hasBrowser ? h('div.browser-view') : null;
@@ -614,6 +623,7 @@ function openSessionsWin(store, ui, origin) {
     const topBar = h('div.cab-bar',
       h('button.ngo-btn.primary', { onclick: () => toggleWindow('newsession', () => openNewSessionWin(store, ui, topBar)) }, h('span.plus'), '新建会话'),
       h('button.ngo-btn', { onclick: () => toggleWindow('kit', () => openKitWin(store, ui, topBar, { name: 'lead.md' }), (w) => w._kitName === 'lead.md') }, icon('notebook', 16), '配置'),
+      h('button.ngo-btn', { onclick: () => toggleWindow('providers', () => openProvidersWin(store, ui, topBar)) }, icon('lock', 16), 'API 密钥'),
       store.state ? h('button.ngo-btn', { onclick: () => toggleWindow('approvals', () => openOpsOverviewWin(store, ui, topBar)) }, icon('bell', 16), '调度') : null,
       h('span.grow'),
       driveBtn);
@@ -867,7 +877,16 @@ function openSeatForm(store, ui, origin, opts = {}) {
     const h0 = s?.harness || Object.keys(ads)[0] || '';
     const m0 = s ? s.model || '' : catalogOf(ads[h0])[0]?.id || '';
     const e0 = s ? s.effort || '' : '';
-    picker = createModelPicker({ adapters: ads, quotas: store.quotas, harness: h0, model: m0, effort: e0, onChange: (v) => { paintAccess(); suggest(v); } });
+    picker = createModelPicker({
+      adapters: ads, quotas: store.quotas, harness: h0, model: m0, effort: e0,
+      onChange: (v) => { paintAccess(); suggest(v); },
+      onConfigureApi: (pid, el) => ui.openProviders?.(pid, el || pickerSlot),
+      onRefreshModels: async () => {
+        const next = await store.refreshAdapters?.(true);
+        if (next && Object.keys(next).length) { ads = next; picker?.setAdapters(next); }
+        return next;
+      },
+    });
     fill(pickerSlot, picker.el);
     paintAccess();
     if (!s) suggest(picker.value);
@@ -948,6 +967,12 @@ function openSeatForm(store, ui, origin, opts = {}) {
     saveBtn.disabled = false;
   }
   const w = openWindow({ id: 'seatform', title: s ? `编辑席位 · ${s.label || s.id}` : '新建 Agent', icon: 'user', body, origin, fit: true, minW: 560, maxW: 680, maxH: window.innerHeight - 70, at: 'center', meta: { _editId: s?.id || null } });
+  w.own(store.on('adapters', () => {
+    if (!body.isConnected || !Object.keys(store.adapters || {}).length) return;
+    ads = store.adapters;
+    if (picker) picker.setAdapters(ads);
+    else { paintPicker(); saveBtn.disabled = false; }
+  }));
   if (!picker) {
     store.api.adapters().then((next) => {
       if (!body.isConnected) return;
@@ -1109,7 +1134,20 @@ function openNewSessionWin(store, ui, origin) {
     const selection = selectionTouched ? picker.value : { harness, model, effort };
     const oldSearch = picker?.el.querySelector('.mp-search');
     const searchFocused = oldSearch && oldSearch === document.activeElement;
-    picker = createModelPicker({ adapters: ads, quotas: store?.quotas, ...selection, onChange: (v) => { selectionTouched = true; sync(v); } });
+    picker = createModelPicker({
+      adapters: ads, quotas: store?.quotas, ...selection,
+      onChange: (v) => { selectionTouched = true; sync(v); },
+      onConfigureApi: (pid, el) => ui.openProviders?.(pid, el || pickerSlot),
+      onRefreshModels: async () => {
+        const next = await api.adapters(true);
+        if (next && Object.keys(next).length) {
+          ads = next;
+          if (store) { store.adapters = next; store.emit?.('adapters'); }
+          picker?.setAdapters(next);
+        }
+        return next;
+      },
+    });
     fill(pickerSlot, picker.el, discovering() ? h('div.win-loading-msg',
       h('span.typing', h('i'), h('i'), h('i')), h('span', '正在后台刷新模型列表…')) : null);
     if (oldSearch) {
@@ -1220,6 +1258,14 @@ function openNewSessionWin(store, ui, origin) {
     }, 1500);
   };
   w.own(() => clearTimeout(pollTimer));
+  if (store?.on) {
+    w.own(store.on('adapters', () => {
+      if (!body.isConnected || !Object.keys(store.adapters || {}).length) return;
+      ads = store.adapters;
+      if (picker) picker.setAdapters(ads);
+      else paintPicker();
+    }));
+  }
   const kitReady = kix ? Promise.resolve(kix) : api.kitIndex().catch(() => null);
   Promise.all([api.adapters(), kitReady]).then(([next, kit]) => {
     if (!body.isConnected) return;
@@ -1314,4 +1360,142 @@ function openOpsOverviewWin(store, ui, origin) {
   w.own(store.on('live', rafThrottle(paint)));
   return w;
 }
+
+function openProvidersWin(store, ui, origin, opts = {}) {
+  const api = store?.api || new Api(null);
+  const body = h('div.prov-win', winLoading('正在读取 API 通道配置…'));
+  const w = openWindow({ id: 'providers', title: 'API 密钥与通道', icon: 'lock', body, origin, fit: true, minW: 620, maxW: 780, maxH: window.innerHeight - 80, at: 'work' });
+  const load = async () => {
+    let list;
+    try { list = await api.providers(); }
+    catch (e) {
+      if (!body.isConnected) return;
+      fill(body, h('div.prov-test-res.bad', `加载失败：${e.message}`));
+      return;
+    }
+    if (!body.isConnected) return;
+    const cards = list.map((p) => {
+      const focused = opts.providerId === p.id;
+      const keyIn = h('input.ngo-input', {
+        type: 'password',
+        spellcheck: false,
+        autocomplete: 'new-password',
+        placeholder: p.has_stored_key ? `已保存（${p.masked_key}），留空保持不变` : (p.key_placeholder || '填入 API Key'),
+      });
+      const eyeBtn = h('button.ngo-btn', { type: 'button', title: '显示/隐藏密钥' }, icon('eye', 14));
+      eyeBtn.onclick = () => {
+        const next = keyIn.type === 'password' ? 'text' : 'password';
+        keyIn.type = next;
+        fill(eyeBtn, icon(next === 'text' ? 'eye-off' : 'eye', 14));
+      };
+      const urlIn = h('input.ngo-input.prov-url-in', {
+        type: 'text',
+        spellcheck: false,
+        value: p.base_url || '',
+        placeholder: p.default_base_url || '',
+      });
+      let wireMode = p.wire_mode || 'auto';
+      const wireRow = p.supports_wire_mode ? h('div.ngo-seg',
+        [['auto', '自动'], ['responses', 'Responses'], ['chat', 'Chat']].map(([k, lbl]) => {
+          const btn = h('button', { type: 'button', role: 'radio', 'aria-checked': String(wireMode === k) }, lbl);
+          btn.onclick = () => {
+            wireMode = k;
+            for (const b of wireRow.children) b.setAttribute('aria-checked', String(b === btn));
+          };
+          return btn;
+        })) : null;
+
+      const badgeText = p.source === 'store' ? `已配置（本地 · ${p.masked_key}）`
+        : p.source === 'env' ? `已配置（环境变量 · ${p.masked_key}）`
+          : '未配置';
+      const badgeCls = p.configured ? 'ok' : 'warn';
+      const testOut = h('div.prov-test-res', { hidden: true });
+      const testBtn = h('button.ngo-btn', { type: 'button' }, icon('refresh', 14), '测试并拉取模型');
+      const saveBtn = h('button.ngo-btn.primary', { type: 'button' }, icon('check', 14), '保存');
+      const clearBtn = p.has_stored_key ? confirmBtn('清除本地密钥', 'danger', async () => {
+        const res = await api.clearProvider(p.id);
+        if (res?.adapters && store) { store.adapters = res.adapters; store.emit?.('adapters'); store.emit?.('state'); }
+        else await store?.refreshAdapters?.(false);
+        toast(`已清除 ${p.label} 的本地密钥`, 'ok', 2200);
+        opts.onSaved?.();
+        await load();
+      }, '确认清除') : null;
+
+      testBtn.onclick = async () => {
+        testBtn.disabled = true;
+        saveBtn.disabled = true;
+        testOut.hidden = false;
+        testOut.className = 'prov-test-res';
+        testOut.textContent = '正在测试连接并获取模型列表…';
+        try {
+          const payload = { base_url: urlIn.value.trim(), save_cache: true };
+          if (keyIn.value.trim()) payload.api_key = keyIn.value.trim();
+          if (p.supports_wire_mode) payload.wire_mode = wireMode;
+          const r = await api.testProvider(p.id, payload);
+          if (!body.isConnected) return;
+          if (r.reachable) {
+            testOut.className = 'prov-test-res ok';
+            const lat = r.latency_ms != null ? ` · ${r.latency_ms} ms` : '';
+            testOut.textContent = `✓ ${r.message || `已获取 ${r.model_count || 0} 个模型`}${lat}`;
+            if (!keyIn.value.trim()) await store?.refreshAdapters?.(false);
+          } else {
+            testOut.className = 'prov-test-res bad';
+            testOut.textContent = `× ${r.error || '连接失败'}`;
+          }
+        } catch (e) {
+          if (!body.isConnected) return;
+          testOut.className = 'prov-test-res bad';
+          testOut.textContent = `× ${e.message}`;
+        } finally {
+          if (testBtn.isConnected) { testBtn.disabled = false; saveBtn.disabled = false; }
+        }
+      };
+
+      saveBtn.onclick = async () => {
+        saveBtn.disabled = true;
+        try {
+          const payload = { base_url: urlIn.value.trim() };
+          if (keyIn.value.trim()) payload.api_key = keyIn.value.trim();
+          if (p.supports_wire_mode) payload.wire_mode = wireMode;
+          const res = await api.saveProvider(p.id, payload);
+          if (res?.adapters && store) { store.adapters = res.adapters; store.emit?.('adapters'); store.emit?.('state'); }
+          else await store?.refreshAdapters?.(false);
+          toast(`✓ 已保存 ${p.label}`, 'ok', 2200);
+          opts.onSaved?.();
+          await load();
+        } catch (e) {
+          toast(`保存失败：${e.message}`, 'bad', 5000);
+        } finally {
+          if (saveBtn.isConnected) saveBtn.disabled = false;
+        }
+      };
+
+      return h(`div.prov-card${focused ? '.focus' : ''}`, { dataset: { provider: p.id } },
+        h('div.prov-head',
+          h('span.prov-title', `${p.vendor} · ${p.label}`),
+          h(`span.prov-badge.${badgeCls}`, badgeText)),
+        h('div.prov-grid',
+          h('label.ngo-label', 'API Key'),
+          h('div.prov-key-row', keyIn, eyeBtn),
+          h('label.ngo-label', 'Base URL'),
+          urlIn,
+          p.supports_wire_mode ? h('label.ngo-label', '协议') : null,
+          wireRow),
+        h('div.prov-hint', `${p.env_keys?.length ? `环境变量：${p.env_keys.join(' / ')}。` : ''}${p.docs_hint || ''}`),
+        h('div.prov-acts', testBtn, saveBtn, clearBtn),
+        testOut);
+    });
+
+    fill(body,
+      h('div.prov-note', icon('lock', 16), h('span', '密钥仅保存在本地数据仓 api_keys.json（不会写入会话日志或 Git）；未填时自动读取系统环境变量。')),
+      h('div.prov-list', cards));
+    if (opts.providerId) {
+      const target = body.querySelector(`.prov-card[data-provider="${CSS.escape(opts.providerId)}"]`);
+      target?.scrollIntoView({ block: 'nearest' });
+    }
+  };
+  load();
+  return w;
+}
+
 export { menu, findWin, glyph };
