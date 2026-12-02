@@ -416,7 +416,7 @@ export function initChat(root, store, ui) {
         // kind + state travel together: on a narrow column they wrap as one unit, still right-aligned
         kind !== 'msg' || st || failed ? h('span.bb-tags', kind !== 'msg' ? h('span.bb-kind', kind) : null, st ? h(`span.bb-state.s-${st}`, stateWord(store, wk, st)) : null,
           failed ? h('span.bb-state.s-failed', STATUS_WORD[replyStatus(e)] || '出错') : null) : null),
-      textEl, foot);
+      (text || !failed) ? textEl : null, failed ? errBar(e) : null, foot);
   }
   function flashRow(seq) {
     const el = flow.querySelector(`.bb-row[data-seq="${seq}"]`);

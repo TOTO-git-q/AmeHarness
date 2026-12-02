@@ -489,6 +489,37 @@ def test_heartbeat_collect_ignores_meta_entries_and_turns_in_every_metric(board)
     assert metrics["quotas"]["Google"]["status_state"] == "unknown"
 
 
+def test_quota_notices_scope_to_active_quota_harnesses_and_gemini_pool(board):
+    hub, tree = board
+    adapters.record_quota(hub, "agy", "agy",
+                          "Gemini Models\tWeekly Limit Remaining\t49%\t2026-12-08T06:03:56Z\n"
+                          "Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-08T06:03:56Z\n")
+    store.create_session(hub, "WebOnly", tree, session_id="webonly")
+    store.add_seat(hub, "webonly", "lead", "gemini-web")
+    adapters.record_quota(hub, "agy", "agy",
+                          "Gemini Models\tWeekly Limit Remaining\t2%\t2026-12-08T06:03:56Z\n"
+                          "Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-08T06:03:56Z\n")
+    web_metrics = engine.collect(hub, "webonly", NOW)
+    assert web_metrics["session_quota_vendors"] == []
+    assert [e["rule"] for e in engine.rules(web_metrics) if e["rule"] == "quota"] == []
+
+    store.create_session(hub, "AgyOnly", tree, session_id="agyonly")
+    store.add_seat(hub, "agyonly", "lead", "agy")
+    adapters.record_quota(hub, "agy", "agy",
+                          "Gemini Models\tWeekly Limit Remaining\t49%\t2026-12-08T06:03:56Z\n"
+                          "Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-08T06:03:56Z\n",
+                          replace=True)
+    mixed = engine.collect(hub, "agyonly", NOW)
+    assert mixed["quotas"]["Google"]["used_ratio"] == pytest.approx(0.51)
+    assert [e["rule"] for e in engine.rules(mixed) if e["rule"] == "quota"] == []
+
+    adapters.record_quota(hub, "agy", "agy",
+                          "Gemini Models\tWeekly Limit Remaining\t2%\t2026-12-08T06:03:56Z\n",
+                          replace=True)
+    low = engine.collect(hub, "agyonly", NOW)
+    assert [e["scope"] for e in engine.rules(low) if e["rule"] == "quota"] == ["Google"]
+
+
 def heartbeat_config(**updates):
     return {"consensus_duplicates": 1, "notice_cooldown_sec": 60,
             "curator": {"prefer_harnesses": ["codex", "gemini-web"]},

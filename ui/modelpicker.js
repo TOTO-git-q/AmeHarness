@@ -100,16 +100,19 @@ export function createModelPicker({ adapters = {}, quotas = null, harness = '', 
   }
 
   function vendorQuotaBadge(k, ad) {
+    if (!ad?.capabilities?.quota) return '';
     if (!Array.isArray(quotas) || !quotas.length) return '';
-    const vName = String(ad?.vendor || '').toLowerCase();
-    const q = quotas.find((x) => {
-      const xv = String(x.vendor || '').toLowerCase();
-      if (vName && xv === vName) return true;
-      return (x.pools || []).some((p) => p.harness === k);
-    });
-    if (!q) return '';
-    if (q.status_state === 'unknown' || q.used_ratio == null) return '额度 —';
-    const rem = Math.max(0, Math.min(100, Math.round((1 - Number(q.used_ratio || 0)) * 100)));
+    const own = quotas.flatMap((x) => x.pools || []).filter((p) => p.harness === k);
+    const active = own.filter((p) => p.status_state !== 'unknown' && p.used_ratio != null
+      && (!p.resets_at || !(Date.parse(p.resets_at) <= Date.now())));
+    let poolSet = active;
+    if (k === 'agy') {
+      const gemini = active.filter((p) => /^gemini models\b/i.test(p.window_name || ''));
+      if (gemini.length) poolSet = gemini;
+    }
+    if (!poolSet.length) return '额度 —';
+    const used = Math.max(...poolSet.map((p) => Number(p.used_ratio || 0)));
+    const rem = Math.max(0, Math.min(100, Math.round((1 - used) * 100)));
     return `余 ${rem}%`;
   }
   function paintVendors() {

@@ -16,6 +16,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
+from uuid import uuid4
 
 from ameharness import adapters, browser, config, engine, facade as B, files, inbox, mcp_bridge, runner, store
 
@@ -314,8 +315,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'ok': True, 'sessions': B.list_sessions()})
             if method == 'POST':
                 b = self._body()
-                return self._json({'ok': True, 'session': B.create_session(b.get('title') or '', b.get('cwd'),
-                                                                            b.get('roots'), b.get('id'),
+                sid = b.get('id')
+                cwd = b.get('cwd')
+                if not str(cwd or '').strip():
+                    sid = config.path_component(sid or f's-{uuid4().hex[:16]}')
+                    ws = config.session_dir(B.hub(), sid) / 'workspace'
+                    config.native_path(ws).mkdir(parents=True, exist_ok=True)
+                    cwd = str(ws)
+                return self._json({'ok': True, 'session': B.create_session(b.get('title') or '', cwd,
+                                                                            b.get('roots'), sid,
                                                                             background=True)})
         m = re.match(r'^/api/sessions/([^/]+)(/.*)?$', path)
         if m:

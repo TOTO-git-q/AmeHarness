@@ -1375,6 +1375,18 @@ def get_quotas(hub_dir, *, harness=None, conn=None):
         return store._select_all(db, "SELECT * FROM quotas WHERE harness=? ORDER BY pool_key", harness)
 
 
+def _quota_expired(pool, now_ts: float) -> bool:
+    resets = pool.get("resets_at")
+    if not resets or not isinstance(resets, str):
+        return False
+    try:
+        dt = datetime.fromisoformat(resets.replace("Z", "+00:00"))
+        ts = (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+        return ts <= now_ts
+    except (ValueError, TypeError, OverflowError, OSError):
+        return False
+
+
 def quota_snapshot(root, *, refresh=False, conn=None) -> list[dict]:
     """Return all supported vendors, with each channel's individual observations."""
     definitions = load_adapters(root)
@@ -1383,23 +1395,30 @@ def quota_snapshot(root, *, refresh=False, conn=None) -> list[dict]:
     vendors = {name: [] for name in ("anthropic", "openai", "google")}
     for row in get_quotas(root, conn=conn):
         vendor = (row["vendor"] or definitions.get(row["harness"], {}).get("vendor") or "").casefold()
-        names = (vendor,)
-        if row["source"] == "agy" and (row["window_name"] or "").casefold().startswith("claude and gpt models "):
-            names = ("anthropic", "openai")
         ratio = 1.0 if row["status_state"] == "exhausted" else row["used_ratio"]
         state = quota_status(ratio)
-        pool = {**row, "status_state": state, "used_ratio": ratio if state != "unknown" else None,
+        pool = {**row, "vendor": vendor, "status_state": state,
+                "used_ratio": ratio if state != "unknown" else None,
                 "observed_at": row["updated_at"]}
-        for name in names:
-            if name in vendors:
-                vendors[name].append({**pool, "vendor": name})
+        if vendor in vendors:
+            vendors[vendor].append(pool)
+    now_ts = time.time()
     snapshot = []
     for vendor, pools in vendors.items():
-        selected = max(pools, key=lambda row: (row["status_state"] != "unknown", row["used_ratio"] or 0,
-                                               row["observed_at"] or ""), default={})
+        active = [p for p in pools if not _quota_expired(p, now_ts)]
+        pool_set = active
+        if vendor == "google":
+            gemini = [p for p in active if (p.get("window_name") or "").casefold().startswith("gemini models ")
+                      and p["status_state"] != "unknown"]
+            if gemini:
+                pool_set = gemini
+        selected = max(pool_set, key=lambda row: (row["status_state"] != "unknown", row["used_ratio"] or 0,
+                                                  row["observed_at"] or ""), default={})
+        latest = max(pools, key=lambda row: row["observed_at"] or "", default={}) if pools else {}
         snapshot.append({"vendor": vendor, "status_state": selected.get("status_state", "unknown"),
                          "used_ratio": selected.get("used_ratio"),
-                         "source": selected.get("source"), "observed_at": selected.get("observed_at"),
+                         "source": selected.get("source") or latest.get("source"),
+                         "observed_at": selected.get("observed_at") or latest.get("observed_at"),
                          "pools": pools, "windows": pools})
     return snapshot
 

@@ -1292,8 +1292,13 @@ function openOpsOverviewWin(store, ui, origin) {
           h('button.ngo-btn', { onclick: () => guard(store.api.runMeta('curator'), '已触发整理') }, '运行 Curator'),
           h('button.ngo-btn', { onclick: () => guard(store.api.runMeta('critic'), '已触发审视') }, '运行 Critic')),
         quotas.length ? h('div.v2-sec', quotas.map((q) => {
-          const pct = q.status_state === 'unknown' || q.used_ratio == null ? '统计中' : `${Math.round(Number(q.used_ratio) * 100)}%`;
-          return h('div.v2-row', h('span.v2-badge', q.vendor || '—'), h('span', `状态: ${q.status_state || 'unknown'}`), h('span.v2-badge', pct), q.source ? h('span', q.source) : null);
+          const pct = q.status_state === 'unknown' || q.used_ratio == null
+            ? '统计中'
+            : `余 ${Math.max(0, Math.min(100, Math.round((1 - Number(q.used_ratio || 0)) * 100)))}%`;
+          const extra = (q.pools || []).filter((p) => p.status_state !== 'unknown' && p.used_ratio != null && p.window_name);
+          return h('div.v2-row', h('span.v2-badge', q.vendor || '—'), h('span', `状态: ${q.status_state || 'unknown'}`), h('span.v2-badge', pct),
+            extra.length > 1 ? h('span', extra.map((p) => `${p.window_name.replace(/\s*Limit Remaining/i, '')} 余 ${Math.max(0, Math.min(100, Math.round((1 - Number(p.used_ratio || 0)) * 100)))}%`).join(' · ')) : null,
+            q.source ? h('span', q.source) : null);
         })) : null,
         hbRow ? h('div.v2-row', h('span.v2-badge', '心跳'), h('span', `轮次 ${hbRow.metrics?.inflight_turns ?? 0} · 静默 ${Math.round(hbRow.metrics?.max_silence_sec ?? 0)}s`)) : null),
       sec(`子任务 (${tasks.length}${conflicts.length ? ` · 冲突 ${conflicts.length}` : ''})`,

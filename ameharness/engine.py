@@ -1141,13 +1141,28 @@ def collect(hub_dir, session_id, now=None):
     for row in pools:
         if row["vendor"] in by_vendor:
             by_vendor[row["vendor"]].append(row)
-    quotas = {vendor: {"used_ratio": ratio, "status_state": adapters.quota_status(ratio), "pools": rows}
-              for vendor, rows in by_vendor.items() if (ratio := store.active_quota_ratio(rows, now)) is not None}
+    quotas = {}
     for vendor, rows in by_vendor.items():
-        quotas.setdefault(vendor, {"used_ratio": None, "status_state": "unknown", "pools": rows})
+        ratio = None
+        if vendor.casefold() == "google":
+            gemini = [r for r in rows if (r.get("window_name") or "").casefold().startswith("gemini models ")]
+            if gemini:
+                ratio = store.active_quota_ratio(gemini, now)
+        if ratio is None:
+            ratio = store.active_quota_ratio(rows, now)
+        if ratio is not None:
+            quotas[vendor] = {"used_ratio": ratio, "status_state": adapters.quota_status(ratio), "pools": rows}
+        else:
+            quotas[vendor] = {"used_ratio": None, "status_state": "unknown", "pools": rows}
+    session_quota_vendors = sorted({
+        definitions[seat["harness"]]["vendor"] for seat in seats
+        if seat.get("harness") in definitions and definitions[seat["harness"]].get("vendor")
+        and (definitions[seat["harness"]].get("capabilities") or {}).get("quota")
+    })
     return {"session_id": session_id, "ts": _stamp(now), "consensus_entropy": max(0.0, entropy),
             "consensus_count": total, "consensus_duplicates": total - len(counts), "turns": active,
             "tokens_1h": token_count, "consecutive_failures": len(failures), "quotas": quotas,
+            "session_quota_vendors": session_quota_vendors,
             "fail_streak": _failure_streak(failures, by_seq, definitions),
             "health_hooks": _health_tick(hub_dir).get("results", []) if session["status"] == "active" else []}
 
@@ -1178,7 +1193,10 @@ def rules(metrics, cfg=None):
         add("fail_streak", f"{streak['family']} reached its stop-loss threshold after {streak['count']} failed "
             "turn(s). Review the failure evidence and switch model families before retrying.",
             scope=f"{streak['project_id'] or metrics['session_id']}:{streak['family']}")
+    active_vendors = metrics.get("session_quota_vendors")
     for vendor, quota in metrics["quotas"].items():
+        if active_vendors is not None and vendor not in active_vendors:
+            continue
         ratio = quota["used_ratio"]
         if ratio is not None and ratio >= cfg.get("quota_ratio", 0.95):
             add("quota", f"{vendor} quota usage reached {ratio:.0%}.", scope=vendor)

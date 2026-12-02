@@ -783,9 +783,11 @@ def test_agy_windows_and_normalized_snapshot(foundation, monkeypatch):
     with store.write_transaction(hub) as db:
         snapshots = adapters.quota_snapshot(hub, refresh=True, conn=db)
         assert snapshots == adapters.quota_snapshot(hub, conn=db)
-    assert all(row["observed_at"] and row["source"] == "agy" for row in snapshots)
-    assert [row["used_ratio"] for row in snapshots] == [1.0, 1.0, .09]
-    assert [len(row["windows"]) for row in snapshots] == [3, 3, 2]
+    by_vendor = {row["vendor"]: row for row in snapshots}
+    assert by_vendor["anthropic"]["source"] == "claude" and by_vendor["anthropic"]["used_ratio"] == 0.0
+    assert by_vendor["openai"]["source"] == "codex" and by_vendor["openai"]["used_ratio"] == 0.15
+    assert by_vendor["google"]["source"] == "agy" and by_vendor["google"]["used_ratio"] == .09
+    assert [len(by_vendor[v]["windows"]) for v in ("anthropic", "openai", "google")] == [1, 1, 4]
 
 
 @pytest.mark.parametrize("name", ["log.jsonl", "state.json"])

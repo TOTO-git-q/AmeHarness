@@ -843,3 +843,13 @@ def test_start_turn_propagates_hop_and_clears_held_edge(board, monkeypatch):
                      if e["kind"] == "reply" and e["from"] == "worker" and e["to"] == "reviewer"]
     assert cleared_edges and cleared_edges[0]["held"] is False
     facade.stop_all("hop-test", clear_queues=True)
+
+
+def test_http_create_session_with_empty_cwd_uses_isolated_workspace(board):
+    root, _ = board
+    with server(background=False) as (_, _, _, api):
+        created = api("POST", "/api/sessions", {"id": "blankcwd", "title": "Blank", "cwd": ""})["session"]
+        expected = (config.session_dir(root, "blankcwd") / "workspace").resolve()
+        assert Path(created["cwd"]).resolve() == expected
+        assert expected.is_dir() and list(expected.iterdir()) == []
+        assert Path(created["cwd"]).resolve() != facade.ROOT.resolve()
