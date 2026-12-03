@@ -176,7 +176,8 @@ def _clip(text, limit):
 
 
 def reconcile_receipt(rec, changed, cwd, limits=None, *, candidates=(), unattributed=(), out_dir=None, roots=()):
-    caps = {"items": 20, "item_chars": 160, "blocker_chars": 200, "cmd_chars": 200, "metric_chars": 40}
+    caps = {"items": 20, "item_chars": 160, "decision_chars": 400, "blocker_chars": 200, "cmd_chars": 200,
+            "metric_chars": 40}
     caps = {key: max(1, min(cap, int((limits or {}).get(key, cap)))) for key, cap in caps.items()}
     cut = set()
 
@@ -195,7 +196,10 @@ def reconcile_receipt(rec, changed, cwd, limits=None, *, candidates=(), unattrib
     out = {
         "status": rec["status"],
         "completed": [short(x, "item_chars", "completed") for x in few("completed")],
-        "reported_artifacts": [], "files_changed": changed, "candidate_files": list(candidates),
+        # what the seat settled by itself: posted to the board as its own worklog, one entry per decision
+        "decisions": [short(x, "decision_chars", "decisions") for x in few("decisions") if x.strip()],
+        # artifact_paths: where the artifacts it reported really are, for the rail and the stage
+        "reported_artifacts": [], "artifact_paths": [], "files_changed": changed, "candidate_files": list(candidates),
         "metrics": [{"name": short(m["name"], "metric_chars", "metrics"),
                      "value": short(m["value"], "metric_chars", "metrics")
                      if isinstance(m["value"], str) else m["value"]} for m in few("metrics")],
@@ -207,22 +211,39 @@ def reconcile_receipt(rec, changed, cwd, limits=None, *, candidates=(), unattrib
     if unattributed:
         out["files_unattributed"] = list(unattributed)
     weak = {workspace.ws_key(os.path.join(cwd or "", f["path"])) for f in [*candidates, *unattributed]}
-    bases = [base for base in (cwd, out_dir, *roots) if base]
     for name in few("artifacts"):
         if not name or not name.strip():
             continue
-        try:
-            paths = [Path(name)] if os.path.isabs(name) else [Path(base) / name for base in (cwd, out_dir) if base]
-            artifact = next((path for path in paths if any(workspace.under(path, base) for base in bases)
-                             and config.native_path(path).is_file()), None)
-            state = ("missing" if artifact is None else "artifacts_unverified"
-                     if workspace.ws_key(artifact) in weak else "reported_artifacts")
-        except (OSError, ValueError):
-            state = "missing"
+        artifact = locate(name, cwd, out_dir, roots, Path.is_file)
+        state = ("missing" if artifact is None else "artifacts_unverified"
+                 if workspace.ws_key(artifact) in weak else "reported_artifacts")
         out.setdefault(state, []).append(short(name, "item_chars", "artifacts"))
+        if artifact is not None:
+            out["artifact_paths"].append(artifact.as_posix())
     if cut:
         out["truncated"] = sorted(cut)
     return out
+
+
+def locate(name, cwd, out_dir, roots=(), exists=Path.exists):
+    """Where a path a seat named really is: absolute, or relative to the seat's folder or its turn's out folder,
+    and only inside the folders the session may read. None when there is no such thing."""
+    try:
+        bases = [base for base in (cwd, out_dir, *roots) if base]
+        paths = [Path(name)] if os.path.isabs(name) else [Path(base) / name for base in (cwd, out_dir) if base]
+        return next((Path(os.path.normpath(path)) for path in paths
+                     if any(workspace.under(path, base) for base in bases) and exists(config.native_path(path))), None)
+    except (OSError, ValueError):
+        return None
+
+
+def shown_ref(text, cwd, out_dir, roots=()):
+    """A `[show]` line as a ref the stage can open: a web address, or a file or folder (see locate)."""
+    name = text.strip().strip("\x60\"'<>").strip()
+    if re.match(r"https?://", name, re.I):
+        return {"url": name}
+    found = locate(name, cwd, out_dir, roots) if name else None
+    return {"path": found.as_posix()} if found else None
 
 
 def fact_lines(text, policy):

@@ -93,7 +93,7 @@ def lead(hub):
 
 @pytest.fixture
 def receipt():
-    return {"status": "in_progress", "completed": ["整理済み"], "artifacts": ["a.txt"],
+    return {"status": "in_progress", "completed": ["整理済み"], "decisions": [], "artifacts": ["a.txt"],
             "metrics": [{"name": "count", "value": 1.5}],
             "commands": [{"cmd": "python -V", "exit_code": 0}, {"cmd": "pending", "exit_code": None}],
             "blocker": ""}
@@ -169,13 +169,13 @@ def test_revocation_follows_turn_update_atomically(hub, lead, clause, value):
     assert store.get_log(hub, SID) == []
 
 
-def test_manual_revocation_and_stop_seat_preserve_queue(hub, lead):
+def test_manual_revocation_and_stop_seat(hub, lead):
+    # what happens to a stopped seat's queue is the runner's rule and is tested there (test_runner: the person's
+    # own messages carry on, other seats' are held)
     turn, token = add_turn(hub, "worker", ["read_entries"])
-    store.admit_turn(hub, SID, "worker", text="queued")
     assert result(call(hub, lead[1], "stop_seat", seat_id="worker")) == {"stop_requested": [turn["id"]]}
     stopped = store.get_turn(hub, SID, turn["id"])
     assert stopped["stop_requested"] == 1 and stopped["status"] == "stopped"
-    assert len(store.get_queue(hub, SID, "worker")) == 1
     assert rpc(hub, token, "ping")["error"]["code"] == -32001
     assert result(call(hub, lead[1], "stop_seat", seat_id="worker")) == {"stop_requested": []}
     assert mcp.revoke_turn_token(hub, session_id=SID, turn_id=lead[0]["id"]) == 1

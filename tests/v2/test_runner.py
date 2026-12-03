@@ -106,7 +106,7 @@ def _release(board, name):
 
 
 def _receipt(label="done", **changes):
-    return {"status": "done", "completed": [label], "artifacts": [], "metrics": [],
+    return {"status": "done", "completed": [label], "decisions": [], "artifacts": [], "metrics": [],
             "commands": [], "blocker": "", **changes}
 
 
@@ -257,6 +257,32 @@ def test_receipt_fallback_and_candidate_patch(board):
     assert "No verified file changes" in (_td(board, turn["id"]) / "diff.patch").read_text()
 
 
+def test_what_a_turn_points_at_reaches_the_rail_and_its_decisions_reach_the_board(board):
+    hub, tree, sid = board
+    store.add_seat(hub, sid, "builder", "fake-text", receipt_override="json")
+    claim = _receipt("built", artifacts=["day/shots/a.png"], decisions=["cut the wait to 5s: the scene dragged"])
+    admit = _admit(board, "builder", "Build day one.\n" + _directive(reply=json.dumps(claim)))
+    out = _td(board, admit["turn"]["id"]) / "out"
+    for name in ("day/shots/a.png", "day/cache/x.bin"):
+        (out / name).parent.mkdir(parents=True, exist_ok=True)
+        (out / name).write_bytes(b"x")
+    built = _finish(board, admit)
+    shot = (out / "day/shots/a.png").as_posix()
+    assert _reply(board, built)["data"]["receipt"]["artifact_paths"] == [shot]
+    assert [(row["from"], row["text"]) for row in store.get_log(hub, sid) if row["kind"] == "worklog"] == [
+        ("builder", "cut the wait to 5s: the scene dragged")]
+
+    told = _finish(board, _admit(board, "lead", _directive(reply=f"Have a look.\n[show] {out.as_posix()}/day/shots")))
+    assert _reply(board, told)["refs"] == [{"path": (out / "day/shots").as_posix()}]
+
+    rail = store.topology(hub, sid)
+    tasks = {task["turn"]: task for task in rail["tasks"]}
+    assert tasks[built["id"]]["declared"] == [shot] and tasks[built["id"]]["title"] == "Build day one."
+    assert tasks[told["id"]]["declared"] == [(out / "day/shots").as_posix()]
+    listed = {Path(item["path"]).name for item in rail["artifacts"]}
+    assert "a.png" in listed and "x.bin" not in listed  # pointed at: listed however deep; working files: not
+
+
 def test_raw_markers_and_prose_do_not_leak_in_receipt_mode(board):
     store.add_seat(board[0], board[2], "quiet", "fake-text", receipt_override="json")
     raw = "internal thoughts stay here\n[hb] run --seat lead\n[worklog] nope\nchecked out.txt:12:4"
@@ -375,7 +401,7 @@ def test_persisted_stop_blocks_launch_and_recovery_does_not_drain(board, monkeyp
     hub, _, sid = board
     admission = _admit(board, text=_directive(reply="first"))
     tid = admission["turn"]["id"]
-    _admit(board, text="queued", delivery_id="retained")
+    _admit(board, from_seat="worker", text="queued", delivery_id="retained")  # another seat's: held after a stop
     if after_launch:
         with store.write_transaction(hub) as db:
             db.execute("UPDATE turns SET status='running',runner_pid=-1,runner_ctime=42 WHERE id=?", (tid,))
@@ -416,7 +442,7 @@ def test_stop_during_preflight_prevents_popen(board, monkeypatch):
 def test_stop_after_reply_disables_acts_relay_and_promotion(board, monkeypatch):
     hub, _, sid = board
     first = _admit(board, reply_to=["worker"], text=_directive(reply="[hb] post --text forbidden"))
-    _admit(board, text="queue remains")
+    _admit(board, from_seat="worker", text="queue remains")  # another seat's message: held after a stop
     tid = first["turn"]["id"]
     acts = runner._STEPS["acts"]
 
@@ -434,6 +460,47 @@ def test_stop_after_reply_disables_acts_relay_and_promotion(board, monkeypatch):
     assert not any(row["text"] == "forbidden" for row in store.get_log(hub, sid))
     assert len(_db_rows(board, "SELECT * FROM turns")) == 1
     assert len(store.get_queue(hub, sid, "lead")) == 1
+
+
+def test_the_persons_message_goes_first_and_is_what_a_stopped_seat_turns_to(board, monkeypatch):
+    hub, _, sid = board
+    first = _admit(board, text=_directive(reply="working"))
+    _admit(board, from_seat="worker", text="worker's report")
+    _admit(board, text="not that, do this")
+    queue = store.get_queue(hub, sid, "lead")
+    assert [item["from_seat"] for item in queue] == [store.HUMAN, "worker"]  # sent second, read first
+    tid = first["turn"]["id"]
+    acts, started = runner._STEPS["acts"], []
+
+    def interrupt(*_):
+        raise RuntimeError("after reply")
+
+    monkeypatch.setitem(runner._STEPS, "acts", interrupt)
+    monkeypatch.setattr(runner, "spawn_runner", lambda root, session, turn: started.append(turn))
+    with pytest.raises(RuntimeError, match="after reply"):
+        _finish(board, first)
+    assert runner.request_stop(hub, sid, turn_id=tid) == [tid]
+    monkeypatch.setitem(runner._STEPS, "acts", acts)
+    assert runner.recover(hub, sid) == [tid]
+    turns = _db_rows(board, "SELECT id, status, trigger_seq FROM turns ORDER BY turn_num")
+    assert [turn["status"] for turn in turns][0] == "stopped" and len(turns) == 2
+    assert turns[1]["trigger_seq"] == queue[0]["seq"]  # what the person queued is the next turn
+    assert [item["from_seat"] for item in store.get_queue(hub, sid, "lead")] == ["worker"]  # the rest stays held
+
+
+def test_a_seat_the_person_waits_on_answers_read_only_while_the_workspace_is_held(board):
+    hub, tree, sid = board
+    holder = _admit(board, "worker", from_seat="lead")["turn"]["id"]
+    assert workspace.acquire_workspace_lock(hub, sid, holder, "worker", tree)["acquired"]
+    try:
+        turn = _finish(board, _admit(board, text=_directive(reply="still building")))
+    finally:
+        workspace.release_workspace_lock(hub, sid, holder)
+    assert turn["status"] == "done" and turn["look_only"] == {"access": "read", "holder": "worker"}
+    assert "--rw" not in turn["argv"]  # it ran at the level that changes nothing
+    events = [event["ev"] for event in _live(board, turn["id"])]
+    assert events.index("waiting_workspace") < events.index("look_only") < events.index("start")
+    assert "worker" in (_td(board, turn["id"]) / "prompt.md").read_text(encoding="utf-8").splitlines()[-1]
 
 
 def test_stop_all_cancels_queue_and_marks_seats(board):
@@ -695,7 +762,7 @@ def test_waiting_workspace_is_live_and_respects_turn_deadline(board):
     assert lease["touched"] and lease["touched"] <= completed["ended"]
     ancestor = _admit(board)["turn"]["id"]
     assert workspace.acquire_workspace_lock(hub, sid, ancestor, "lead", tree)["acquired"]
-    child = _admit(board, "worker", timeout_sec=0.5, parent_turn=ancestor)["turn"]["id"]
+    child = _admit(board, "worker", from_seat="lead", timeout_sec=0.5, parent_turn=ancestor)["turn"]["id"]
     started = time.monotonic()
     try:
         turn = runner.execute_turn(hub, sid, child, synchronous=False)

@@ -2,6 +2,8 @@
   "_doc": "Policy defaults (ARCHITECTURE.md §8.0). HUB/defaults.json is deep-merged over this file: objects merge key by key, a null removes a key, anything else replaces. trust/probe/prompt/auto are copied into session.json when a session is created and seat into each new seat; after that session.json / seats.json win. turn and markers are read live (session.json may carry its own markers). lead_mounts / lead_seat: what the new-session form creates as the session's first (lead) seat — any seat field, plus access_prefer / effort_prefer: ordered wishes, the first one the chosen harness offers is used (none offered = the seat default).",
   "trust": ["you"],
   "probe": {
+    "_doc": "How the workspace is scanned for changes. ignore: folders and files never scanned. stat_settle_sec: a file whose size and modification time are still what the last scan recorded is taken as unchanged without being read again, unless at that scan it had been modified within this many seconds (some drives keep modification times that coarsely, so a second write could hide behind the same time); a file a tool reported writing is always read. null: read every file on every scan.",
+    "stat_settle_sec": 2,
     "ignore": [".git/", "node_modules/", "__pycache__/", ".venv/", "*.pyc", ".DS_Store", "Thumbs.db",
                "target/", ".next/", "dist/", "build/", "out/", ".nuxt/", ".turbo/", ".cache/", "coverage/"],
     "max_file_bytes": 67108864,
@@ -164,8 +166,20 @@
     }
   },
   "turn": {"timeout_sec": 3600, "probe_debounce_sec": 0.6, "lock_poll_sec": 0.5,
-           "live_text_chars": 4000, "live_tool_chars": 400, "step_label_chars": 120},
+           "live_text_chars": 4000, "live_tool_chars": 400, "step_label_chars": 120,
+           "words": {
+             "_doc": "look_only: added to the prompt of a turn that runs without the workspace because the person is waiting on the seat while another seat's turn holds it ({holder} = that seat's name).",
+             "look_only": "（黑板提示）工作区现在被「{holder}」占着，而人在等你回话，所以这一轮先让你开始：你只能读文件，不能改文件也不能跑命令。先回答人。需要动手的事留到它结束之后再做，可以用 `[hb] wake` 给自己定个闹钟，或者直接告诉人你等它结束再做。"
+           }},
   "targets": {"page": 200},
+  "picker": {
+    "_doc": "How the model picker's first column is laid out. A harness belongs to the first channel whose `when` it meets (browser: it drives a web page; api: it calls an API with a key), else to the channel that has no `when`. group: the channel's harnesses fold under one row. hidden: the channel is left out of the picker; a seat already on one of its harnesses keeps working and still shows it.",
+    "channels": [
+      {"id": "cli", "label": "本机命令行"},
+      {"id": "web", "label": "网页版", "when": "browser", "group": true},
+      {"id": "api", "label": "API", "when": "api", "group": true, "hidden": true}
+    ]
+  },
   "words": {
     "_doc": "What the workbench calls each entry state and which marks it offers as buttons, per entry kind. states: state -> word; states sharing a word read as one to the person, and the first listed state's word needs no tag. ops: op -> button {label, tip, icon (pin | veto | check), run (the seat that wrote the entry redoes its work), reason (ask why first), on (only in these states)}; an op not listed is never a button (the lead can still use it). A button appears only where the kernel's transitions allow that op from the entry's state.",
     "seat": {"unknown_preset": "unknown seat preset {preset}"},
@@ -268,6 +282,7 @@
     "limits": {
       "items": 20,
       "item_chars": 160,
+      "decision_chars": 400,
       "blocker_chars": 200,
       "cmd_chars": 200,
       "metric_chars": 40
@@ -294,6 +309,7 @@
     "ask": {"kind": "ask"},
     "pin": {"kind": "pin", "to": ["*"]},
     "propose": {"propose": true},
+    "show": {"ref": true},
     "hb": {"act": true}
   },
   "act": {

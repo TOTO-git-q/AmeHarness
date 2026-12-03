@@ -1166,11 +1166,8 @@ def collect(hub_dir, session_id, now=None, *, cfg=None):
             by_vendor[row["vendor"]].append(row)
     quotas = {}
     for vendor, rows in by_vendor.items():
-        ratio = None
-        if vendor.casefold() == "google":
-            gemini = [r for r in rows if (r.get("window_name") or "").casefold().startswith("gemini models ")]
-            if gemini:
-                ratio = store.active_quota_ratio(gemini, now)
+        named = adapters.governing(rows, definitions)
+        ratio = store.active_quota_ratio(named, now) if named else None
         if ratio is None:
             ratio = store.active_quota_ratio(rows, now)
         if ratio is not None:

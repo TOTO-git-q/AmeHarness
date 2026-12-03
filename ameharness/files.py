@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from . import config, facade, store, workspace
 from .contracts import BoardError, STEP_INVENTORY, STEPS_NO_SEAT_WORK
-from .rail import rail_filter
+from .rail import declared_by_turn, rail_filter
 
 
 def load_steps(sid, after=-1):
@@ -192,7 +192,10 @@ def restore(sid, n, paths=None):
 def targets(sid, all_=False, q=None, limit=None):
     session = facade.load_session(sid)
     product_root = config.session_dir(facade.hub(), sid) / "turns"
-    shown = rail_filter(facade.hub(), sid, session.get("roots") or [session.get("cwd")])
+    with store._read_snapshot(facade.hub()) as db:
+        declared = declared_by_turn(db, sid)
+    shown = rail_filter(facade.hub(), sid, session.get("roots") or [session.get("cwd")],
+                        [path for paths in declared.values() for path in paths])
     records = {}
 
     def record(path):

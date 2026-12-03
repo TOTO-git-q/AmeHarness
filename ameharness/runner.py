@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing, nullcontext, suppress
 from datetime import datetime, timezone
+import itertools
 import json
 import math
 import os
@@ -656,6 +657,9 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
     mcp_args = _turn_mcp(root, sid, turn, seat, ad, td, env)
     if env.get("HARNESS_MCP_URL"):
         text += "\nBoard MCP HTTP fallback: send JSON-RPC to HARNESS_MCP_URL using the turn's MCP grants.\n"
+    if look := turn.get("look_only"):
+        holder = next((row.get("label") or row["id"] for row in seats if row["id"] == look.get("holder")), look.get("holder") or "")
+        text += "\n" + config.dflt("turn", hub_dir=root)["words"]["look_only"].format(holder=holder) + "\n"
     config.atomic_write(td / "prompt.md", text.encode("utf-8"))
     access = adapters.seat_access(ad, seat.get("access"), legacy=True)
     dirs = list(dict.fromkeys([*scope[1:], str(td / "out"), str(td / "scratch" / "tmp")]))
@@ -764,8 +768,10 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
             elif ev in ("text", "thinking", "tool", "tool_end", "file", "usage"):
                 if ev in ("tool", "tool_end"):
                     if rmode == "json":
+                        # A receipt seat's prose stays off the board, but which command it is running or which file
+                        # it is editing is what the person watching needs to see: the call's short summary stays,
+                        # its arguments and output do not.
                         data = {key: data[key] for key in ("tool", "is_error", "exit_code") if key in data}
-                        value = ""
                     _live(root, sid, turn, ev, value[:live_limit], {**data, **telemetry})
                 elif rmode != "json" or ev in ("file", "usage"):
                     _live(root, sid, turn, ev, value, {**data, **telemetry})
@@ -864,6 +870,34 @@ def _probe(root, sid, turn, scope, exclusive, attempt=None, *, since_step=None):
     raise BoardError("workspace manifest changed during probe", 409)
 
 
+def _look_only_level(root, sid, turn, seat, adapter):
+    """The access level at which a seat waiting for the workspace can run right now, when the person is waiting on
+    it: its turn answers them, or a message of theirs is queued for it. That is the harness's first level that takes
+    no workspace lock. None: nobody is waiting on it (or the harness has no such level), so it keeps waiting."""
+    if seat.get("worktree_enabled"):
+        return None
+    if turn.get("trigger_from") != HUMAN and not any(
+            item["from_seat"] == HUMAN for item in store.get_queue(root, sid, seat["id"])):
+        return None
+    return next((level for level in adapter.get("access") or {}
+                 if not adapters.needs_ws_lock(adapter, {**seat, "access": level})), None)
+
+
+def _run_look_only(root, sid, turn, seat, level, waiting_on):
+    """Stop waiting for the workspace and run the turn at `level` instead (see _look_only_level): it can read and
+    answer, not change or run anything. Returns the seat as this one turn runs it."""
+    tid = turn["id"]
+    workspace.release_workspace_lock(root, sid, tid)
+    turn["look_only"] = {"access": level, "holder": waiting_on.get("seat_id")}
+    with store.write_transaction(root) as db:
+        _turn_fields(db, sid, tid, status="starting", waiting_on_json=None)
+        _extend_turn(db, sid, tid, look_only=turn["look_only"])
+        _add_live(db, sid, tid, seat["id"], "look_only", data=turn["look_only"])
+        store._defer_projection(db, root, sid)
+    _sync_live(root, sid, tid)
+    return {**seat, "access": level}
+
+
 def _outcome(status, error):
     return {"status": status, "rc": None, "reply": "", "usage": None, "signals": [error], "error": error}
 
@@ -923,7 +957,14 @@ def execute_turn(hub_dir, session_id, turn_id, *, synchronous=True):
                         if waiting_on is not None:
                             with store.write_transaction(root) as db:
                                 _turn_fields(db, sid, tid, status="starting", waiting_on_json=None)
+                                # the wait is over: from here on, silence is the turn's own
+                                _add_live(db, sid, tid, seat["id"], "workspace_ready")
                                 store._defer_projection(db, root, sid)
+                            _sync_live(root, sid, tid)
+                        break
+                    look = _look_only_level(root, sid, turn, seat, adapter) if waiting_on is not None else None
+                    if look:
+                        seat, exclusive = _run_look_only(root, sid, turn, seat, look, waiting_on), False
                         break
                     if lock["waiting_on"] != waiting_on:
                         first_wait = waiting_on is None
@@ -1000,12 +1041,15 @@ def _freeze(root, sid, tid, outcome, roots):
     actors = sorted(markers.acting_seats(session, policy) - {None})
     recipients = store._recipients(turn["reply_to"] or [turn["trigger_from"] or HUMAN])
     to = list(dict.fromkeys(HUMAN if dest == policy.get("sender") else dest for dest in recipients))
-    marks, acts, problems = [], [], []
+    marks, acts, problems, shown = [], [], [], []
     if turn.get("receipt_mode") and not outcome.get("orphan"):
         try:
             text, data = receipt.receipt_close(root, sid, turn, outcome["status"], text, rc=outcome["rc"],
                                                usage=outcome["usage"], ended=ended, pin=pin,
                                                native=outcome.get("native"), roots=roots)
+            # a receipt seat does not write on the board; the decisions it reports are posted as its worklog
+            marks += [{"kind": "worklog", "from": turn["seat_id"], "to": to, "re": None, "text": body}
+                      for body in (data.get("receipt") or {}).get("decisions") or []]
         except (OSError, ValueError, BoardError, TypeError, KeyError, RecursionError) as error:
             status = "invalid_receipt" if outcome["status"] == "done" else "no_receipt"
             text = "Receipt processing failed."
@@ -1026,6 +1070,14 @@ def _freeze(root, sid, tid, outcome, roots):
                 continue  # Scanner diagnostics below carry the same source.
             if specs[name].get("act"):
                 acts.append(body)
+            elif specs[name].get("ref"):
+                # "look at this": the reply itself carries it as a ref, so the rail lists it and the stage opens it
+                # anything the stage may open can be pointed at: the session's folders and its own directory in
+                # the hub (every turn's products, not only this turn's)
+                ref = receipt.shown_ref(body, turn.get("cwd"), config.turn_dir(root, sid, tid) / "out",
+                                        [*roots, *(session.get("roots") or []), config.session_dir(root, sid)])
+                if ref and ref not in shown:
+                    shown.append(ref)
             else:
                 marks.append(markers.marker_entry(name, body, turn["seat_id"], to, None, specs))
         problems = scanner.problems(text, set(policy.get("commands") or []))
@@ -1046,8 +1098,10 @@ def _freeze(root, sid, tid, outcome, roots):
     elif not auto.get("relay") or turn["hop"] + 1 > int(auto.get("max_hops") or 0):
         signals.append("relay_held" if not auto.get("relay") else "relay_paused:max_hops")
         relay = []
+    usage = _own_cost(outcome["usage"], adapters.load_adapters(root).get(turn["harness"]),
+                      (seats.get(turn["seat_id"]) or {}).get("lease"), outcome.get("lease"))
     plan = {"status": status, "rc": outcome["rc"], "text": text, "data": data, "ended": ended, "to": to,
-            "error": outcome["error"], "usage": outcome["usage"], "signals": signals, "marks": marks,
+            "error": outcome["error"], "usage": usage, "signals": signals, "marks": marks, "refs": shown,
             "acts": acts, "problems": problems, "policy": policy, "actors": actors, "lease": outcome.get("lease"),
             "steps": outcome.get("steps", []), "orphan": bool(outcome.get("orphan")), "relay": relay, "nudge": nudge}
     with store.write_transaction(root) as db:
@@ -1058,6 +1112,21 @@ def _freeze(root, sid, tid, outcome, roots):
             _apply_verdict(plan)
             _turn_fields(db, sid, tid, status="settling", frozen_outcome_json=store.dumps(plan))
             store._defer_projection(db, root, sid)
+
+
+def _own_cost(usage, adapter, before, lease):
+    """A turn's usage with cost_usd as that turn's own cost. A CLI that reports its conversation's running total
+    (adapter: result_cost_cumulative) has the total the same conversation stood at before this turn subtracted. The
+    running total stays on the lease for the next turn and in usage.cost_total_usd."""
+    if not usage or usage.get("cost_usd") is None or not (adapter or {}).get("result_cost_cumulative"):
+        return usage
+    total = usage["cost_usd"]
+    resumed = bool(lease and before and lease.get("mode") == "resume")  # it carried the earlier conversation on
+    carried = before.get("cost_total") if resumed else 0
+    if lease is not None:
+        lease["cost_total"] = total
+    # a resumed conversation whose earlier total was never recorded: its own cost is not known
+    return {**usage, "cost_usd": None if carried is None else max(0.0, total - carried), "cost_total_usd": total}
 
 
 def _apply_verdict(plan):
@@ -1311,7 +1380,8 @@ def _reply_step(root, sid, turn, plan, db):
     delivery = plan["effective_delivery_status"]
     data["delivery_status"] = delivery
     entry = store.append_entry(root, sid, kind="msg", from_seat=turn["seat_id"], to=plan["to"],
-                               re=turn["trigger_seq"], text=plan["text"], data=data, conn=db)
+                               re=turn["trigger_seq"], text=plan["text"], data=data, refs=plan.get("refs") or None,
+                               conn=db)
     _turn_fields(db, sid, turn["id"], reply_seq=entry["seq"], delivery_status=delivery)
     return entry["seq"]
 
@@ -1429,8 +1499,12 @@ def _relay_step(root, sid, turn, plan, db):
     _turn_fields(db, sid, turn["id"], signals_json=store.dumps(list(dict.fromkeys(signals))))
 
 
-def _promote(root, sid, seat, db, *, overrides=None):
-    group = coalescible_prefix(store.get_queue(root, sid, seat, conn=db))
+def _promote(root, sid, seat, db, *, overrides=None, only_from=None):
+    """Start the seat's next turn from the head of its queue. only_from: take nothing but that sender's messages."""
+    queue = store.get_queue(root, sid, seat, conn=db)
+    if only_from is not None:
+        queue = list(itertools.takewhile(lambda item: item["from_seat"] == only_from, queue))
+    group = coalescible_prefix(queue)
     if not group:
         return None
     first = group[0]
@@ -1507,7 +1581,12 @@ def _next_step(root, sid, turn, plan, db):
                           (sid, seat_id, tid)).rowcount
     child = None
     extra_turns = []
-    if released and status != "stopped" and _session(db, sid)["status"] == "active":
+    # A turn the person stopped does not carry on with what other seats queued for this seat: stopping means
+    # "hold on". What the person themself has queued is the opposite: it is what they stopped the turn for.
+    waiting = store.get_queue(root, sid, seat_id, conn=db)
+    carry_on = status != "stopped" or bool(waiting and waiting[0]["from_seat"] == HUMAN)
+    only_from = HUMAN if status == "stopped" else None
+    if released and carry_on and _session(db, sid)["status"] == "active":
         if plan["nudge"]:
             try:
                 with inbox._action_unit(db):
@@ -1520,7 +1599,7 @@ def _next_step(root, sid, turn, plan, db):
                 if error.status >= 500:
                     raise
         if child is None:
-            child = _promote(root, sid, seat_id, db)
+            child = _promote(root, sid, seat_id, db, only_from=only_from)
         extra_turns = _promote_concurrency(root, sid, db)
         if extra_turns:
             _extend_turn(db, sid, tid, concurrency_turns=extra_turns)

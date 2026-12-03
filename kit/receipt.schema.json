@@ -1,10 +1,11 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["status", "completed", "artifacts", "metrics", "commands", "blocker"],
+  "required": ["status", "completed", "decisions", "artifacts", "metrics", "commands", "blocker"],
   "properties": {
     "status": {"type": "string", "enum": ["done", "in_progress", "blocked", "failed"]},
     "completed": {"type": "array", "items": {"type": "string"}},
+    "decisions": {"type": "array", "items": {"type": "string"}},
     "artifacts": {"type": "array", "items": {"type": "string"}},
     "metrics": {
       "type": "array",

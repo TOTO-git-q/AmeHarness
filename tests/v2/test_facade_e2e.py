@@ -59,7 +59,7 @@ if "hold until stopped" in prompt:
     time.sleep(30)
 for marker, status, code in (("k2-false-success", "done", 17), ("k2-blocked-receipt", "blocked", 0)):
     if marker in prompt:
-        print(json.dumps({"status": status, "completed": [], "artifacts": [], "metrics": [],
+        print(json.dumps({"status": status, "completed": [], "decisions": [], "artifacts": [], "metrics": [],
                           "commands": [], "blocker": "fixture blocker" if status == "blocked" else ""}))
         sys.exit(code)
 print("actor finished")

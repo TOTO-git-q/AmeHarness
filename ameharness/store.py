@@ -15,7 +15,7 @@ from uuid import uuid4
 from . import config
 from .contracts import (BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, PROPOSE_OPS, STEP_INVENTORY, TRANSITIONS,
                         coalescible_prefix, now_iso)
-from .rail import rail_filter
+from .rail import declared_by_turn, rail_filter
 
 DB_NAME = "harness.db"
 _BUSY_DEADLINE_SEC = 2.0
@@ -537,6 +537,46 @@ CREATE TABLE IF NOT EXISTS turn_api_calls (
 -- Until now a folder's first inventory and changes found between turns were both written as cause 'baseline',
 -- told apart only by the label the session-start and add-root scans carried. Give those inventories their own cause.
 UPDATE steps SET cause='{STEP_INVENTORY}' WHERE cause='baseline' AND label IN ('baseline', 'add root');
+"""), (5, """
+-- Receipts now carry artifact_paths: where the artifacts a seat reported really are (the rail lists them and the
+-- stage opens them). Earlier receipts only kept the names as reported, and those given as whole absolute paths are it.
+UPDATE entries SET data_json = json_set(data_json, '$.receipt.artifact_paths', json((
+    SELECT json_group_array(replace(value, char(92), '/'))
+      FROM json_each(entries.data_json, '$.receipt.reported_artifacts')
+     WHERE (value LIKE '_:%' OR value LIKE '/%') AND value NOT LIKE '%…')))
+ WHERE json_type(data_json, '$.receipt.reported_artifacts') = 'array'
+   AND json_type(data_json, '$.receipt.artifact_paths') IS NULL;
+"""), (6, """
+-- usage.cost_usd held what the CLI reported, and for a resumed conversation that is the conversation's running total,
+-- so a seat that keeps one conversation looked dearer every turn. Keep the reported figure as cost_total_usd, make
+-- cost_usd the turn's own (the total minus the previous turn's total on the same conversation, which a lease's
+-- `born` identifies, since every resumed turn gets a new handle), and leave the running
+-- total on the seat's lease for the next turn to subtract.
+UPDATE turns SET usage_json = json_set(usage_json, '$.cost_total_usd', json_extract(usage_json, '$.cost_usd'))
+ WHERE json_extract(usage_json, '$.cost_usd') IS NOT NULL AND json_extract(usage_json, '$.cost_total_usd') IS NULL;
+UPDATE turns SET usage_json = json_set(usage_json, '$.cost_usd', max(0, json_extract(usage_json, '$.cost_total_usd') - (
+        SELECT json_extract(p.usage_json, '$.cost_total_usd') FROM turns p
+         WHERE p.session_id = turns.session_id AND p.seat_id = turns.seat_id AND p.turn_num < turns.turn_num
+           AND json_extract(p.lease_after_json, '$.born') = json_extract(turns.lease_after_json, '$.born')
+           AND json_extract(p.usage_json, '$.cost_total_usd') IS NOT NULL
+         ORDER BY p.turn_num DESC LIMIT 1)))
+ WHERE json_extract(usage_json, '$.cost_total_usd') IS NOT NULL
+   AND json_extract(lease_after_json, '$.mode') = 'resume' AND EXISTS (
+        SELECT 1 FROM turns p
+         WHERE p.session_id = turns.session_id AND p.seat_id = turns.seat_id AND p.turn_num < turns.turn_num
+           AND json_extract(p.lease_after_json, '$.born') = json_extract(turns.lease_after_json, '$.born')
+           AND json_extract(p.usage_json, '$.cost_total_usd') IS NOT NULL);
+UPDATE seats SET lease_json = json_set(lease_json, '$.cost_total', (
+        SELECT json_extract(t.usage_json, '$.cost_total_usd') FROM turns t
+         WHERE t.session_id = seats.session_id AND t.seat_id = seats.id
+           AND json_extract(t.lease_after_json, '$.born') = json_extract(seats.lease_json, '$.born')
+           AND json_extract(t.usage_json, '$.cost_total_usd') IS NOT NULL
+         ORDER BY t.turn_num DESC LIMIT 1))
+ WHERE json_extract(lease_json, '$.born') IS NOT NULL AND EXISTS (
+        SELECT 1 FROM turns t
+         WHERE t.session_id = seats.session_id AND t.seat_id = seats.id
+           AND json_extract(t.lease_after_json, '$.born') = json_extract(seats.lease_json, '$.born')
+           AND json_extract(t.usage_json, '$.cost_total_usd') IS NOT NULL);
 """))
 
 
@@ -1157,9 +1197,12 @@ def admit_turn(hub_dir, session_id, seat_id, *, text=None, from_seat=None, refs=
 
 def _queue_by_seat(db, sid):
     groups = defaultdict(list)
+    # The person's messages come first in every seat's queue, ahead of what other seats sent it earlier: they are
+    # pushed into its running turn first, and they are what it turns to next. Everyone who reads a queue reads it
+    # through here, so the order is the same everywhere.
     rows = _select_all(db, "SELECT q.*, d.result_json FROM turn_queue q LEFT JOIN deliveries d "
                            "ON d.session_id=q.session_id AND d.target_queue_id=q.id "
-                           "WHERE q.session_id=? ORDER BY q.id", sid)
+                           "WHERE q.session_id=? ORDER BY CASE WHEN q.from_seat=? THEN 0 ELSE 1 END, q.id", sid, HUMAN)
     for row in rows:
         result = row.pop("result") or {}
         context = result.get("queued_item") or {}
@@ -1415,9 +1458,12 @@ def topology(hub_dir=None, session_id=None, *, conn=None):
         files = _select_all(db, "SELECT f.*, s.turn_id, s.seat_id, s.ts, s.label, s.observed_turn "
                                 "FROM step_files f JOIN steps s ON s.session_id=f.session_id AND s.n=f.step_n "
                                 "WHERE s.session_id=? AND s.cause<>? ORDER BY s.n, f.id", session_id, STEP_INVENTORY)
+        declared = declared_by_turn(db, session_id)
     session = state["session"]
-    shown = rail_filter(hub_dir, session_id, session.get("roots") or [session.get("cwd")])
+    shown = rail_filter(hub_dir, session_id, session.get("roots") or [session.get("cwd")],
+                        [path for paths in declared.values() for path in paths])
     files = [file for file in files if shown(file["path"])]
+    rail = defaults["rail"]
     inflight = set(state["inflight_turns"])
     edges, nodes, artifacts, tasks = {}, [], {}, {}
     by_turn = {t["id"]: t for t in turns}
@@ -1471,6 +1517,16 @@ def topology(hub_dir=None, session_id=None, *, conn=None):
                 held = paused and recipient != HUMAN and (recipient, turn["reply_seq"]) not in consumed
                 edge("reply", sid, recipient, turn["reply_seq"], tid, turn["ended"], held=held)
 
+    def task_of(tid, sid=None, label=""):
+        turn = by_turn.get(tid, {})
+        return tasks.setdefault(tid, {
+            "turn": tid, "seat": sid or turn.get("seat"), "status": turn.get("status"),
+            "from": turn.get("trigger_from"), "trigger": turn.get("trigger"),
+            "started": turn.get("started"), "ended": turn.get("ended"),
+            "title": _task_title(turn, entries, rail["title_chars"]) if tid else rail["untracked_title"],
+            "label": label, "files": {}, "declared": declared.get(tid, []), "live": tid in inflight,
+            "last_step": -1, "last_ts": turn.get("ended") or turn.get("started")})
+
     for file in files:
         path, tid, sid = file["path"], file["turn_id"], file["seat_id"]
         observed = file["observed_turn"]
@@ -1480,17 +1536,13 @@ def topology(hub_dir=None, session_id=None, *, conn=None):
         if sid:
             owner = artifact["seats"].setdefault(sid, {"seat": sid, "steps": 0})
             owner.update(steps=owner["steps"] + 1, last_step=file["step_n"])
-        turn = by_turn.get(tid, {})
-        heading = entries.get(turn.get("trigger"), {}).get("text") or ""
-        if not tid:
-            heading = defaults.get("rail", {}).get("untracked_title", "")
-        task = tasks.setdefault(tid, {"turn": tid, "seat": sid, "status": turn.get("status"),
-                                      "from": turn.get("trigger_from"), "trigger": turn.get("trigger"),
-                                      "started": turn.get("started"), "ended": turn.get("ended"),
-                                      "title": " ".join(heading.split())[:defaults.get("rail", {}).get("title_chars", 80)],
-                                      "label": file["label"], "files": {}, "live": tid in inflight})
+        task = task_of(tid, sid, file["label"])
         task["files"][path] = file["step_n"]
         task.update(last_step=file["step_n"], last_ts=file["ts"])
+    for tid in declared:  # a turn that only pointed at things (made nothing new) still has something to show
+        task_of(tid)
+    for tid in inflight:  # work under way has a name before it has touched any file
+        task_of(tid)
 
     for item in artifacts.values():
         item["seats"] = list(item["seats"].values())
@@ -1499,5 +1551,19 @@ def topology(hub_dir=None, session_id=None, *, conn=None):
     return {"root": state["session"]["lead"], "auto": state["session"]["auto"], "seats": nodes,
             "edges": sorted(edges.values(), key=lambda e: (e["last_ts"] or "", e["kind"])),
             "artifacts": sorted(artifacts.values(), key=lambda a: (-a["last_step"], a["path"])),
-            "tasks": sorted(tasks.values(), key=lambda t: t["last_step"], reverse=True)}
+            "tasks": sorted(tasks.values(), key=lambda t: (t["last_ts"] or "", t["last_step"]), reverse=True)}
+
+
+def _task_title(turn, entries, limit):
+    """What to call a turn's work: the first line of the prose nearest to it, what it was asked, else what it
+    answered. A receipt is a form, not prose: its first completed item stands in only when there is nothing else."""
+    def prose(entry):
+        return None if (entry.get("data") or {}).get("receipt") else entry.get("text")
+
+    def first_done(entry):
+        return next(iter(((entry.get("data") or {}).get("receipt") or {}).get("completed") or []), None)
+
+    asked, answered = entries.get(turn.get("trigger")) or {}, entries.get(turn.get("reply_seq")) or {}
+    text = prose(asked) or prose(answered) or first_done(answered) or first_done(asked) or ""
+    return next((" ".join(line.split()) for line in text.splitlines() if line.strip()), "")[:limit]
 

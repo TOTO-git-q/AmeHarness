@@ -258,6 +258,22 @@ def _file_snapshot(path, keep=None):
     return after, digest.hexdigest(), data
 
 
+_UNSETTLED = -1  # recorded in place of a modification time too close to its scan to vouch for the file next time
+
+
+def _unchanged(path, row):
+    """The version the manifest holds, without reading the file, when its size and modification time are still
+    what that scan recorded. None: it has to be read."""
+    try:
+        info = os.stat(config.native_path(path))
+    except OSError:
+        return None
+    digest = row["hash_digest"] or row["sha"]
+    if not digest or not stat.S_ISREG(info.st_mode) or (info.st_size, info.st_mtime_ns) != (row["size"], row["mtime_ns"]):
+        return None
+    return info, digest, None
+
+
 def turn_file_evidence(path, cwd, scope, kind=None, *, digest=None):
     """Bind a successful file event to a stable version in its authorized scope."""
     if not path:
@@ -307,6 +323,15 @@ def _scan_paths(roots, patterns, hub_key):
             found[root_key] = str(root)
             continue
         for current, dirs, names in os.walk(native, onerror=failed):
+            # A plain file's real path is its folder's real path plus its name: resolve the folder once, and only
+            # the entries that are links one by one (resolving 14,000 files separately took seconds per scan).
+            real_current = _realpath(current)
+            try:
+                with os.scandir(current) as entries:
+                    links = {entry.name for entry in entries if entry.is_symlink()}
+            except OSError:
+                links = set(names)
+
             def descend(name):
                 if _ignored(name, True, patterns):
                     return False
@@ -321,7 +346,7 @@ def _scan_paths(roots, patterns, hub_key):
                 if name == ".git" or _ignored(name, False, patterns):
                     continue
                 path = Path(current) / name
-                resolved = _realpath(path)
+                resolved = _realpath(path) if name in links else os.path.join(real_current, name)
                 key = _lexical_key(resolved)
                 if _under_key(key, root_key) and (not skip_hub or not _under_key(key, hub_key)):
                     found.setdefault(key, resolved)
@@ -368,7 +393,8 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
         seat_id = turns[turn_id]
 
     cwd = session["cwd"] or os.curdir
-    cfg = session["probe_cfg"] if session["probe_cfg"] is not None else defaults.get("probe", {})
+    # the session's own probe settings lie over the kit's, so a setting added since the session was made applies
+    cfg = config.merge_defaults(defaults["probe"], session["probe_cfg"] or {})
     pattern = cfg.get("ignore") or ()
     max_bytes = int(cfg.get("max_file_bytes", 0) or 0)
     keep_bytes = int(cfg.get("inline_bytes", max_bytes) or 0)
@@ -393,13 +419,21 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
     blocked.update(private_blocked)
     root_keys = [*(ws_key(r) for r in roots), *private]
     versions, changes, scanned = {}, [], {}
+    evidence = evidence or {}
+    settle = cfg.get("stat_settle_sec")
+    settle_ns = None if settle is None else int(float(settle) * 1e9)
+    scan_ns = time.time_ns()
     for key, path in sorted(found.items()):
-        snapshot = _file_snapshot(path, keep_bytes)
-        if snapshot is None or ws_key(path) != key:
-            continue
+        previous = old.get(key)
+        # Unchanged by size and time: take the recorded version. A file a tool reported writing is always read.
+        snapshot = (_unchanged(path, previous)
+                    if settle_ns is not None and previous is not None and key not in evidence else None)
+        if snapshot is None:
+            snapshot = _file_snapshot(path, keep_bytes)
+            if snapshot is None or ws_key(path) != key:
+                continue
         info, digest, data = snapshot
         scanned[key] = digest
-        previous = old.get(key)
         changed = previous is None or digest != (previous["hash_digest"] or previous["sha"])
         stored = previous["sha"] if not changed else None
         if changed and data is not None:
@@ -407,7 +441,8 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
             if not config.native_path(blob).exists():
                 config.atomic_write(blob, data)
             stored = digest
-        current = (path, info.st_size, info.st_mtime_ns, stored, digest)
+        settled = settle_ns is None or scan_ns - info.st_mtime_ns > settle_ns
+        current = (path, info.st_size, info.st_mtime_ns if settled else _UNSETTLED, stored, digest)
         if previous is None or current != tuple(previous[k] for k in ("path", "size", "mtime_ns", "sha", "hash_digest")):
             versions[key] = current
         if changed:
@@ -427,7 +462,6 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
             if missing_file:
                 changes.append((key, row["path"], "D", 0, None, None))
 
-    evidence = evidence or {}
     if not versions and not changes and not force and not (turn_id and seat_id and evidence):
         return None
     listed_keys = [ws_key(p) for p in _absolute_paths(first_listing, cwd)]

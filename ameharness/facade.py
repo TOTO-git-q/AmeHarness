@@ -562,8 +562,11 @@ def patch_seat(sid, seat, body):
         ad = adapters.get_adapter(name, hub())
         fields = _seat_settings(_seat_fields(body), ad, config.load_defaults(hub()), sess)
         if name != old["harness"]:
+            # Changing vendor keeps what the seat is allowed to do when the new harness has that level too, and
+            # only otherwise falls back to the new harness's default: a read-only seat must not turn into a writer.
+            kept = old["access"] if old["access"] in (ad.get("access") or {}) else adapters.seat_access(ad)
             fields = {"model": None, "effort": None, "lease": None, "forked_from": None,
-                      **({"access": adapters.seat_access(ad)} if "access" not in fields else {}), **fields}
+                      **({"access": kept} if "access" not in fields else {}), **fields}
             if old.get("lease"):
                 fields["past_leases"] = [*(old.get("past_leases") or []),
                                          {**old["lease"], "reason": "harness changed", "ended": now_iso()}]

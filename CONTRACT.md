@@ -122,6 +122,7 @@
 - adapters: agy.model_discovery
 - adapters: agy.new
 - adapters: agy.parser
+- adapters: agy.quota_windows
 - adapters: agy.resume
 - adapters: agy.resume_handle_check
 - adapters: agy.seat_presets
@@ -196,6 +197,7 @@
 - adapters: claude.model_discovery
 - adapters: claude.new
 - adapters: claude.parser
+- adapters: claude.result_cost_cumulative
 - adapters: claude.resume
 - adapters: claude.resume_fail
 - adapters: claude.resume_partial
@@ -392,6 +394,8 @@
 - defaults: markers.pin.to
 - defaults: markers.propose
 - defaults: markers.propose.propose
+- defaults: markers.show
+- defaults: markers.show.ref
 - defaults: markers.worklog
 - defaults: markers.worklog.kind
 - defaults: meta_seats
@@ -403,11 +407,14 @@
 - defaults: meta_seats.curator.cooldown_sec
 - defaults: meta_seats.curator.max_per_day
 - defaults: meta_seats.curator.max_quota_ratio
+- defaults: picker
+- defaults: picker.channels
 - defaults: probe
 - defaults: probe.ignore
 - defaults: probe.inline_budget_bytes
 - defaults: probe.inline_bytes
 - defaults: probe.max_file_bytes
+- defaults: probe.stat_settle_sec
 - defaults: prompt
 - defaults: prompt.excerpt_chars
 - defaults: prompt.formats
@@ -442,6 +449,7 @@
 - defaults: receipt.limits
 - defaults: receipt.limits.blocker_chars
 - defaults: receipt.limits.cmd_chars
+- defaults: receipt.limits.decision_chars
 - defaults: receipt.limits.item_chars
 - defaults: receipt.limits.items
 - defaults: receipt.limits.metric_chars
@@ -521,6 +529,8 @@
 - defaults: turn.probe_debounce_sec
 - defaults: turn.step_label_chars
 - defaults: turn.timeout_sec
+- defaults: turn.words
+- defaults: turn.words.look_only
 - defaults: wake
 - defaults: wake.max_pending
 - defaults: wake.min_sec

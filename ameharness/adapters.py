@@ -429,8 +429,14 @@ def adapters_public(refresh: bool = False, *, hub_dir=None, non_blocking: bool =
     fields = ('vendor', 'label', 'parser', 'handle', 'models', 'model_catalog', 'efforts',
               'ctx_window', 'default_access', 'access_meta', 'dispatch', 'seat_presets', 'capabilities')
     out = {}
+    channels = dflt('picker', 'channels', [], hub_dir=hub_dir)
     for k, v in load_adapters(hub_dir).items():
         entry = {**{f: v.get(f) for f in fields if v.get(f) is not None}, 'access': sorted((v.get('access') or {}))}
+        # which row of the picker it sits under (kit: picker.channels), decided by what the harness is
+        is_a = {'browser': bool((v.get('capabilities') or {}).get('browser')), 'api': isinstance(v.get('api_provider'), dict)}
+        channel = next((c for c in channels if is_a.get(c.get('when'))), None) or next((c for c in channels if not c.get('when')), None)
+        if channel:
+            entry['channel'] = {key: channel[key] for key in ('id', 'label', 'group', 'hidden') if key in channel}
         if 'cache_ttl_sec' in v:
             entry['cache_ttl_sec'] = v['cache_ttl_sec']
         # whether this machine has the CLI at all (the picker greys out the missing ones); its path stays private
@@ -1444,6 +1450,19 @@ def _quota_expired(pool, now_ts: float) -> bool:
         return False
 
 
+def governing(pools, definitions):
+    """Of some quota windows, the ones that speak for their harness's own models. A harness whose account reports
+    several windows names them (adapter: quota_windows, window-name prefixes): agy also reports the allowance for
+    other vendors' models, which says nothing about a Gemini seat. Empty when none is named or matches, and the
+    caller then goes by all of them."""
+    def named(pool):
+        name = (pool.get("window_name") or "").casefold()
+        prefixes = definitions.get(pool.get("harness"), {}).get("quota_windows") or ()
+        return any(name.startswith(str(prefix).casefold()) for prefix in prefixes)
+
+    return [pool for pool in pools if named(pool)]
+
+
 def quota_snapshot(root, *, refresh=False, conn=None) -> list[dict]:
     """Return all supported vendors, with each channel's individual observations."""
     definitions = load_adapters(root)
@@ -1457,18 +1476,15 @@ def quota_snapshot(root, *, refresh=False, conn=None) -> list[dict]:
         pool = {**row, "vendor": vendor, "status_state": state,
                 "used_ratio": ratio if state != "unknown" else None,
                 "observed_at": row["updated_at"]}
+        # for the workbench: whether this window has run out, and whether it is one its harness goes by
+        pool.update(expired=_quota_expired(pool, time.time()), governs=bool(governing([pool], definitions)))
         if vendor in vendors:
             vendors[vendor].append(pool)
     now_ts = time.time()
     snapshot = []
     for vendor, pools in vendors.items():
         active = [p for p in pools if not _quota_expired(p, now_ts)]
-        pool_set = active
-        if vendor == "google":
-            gemini = [p for p in active if (p.get("window_name") or "").casefold().startswith("gemini models ")
-                      and p["status_state"] != "unknown"]
-            if gemini:
-                pool_set = gemini
+        pool_set = [p for p in governing(active, definitions) if p["status_state"] != "unknown"] or active
         selected = max(pool_set, key=lambda row: (row["status_state"] != "unknown", row["used_ratio"] or 0,
                                                   row["observed_at"] or ""), default={})
         latest = max(pools, key=lambda row: row["observed_at"] or "", default={}) if pools else {}
