@@ -572,6 +572,7 @@ def rect(b, page, code):
 def wait_ready(b, page, conversation=None):
     timeout = float(CFG.get('ready_timeout_sec', 45))
     verified = False
+    seen = {}  # the last page state that could be read: what the failure message reports
     for _ in range(2):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -581,6 +582,7 @@ def wait_ready(b, page, conversation=None):
             except RuntimeError:
                 s = {}
             if s:
+                seen = s
                 actual = check_tab(s, conversation, readiness=True, allow_new=False)
                 verified |= bool(conversation and actual == conversation)
                 if s.get('editor') and (not conversation or actual == conversation):
@@ -590,7 +592,14 @@ def wait_ready(b, page, conversation=None):
             time.sleep(1)
         if not verified:
             break
-    raise InputNotReady('Gemini 网页输入框暂未就绪（超时）')
+    # say what was on the page, not only that time ran out: the person has to know what to go and look at
+    if not seen:
+        found = '一直读不到页面（浏览器没有回应，看看它是不是卡住或被关了）'
+    elif not seen.get('loaded'):
+        found = f'页面 {seen.get("url") or "（空白页）"} 一直没加载完（多半是网络）'
+    else:
+        found = f'页面 {seen.get("url") or "（空白页）"} 加载完了，但上面没有输入框（可能弹了窗口挡着，或页面改版了）'
+    raise InputNotReady(f'Gemini 网页等了 {timeout:.0f} 秒输入框还没准备好：{found}')
 
 
 def choose(b, page, word, verify=True):

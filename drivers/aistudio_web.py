@@ -181,6 +181,7 @@ def _raise_if_human_needed(info: dict, cfg: dict) -> None:
 def wait_ready(browser, page, cfg: dict, *, resuming_drive_id: str | None = None) -> dict:
     deadline = time.monotonic() + float(cfg.get("ready_timeout_sec") or 120)
     poll = float(cfg.get("poll_sec") or 0.8)
+    info = {}
     while time.monotonic() < deadline:
         browser.pump(page)
         info = inspect_page(browser, page, cfg)
@@ -192,7 +193,14 @@ def wait_ready(browser, page, cfg: dict, *, resuming_drive_id: str | None = None
         if info.get("has_editor"):
             return info
         time.sleep(poll)
-    raise InputNotReady("AI Studio 网页输入框暂未就绪（超时），请检查右侧浏览器页面状态")
+    # say what was on the page, not only that time ran out: the person has to know what to go and look at
+    if not info:
+        found = "一直读不到页面（浏览器没有回应，看看它是不是卡住或被关了）"
+    elif info.get("limit"):
+        found = f"页面提示额度用完了：{info['limit']}"
+    else:
+        found = f"页面 {info.get('url') or '（空白页）'} 上没有输入框（可能还没加载完、弹了窗口挡着，或页面改版了）"
+    raise InputNotReady(f"AI Studio 网页输入框没有准备好：{found}。可以打开右侧浏览器看一眼")
 
 
 def send_prompt(browser, page, cfg: dict, text: str, before_click=None) -> None:
