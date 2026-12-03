@@ -20,6 +20,11 @@ class BoardError(Exception):
         self.extra = extra
 
 
+# The signal of a turn that failed because the hub itself could not be reached in time: not the seat's doing and
+# not its model's. The turn is given once more, and no rule counts it against a vendor.
+HUB_RETRY = "hub_retry"
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 

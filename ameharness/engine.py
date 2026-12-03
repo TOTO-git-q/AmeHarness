@@ -16,7 +16,7 @@ import time
 from uuid import uuid4
 
 from . import adapters, config, store, workspace
-from .contracts import BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, now_iso
+from .contracts import BoardError, HUB_RETRY, HUMAN, INFLIGHT, INFLIGHT_SQL, now_iso
 
 
 _SYSTEM = "harness-engine"
@@ -1148,7 +1148,8 @@ def collect(hub_dir, session_id, now=None, *, cfg=None):
         turns = store._select_all(db, "SELECT * FROM turns WHERE session_id=? ORDER BY turn_num", session_id)
         entries = list(_ordinary_entries(store.get_log(hub_dir, session_id, conn=db), seats, turns))
         meta_ids = {seat["id"] for seat in seats if _is_meta(seat)}
-        turns = [turn for turn in turns if turn["seat_id"] not in meta_ids and not turn.get("no_trigger_meta")]
+        turns = [turn for turn in turns if turn["seat_id"] not in meta_ids and not turn.get("no_trigger_meta")
+                 and HUB_RETRY not in (turn.get("signals") or [])]
         latest_live = dict(db.execute("SELECT turn_id, MAX(ts) FROM turn_live_events WHERE session_id=? GROUP BY turn_id",
                                       (session_id,)).fetchall())
         pools = adapters.get_quotas(hub_dir, conn=db)

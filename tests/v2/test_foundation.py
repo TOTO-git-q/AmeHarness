@@ -68,7 +68,7 @@ def test_schema_and_runtime_pragmas(tmp_path):
     with closing(store.connect(tmp_path)) as conn:
         assert conn.isolation_level is None
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 2000
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == config.dflt("server", "hub_wait_sec") * 1000
         assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].upper() == store.journal_mode_for_runtime()
         assert {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' "
@@ -837,7 +837,7 @@ def test_unimported_session_is_preserved(foundation, name):
 
 def test_begin_contention_has_one_retry_deadline(foundation, monkeypatch):
     hub, _, sid = foundation
-    monkeypatch.setattr(store, "_BUSY_DEADLINE_SEC", .25)
+    monkeypatch.setattr(store, "_hub_wait", lambda root: .25)
     with store.write_transaction(hub):
         start = time.monotonic()
         with pytest.raises(contracts.BoardError) as error:

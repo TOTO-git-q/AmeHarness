@@ -16,7 +16,8 @@ from uuid import uuid4
 
 import pytest
 
-from ameharness import browser, config, engine, inbox, markers, mcp_bridge, prompt, receipt, runner, store, workspace
+from ameharness import (browser, config, contracts, engine, inbox, markers, mcp_bridge, prompt, receipt, runner, store,
+                        workspace)
 
 
 @pytest.fixture
@@ -501,6 +502,45 @@ def test_a_seat_the_person_waits_on_answers_read_only_while_the_workspace_is_hel
     events = [event["ev"] for event in _live(board, turn["id"])]
     assert events.index("waiting_workspace") < events.index("look_only") < events.index("start")
     assert "worker" in (_td(board, turn["id"]) / "prompt.md").read_text(encoding="utf-8").splitlines()[-1]
+
+
+def test_a_turn_the_hub_itself_cut_short_is_given_once_more(board, monkeypatch):
+    hub, _, sid = board
+    attempt, started = runner._run_attempt, []
+
+    def busy_once(*args, **kwargs):
+        monkeypatch.setattr(runner, "_run_attempt", attempt)
+        raise contracts.BoardError("hub database is busy", 503, retryable=True)
+
+    monkeypatch.setattr(runner, "_run_attempt", busy_once)
+    monkeypatch.setattr(runner, "spawn_runner", lambda root, session, turn: started.append(turn))
+    first = _finish(board, _admit(board, text=_directive(reply="built")))
+    assert first["status"] == "failed" and contracts.HUB_RETRY in first["signals"]
+    assert len(started) == 1 and _row(board, started[0])["retry_of"] == first["id"]  # nobody had to ask for it
+    again = runner.execute_turn(hub, sid, started[0])
+    assert again["status"] == "done" and len(started) == 1
+    # the harness's own failure is not held against the seat's vendor
+    assert engine.collect(hub, sid)["consecutive_failures"] == 0
+
+
+def test_what_the_person_sent_does_not_wait_on_an_idle_seat(board, monkeypatch):
+    hub, _, sid = board
+    started = []
+    monkeypatch.setattr(runner, "spawn_runner", lambda root, session, turn: started.append(turn) or turn)
+    first = _admit(board, text=_directive(reply="one"))
+    _admit(board, from_seat="worker", text="worker's report")
+    _admit(board, text="and then this")
+    promote = runner._promote
+    monkeypatch.setattr(runner, "_promote", lambda *args, **kwargs: None)  # the seat is left idle with its queue
+    _finish(board, first)
+    monkeypatch.setattr(runner, "_promote", promote)
+    assert not started and len(store.get_queue(hub, sid, "lead")) == 2
+    recovered = runner.recover(hub, sid)  # the sweep the server runs every few seconds
+    assert len(started) == 1 and started[0] in recovered
+    assert _row(board, started[0])["trigger_from"] == store.HUMAN
+    assert [item["from_seat"] for item in store.get_queue(hub, sid, "lead")] == ["worker"]
+    runner.recover(hub, sid)
+    assert len(_db_rows(board, "SELECT id FROM turns")) == 2  # the next sweep does not take the message again
 
 
 def test_stop_all_cancels_queue_and_marks_seats(board):

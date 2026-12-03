@@ -19,7 +19,7 @@ import time
 from uuid import uuid4
 
 from . import adapters, browser, config, engine, inbox, markers, mcp_bridge, prompt, receipt, store, workspace, worktrees
-from .contracts import (BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, STEP_OUTSIDE, STEP_TURN, coalescible_prefix,
+from .contracts import (BoardError, HUB_RETRY, HUMAN, INFLIGHT, INFLIGHT_SQL, STEP_OUTSIDE, STEP_TURN, coalescible_prefix,
                         now_iso)
 
 SETTLE_STEPS = ("reply", "markers", "acts", "requeue", "turn_end", "relay", "next")
@@ -1013,6 +1013,8 @@ def execute_turn(hub_dir, session_id, turn_id, *, synchronous=True):
             result = _outcome("failed", details)
         else:
             result.update(status="failed", error=details)
+        if isinstance(error, BoardError) and error.extra.get("retryable"):
+            result["signals"].append(HUB_RETRY)
     settled = settle(root, sid, tid, result, roots=scope)
     if deadlock is not None:
         raise deadlock
@@ -1090,6 +1092,8 @@ def _freeze(root, sid, tid, outcome, roots):
     nudge = None
     if status == "failed" and "denied" in signals and not turn["retry_of"]:
         nudge = (adapters.load_adapters(root).get(turn["harness"]) or {}).get("denied_retry")
+    elif status == "failed" and HUB_RETRY in signals and not turn["retry_of"]:
+        nudge = config.dflt("turn", hub_dir=root)["words"]["hub_retry"]
     relay = [dest for dest in to if dest != turn["seat_id"] and dest in seats
              and not (seats[dest].get("auto_policy") or {}).get("no_relay")]
     if (not relay or nudge or outcome.get("orphan") or status not in ("done", "failed", "timeout")
@@ -1575,6 +1579,19 @@ def _promote_concurrency(root, sid, db):
     return promoted
 
 
+def _promote_person(root, sid, db):
+    """Start a turn on every idle seat whose queue opens with what the person sent. Their own words never wait for
+    someone to press "carry on"; what other seats queued behind a stop still does."""
+    if _session(db, sid)["status"] != "active":
+        return []
+    rows = db.execute(
+        "SELECT DISTINCT q.seat_id FROM turn_queue q JOIN seats s ON s.session_id=q.session_id AND s.id=q.seat_id "
+        "WHERE q.session_id=? AND q.from_seat=? AND q.blocked_reason IS NULL AND s.running_turn IS NULL ORDER BY q.id",
+        (sid, HUMAN),
+    ).fetchall()
+    return [tid for (seat,) in rows if (tid := _promote(root, sid, seat, db, only_from=HUMAN))]
+
+
 def _next_step(root, sid, turn, plan, db):
     tid, seat_id, status = turn["id"], turn["seat_id"], turn["status"]
     released = db.execute("UPDATE seats SET running_turn=NULL WHERE session_id=? AND id=? AND running_turn=?",
@@ -1857,8 +1874,8 @@ def recover(hub_dir, session_id):
             continue
         recovered.append(tid)
     with store.write_transaction(root) as db:
-        concurrency_turns = _promote_concurrency(root, sid, db)
-    for target in concurrency_turns:
+        waiting_turns = [*_promote_concurrency(root, sid, db), *_promote_person(root, sid, db)]
+    for target in waiting_turns:
         if spawn_runner(root, sid, target) is not None:
             recovered.append(target)
     return recovered

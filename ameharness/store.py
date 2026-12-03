@@ -18,7 +18,7 @@ from .contracts import (BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, PROPOSE_OPS, 
 from .rail import declared_by_turn, rail_filter
 
 DB_NAME = "harness.db"
-_BUSY_DEADLINE_SEC = 2.0
+_HUB_WAITS = {}
 log = logging.getLogger(__name__)
 
 _SCHEMA_V1 = """
@@ -592,6 +592,14 @@ def db_runtime_info() -> dict:
             "synchronous": "FULL", "wal_bug_mitigated": mode == "DELETE"}
 
 
+def _hub_wait(root):
+    """Seconds a read or a write waits for the hub before giving up (kit server.hub_wait_sec), read once per
+    process. With the DELETE journal a reader keeps writers out, and a turn that gives up on its write is lost."""
+    if root not in _HUB_WAITS:
+        _HUB_WAITS[root] = float(config.dflt("server", "hub_wait_sec", hub_dir=root))
+    return _HUB_WAITS[root]
+
+
 def _busy(error):
     code = getattr(error, "sqlite_errorcode", 0) & 255
     return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or (
@@ -701,8 +709,10 @@ def _initialize(conn, path, deadline):
 
 
 def connect(hub_dir=None) -> sqlite3.Connection:
-    db = _connect(config.hub(hub_dir), time.monotonic() + _BUSY_DEADLINE_SEC)
-    db.execute(f"PRAGMA busy_timeout={int(_BUSY_DEADLINE_SEC * 1000)}")
+    root = config.hub(hub_dir)
+    wait = _hub_wait(root)
+    db = _connect(root, time.monotonic() + wait)
+    db.execute(f"PRAGMA busy_timeout={int(wait * 1000)}")
     return db
 
 
@@ -742,12 +752,13 @@ def write_transaction(hub_dir=None, *, conn=None):
         return
     root = config.hub(hub_dir)
     path = root / DB_NAME
-    deadline = time.monotonic() + _BUSY_DEADLINE_SEC
+    wait = _hub_wait(root)
+    deadline = time.monotonic() + wait
     with closing(_connect(root, deadline)) as db:
         _retry_busy(lambda: db.execute("BEGIN IMMEDIATE"), path, deadline)
         try:
             yield db
-            _retry_busy(db.commit, path, time.monotonic() + _BUSY_DEADLINE_SEC)
+            _retry_busy(db.commit, path, time.monotonic() + wait)
         except BaseException:
             db.rollback()
             raise
@@ -1367,21 +1378,27 @@ def _log_tail(file):
 def _project(hub_dir, sid):
     directory = config.session_dir(hub_dir, sid)
     defaults = config.load_defaults(hub_dir)
-    with _projection_lock(directory / ".projection.lock"), _read_snapshot(hub_dir) as db:
-        _refuse_unimported_session(hub_dir, sid, db)
-        state = _state(db, sid, defaults)
+    with _projection_lock(directory / ".projection.lock"):
         log_path = config.native_path(directory / "log.jsonl")
-        with log_path.open("a+b") as file:
-            line, offset = _log_tail(file)
-            try:
-                last = json.loads(line)["seq"] if line else 0
-            except (ValueError, TypeError, KeyError):
-                last, offset = 0, 0
-            if not isinstance(last, int) or last < 0:
-                last, offset = 0, 0
+        try:
+            with log_path.open("rb") as file:
+                line, offset = _log_tail(file)
+        except FileNotFoundError:
+            line, offset = b"", 0
+        try:
+            last = json.loads(line)["seq"] if line else 0
+        except (ValueError, TypeError, KeyError):
+            last, offset = 0, 0
+        if not isinstance(last, int) or last < 0:
+            last, offset = 0, 0
+        # the database is held for these reads only: files written under a snapshot kept every writer out
+        with _read_snapshot(hub_dir) as db:
+            _refuse_unimported_session(hub_dir, sid, db)
+            state = _state(db, sid, defaults)
             if last > state["seq"]:
                 last, offset = 0, 0
             entries = _select_all(db, "SELECT * FROM entries WHERE session_id=? AND seq>? ORDER BY seq", sid, last)
+        with log_path.open("a+b") as file:
             if file.seek(0, os.SEEK_END) != offset:
                 file.truncate(offset)
             for row in entries:
