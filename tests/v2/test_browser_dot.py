@@ -833,7 +833,7 @@ def test_gemini_send_intent_is_durable_before_click_and_deduplicated(tabs, monke
     monkeypatch.setattr(browser, "_CDP", VerifyCDP)
     monkeypatch.setattr(gemini_web.Browser, "_call", mcp_call)
     monkeypatch.setattr(gemini_web, "emit", events.append)
-    monkeypatch.setattr(sys, "argv", ["gemini_web.py", "--no-tools", "--conversation", "abcdef01"])
+    monkeypatch.setattr(sys, "argv", ["gemini_web.py", "--conversation", "abcdef01"])
     if crash:
         with pytest.raises(SystemExit) as exc:
             run_driver()
@@ -905,7 +905,7 @@ def test_gemini_readiness_reports_the_first_blocked_or_diverted_page(
     monkeypatch.setattr(gemini_web.Browser, '_call', mcp_call)
     monkeypatch.setattr(sys, 'stdin', io.TextIOWrapper(io.BytesIO(b'prompt')))
     args = ['--conversation', conversation] if conversation else []
-    monkeypatch.setattr(sys, 'argv', ['gemini_web.py', '--no-tools', *args])
+    monkeypatch.setattr(sys, 'argv', ['gemini_web.py', *args])
     with pytest.raises(SystemExit) as exc:
         gemini_web.main()
     assert exc.value.code == exit_code

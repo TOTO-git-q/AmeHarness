@@ -690,7 +690,7 @@ def _under(path, root):
         return False
 
 
-def collect_files(prompt, explicit, roots, cfg=CFG):
+def collect_files(prompt, explicit, roots, cfg=CFG, *, cwd=None):
     """(files to upload, [(name, why not)]). Only files the message names, inside the seat's folders, never a data
     table, within the size and count limits (drivers/gemini_web.json `attach`)."""
     att = cfg.get('attach') or {}
@@ -701,7 +701,7 @@ def collect_files(prompt, explicit, roots, cfg=CFG):
         cands += [(p, False) for p in mentions(prompt)]
     seen, files, skipped, total = set(), [], [], 0
     for raw, named in cands:
-        p = os.path.realpath(raw if os.path.isabs(raw) else os.path.join(os.getcwd(), raw))
+        p = os.path.realpath(raw if os.path.isabs(raw) else os.path.join(cwd or os.getcwd(), raw))
         key = os.path.normcase(p)
         if key in seen or not os.path.isfile(p):
             if named and key not in seen:
@@ -1132,8 +1132,7 @@ def main():
                     help='Chat or Task for a new conversation (default: data)')
     ap.add_argument('--file', action='append', default=[], help='a file to attach (repeatable)')
     ap.add_argument('--root', action='append', default=[], help='a folder files may come from, besides the cwd')
-    ap.add_argument('--tools', dest='tools', action='store_true', default=None, help='read-only local tools (default: data)')
-    ap.add_argument('--no-tools', dest='tools', action='store_false')
+    ap.add_argument('--tools', action='store_true', help='read-only local tools')
     ap.add_argument('--bundle', action='store_true',
                     help="send the workspace as a zip for the web app's cloud machine (tests, scripts; data tables never)")
     ap.add_argument('--expect-workspace', help='require this checkout directory name before uploading a bundle')
@@ -1249,8 +1248,7 @@ def main():
             return reply
 
         cfg_tools = CFG.get('tools') or {}
-        use_tools = cfg_tools.get('enabled', True) if a.tools is None else a.tools
-        if use_tools:
+        if a.tools:
             proxy = ToolProxy([os.getcwd(), *a.root], deny_ext=(CFG.get('attach') or {}).get('deny_ext'),
                               limits=cfg_tools.get('limits'))
             text = run_loop(ask, primer(proxy, cfg_tools) + prompt, proxy, on_round=lambda n, req: tool_round(n, req, cfg_tools))

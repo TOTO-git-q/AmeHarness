@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Google AI Studio Web Playground driver for AmeHarness (`aistudio-web`).
 
-Drives `https://aistudio.google.com/prompts/new_chat` through the Hub's managed
-Chrome/Edge CDP browser, streams thinking/answer deltas in `agy-stream` JSONL,
-supports Drive prompt (`/prompts/<id>`) or live tab (`tab:<target_id>`) resume,
-and runs full local tools (`drivers/web_tools.py` + `LocalToolset`) respecting
-the seat's access level (`read`/`coord`/`write`/`full`).
+Uses the Hub's browser to submit questions and read AI Studio's network responses.
+Reports answers and thoughts in `agy-stream` JSONL.
 """
 
 from __future__ import annotations
 
 import argparse
-from contextlib import suppress
+import base64
+from collections import deque
+from contextlib import closing, contextmanager, suppress
+import errno
 import json
 import os
 from pathlib import Path
@@ -26,12 +26,14 @@ for _p in (str(_HERE), str(_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from ameharness import browser as hub_browser  # noqa: E402
-from ameharness.browser import BrowserPaused  # noqa: E402
+from ameharness import browser as hub_browser, config, store  # noqa: E402
+from ameharness.browser import BrowserPaused, automation_guard  # noqa: E402
 from ameharness.contracts import BoardError  # noqa: E402
-from gemini_web import CDPBrowser, HubSubmission, InputNotReady, NeedsPerson, Unavailable  # noqa: E402
-from llm_api import LocalToolset  # noqa: E402
-from web_tools import run_web_tool_loop  # noqa: E402
+from gemini_web import CFG as GEMINI_CFG  # noqa: E402
+from gemini_web import (  # noqa: E402
+    CDPBrowser, HubSubmission, InputNotReady, NeedsPerson, Unavailable, collect_files, primer, tool_round,
+)
+from tool_proxy import ToolProxy, run_loop  # noqa: E402
 
 
 def _reconfigure_stdio() -> None:
@@ -45,7 +47,7 @@ def load_cfg() -> dict:
     return json.loads(Path(__file__).with_name("aistudio_web.json").read_text(encoding="utf-8"))
 
 
-def emit(obj: dict) -> None:
+def emit(obj: dict | list) -> None:
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
@@ -56,32 +58,24 @@ def fail(message: str, code: int = 1) -> None:
 
 
 def extract_conversation_id(url: str, cfg: dict) -> str | None:
-    rx = re.compile(str(cfg.get("conversation_rx") or r"/prompts/(?!new_chat\b)([A-Za-z0-9_-]{8,})"))
-    m = rx.search(str(url or ""))
+    m = re.search(cfg["conversation_rx"], str(url or ""))
     return m.group(1) if m else None
 
 
 def build_start_url(cfg: dict, model: str = "") -> str:
-    base = str(cfg.get("url") or "https://aistudio.google.com/prompts/new_chat")
+    base = cfg["url"]
     model = (model or "").strip()
     if model and model != "auto":
         sep = "&" if "?" in base else "?"
-        return f"{base}{sep}model={urllib.parse.quote(model)}"
+        return f"{base}{sep}model={urllib.parse.quote(model, safe='')}"
     return base
 
 
 def inspect_page(browser, page, cfg: dict) -> dict:
-    payload = json.dumps({
-        "editor_selectors": cfg.get("editor_selectors") or [],
-        "run_selectors": cfg.get("run_button_selectors") or [],
-        "stop_selectors": cfg.get("stop_button_selectors") or [],
-        "turn_selectors": cfg.get("model_turn_selectors") or [],
-        "thought_selectors": cfg.get("thought_selectors") or [],
-        "signin_hosts": cfg.get("signin_hosts") or [],
-        "signin_selectors": cfg.get("signin_selectors") or [],
-        "blocked": cfg.get("blocked") or [],
-        "limit": cfg.get("limit") or [],
-    }, ensure_ascii=False)
+    payload = json.dumps({key: cfg[key] for key in (
+        "editor_selectors", "signin_hosts", "signin_selectors", "signin_control_selector",
+        "signin_words", "blocked", "limit", "status_text_limit", "not_found_rx", "paid_key_selector",
+    )}, ensure_ascii=False)
     js = f"""
 const cfg = {payload};
 const url = String(location.href || '');
@@ -111,48 +105,17 @@ if (!signIn) {{
   }}
 }}
 if (!signIn) {{
-  for (const btn of document.querySelectorAll('a, button')) {{
+  for (const btn of document.querySelectorAll(cfg.signin_control_selector)) {{
     if (!vis(btn)) continue;
     const t = (btn.innerText || btn.getAttribute('aria-label') || '').trim().toLowerCase();
-    if (t === 'sign in' || t === '登录' || t === 'sign in to google') {{ signIn = true; break; }}
+    if (cfg.signin_words.includes(t)) {{ signIn = true; break; }}
   }}
 }}
-const bodyText = String(document.body?.innerText || '').slice(0, 12000).toLowerCase();
+const bodyText = String(document.body?.innerText || '').slice(0, cfg.status_text_limit).toLowerCase();
 const blockedHit = cfg.blocked.find((w) => bodyText.includes(String(w).toLowerCase())) || '';
 const limitHit = cfg.limit.find((w) => bodyText.includes(String(w).toLowerCase())) || '';
 const editorEl = firstMatch(cfg.editor_selectors);
-const stopEl = firstMatch(cfg.stop_selectors);
-let turns = [];
-for (const s of cfg.turn_selectors) {{
-  try {{
-    const found = [...document.querySelectorAll(s)];
-    if (found.length) {{ turns = found; break; }}
-  }} catch {{}}
-}}
-let latestThought = '';
-let latestAnswer = '';
-if (turns.length) {{
-  const last = turns[turns.length - 1];
-  const thList = [];
-  for (const ts of cfg.thought_selectors) {{
-    try {{
-      for (const node of last.querySelectorAll(ts)) {{
-        const tx = (node.innerText || node.textContent || '').trim();
-        if (tx) thList.push(tx);
-      }}
-    }} catch {{}}
-  }}
-  latestThought = thList.join('\\n');
-  const clone = last.cloneNode(true);
-  for (const ts of cfg.thought_selectors) {{
-    try {{ for (const n of clone.querySelectorAll(ts)) n.remove(); }} catch {{}}
-  }}
-  latestAnswer = String(clone.innerText ?? clone.textContent ?? '').trim();
-}}
-const notFound = !!(
-  url.includes('404') ||
-  /prompt not found|unable to load prompt|无法加载此提示|找不到提示/i.test(bodyText)
-);
+const notFound = url.includes('404') || new RegExp(cfg.not_found_rx, 'i').test(bodyText);
 return {{
   url,
   host,
@@ -161,249 +124,459 @@ return {{
   limit: limitHit,
   not_found: notFound,
   has_editor: !!editorEl,
-  is_running: !!stopEl,
-  model_turns: turns.length,
-  latest_thought: latestThought,
-  latest_answer: latestAnswer,
+  paid_key: !!document.querySelector(cfg.paid_key_selector),
 }};
 """
-    val = browser.js(page, js, timeout_ms=20000)
+    val = browser.js(page, js, timeout_ms=int(cfg["cdp_timeout_sec"] * 1000))
     return val if isinstance(val, dict) else {}
 
 
 def _raise_if_human_needed(info: dict, cfg: dict) -> None:
     if info.get("needs_login"):
-        raise NeedsPerson("检测到 Google AI Studio 需要登录账号，请打开右侧浏览器点击「弹窗登录」完成登录后重试")
+        raise NeedsPerson(cfg["words"]["signin"])
     if info.get("blocked"):
-        raise NeedsPerson(f"Google AI Studio 触发安全验证（{info['blocked']}），请打开右侧浏览器人工确认后重试")
+        raise NeedsPerson(cfg["words"]["blocked"].format(blocked=info["blocked"]))
 
 
 def wait_ready(browser, page, cfg: dict, *, resuming_drive_id: str | None = None) -> dict:
-    deadline = time.monotonic() + float(cfg.get("ready_timeout_sec") or 120)
-    poll = float(cfg.get("poll_sec") or 0.8)
+    deadline = time.monotonic() + cfg["ready_timeout_sec"]
+    poll = cfg["poll_sec"]
     info = {}
     while time.monotonic() < deadline:
-        browser.pump(page)
-        info = inspect_page(browser, page, cfg)
+        # Navigating can replace the JavaScript execution context before it is ready.
+        try:
+            info = inspect_page(browser, page, cfg)
+        except RuntimeError:
+            time.sleep(poll)
+            continue
         _raise_if_human_needed(info, cfg)
         if info.get("not_found") and resuming_drive_id:
             raise BoardError(f"conversation not found: {resuming_drive_id}")
-        if resuming_drive_id and str(info.get("url") or "").rstrip("/").endswith("/prompts/new_chat"):
+        if resuming_drive_id and urllib.parse.urlsplit(info.get("url") or "").path == urllib.parse.urlsplit(cfg["url"]).path:
             raise BoardError(f"conversation not found: {resuming_drive_id}")
         if info.get("has_editor"):
             return info
         time.sleep(poll)
     # say what was on the page, not only that time ran out: the person has to know what to go and look at
+    words = cfg["words"]
     if not info:
-        found = "一直读不到页面（浏览器没有回应，看看它是不是卡住或被关了）"
+        found = words["no_page"]
     elif info.get("limit"):
-        found = f"页面提示额度用完了：{info['limit']}"
+        found = words["page_limit"].format(limit=info["limit"])
     else:
-        found = f"页面 {info.get('url') or '（空白页）'} 上没有输入框（可能还没加载完、弹了窗口挡着，或页面改版了）"
-    raise InputNotReady(f"AI Studio 网页输入框没有准备好：{found}。可以打开右侧浏览器看一眼")
+        found = words["no_editor"].format(url=info.get("url") or words["blank_page"])
+    raise InputNotReady(words["not_ready"].format(found=found))
 
 
-def send_prompt(browser, page, cfg: dict, text: str, before_click=None) -> None:
-    if before_click:
-        before_click()
-    sels = json.dumps({
-        "editor_selectors": cfg.get("editor_selectors") or [],
-        "run_selectors": cfg.get("run_button_selectors") or [],
-        "text": text,
-    }, ensure_ascii=False)
-    js = f"""
-const args = {sels};
-const vis = (el) => {{
-  if (!el) return false;
-  const r = el.getBoundingClientRect();
-  const s = getComputedStyle(el);
-  return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
-}};
-let ed = null;
-for (const s of args.editor_selectors) {{
-  try {{
-    for (const el of document.querySelectorAll(s)) if (vis(el)) {{ ed = el; break; }}
-  }} catch {{}}
-  if (ed) break;
-}}
-if (!ed) return {{ ok: false, reason: 'no_editor' }};
-ed.focus();
-if (ed.tagName === 'TEXTAREA' || ed.tagName === 'INPUT') {{
-  const proto = ed.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-  if (setter) setter.call(ed, args.text);
-  else ed.value = args.text;
-  ed.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: args.text }}));
-  ed.dispatchEvent(new Event('change', {{ bubbles: true }}));
-}} else {{
-  ed.textContent = '';
-  document.execCommand('insertText', false, args.text);
-  ed.dispatchEvent(new InputEvent('input', {{ bubbles: true }}));
-}}
-let clicked = false;
-for (const s of args.run_selectors) {{
-  try {{
-    for (const btn of document.querySelectorAll(s)) {{
-      if (vis(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {{
-        btn.click();
-        clicked = true;
-        break;
-      }}
-    }}
-  }} catch {{}}
-  if (clicked) break;
-}}
-return {{ ok: true, clicked }};
+@contextmanager
+def turn_lock(hub_dir, cfg):
+    """The OS releases the file lock when the process exits, including after a crash."""
+    root = config.hub(hub_dir)
+    path = config.native_path(root / "aistudio-web.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            def acquire():
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            def acquire():
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        waiting = False
+        while True:
+            try:
+                acquire()
+                break
+            except OSError as ex:
+                if ex.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+            if not waiting:
+                emit_step(0, text_delta=cfg["words"]["queue"] + "\n")
+                waiting = True
+            time.sleep(cfg["poll_sec"])
+        yield
+
+
+def emit_step(index, **fields):
+    emit({"event": "step_update", "step_update": {
+        "step_index": index, "step_type": "agent_response", "state": "RUNNING", **fields,
+    }})
+
+
+class TabEvents:
+    """Keep the same CDP connection from domain enable through body retrieval."""
+
+    def __init__(self, browser, cdp, cfg):
+        self.browser = browser
+        self.cdp = cdp
+        self.cfg = cfg
+        # Calls also receive events before their replies. Preserve those events for the next poll.
+        cdp.events = deque()
+
+    def call(self, method, **params):
+        with automation_guard(self.browser.hub_dir):
+            self.cdp.deadline = time.monotonic() + self.cfg["cdp_timeout_sec"]
+            return self.cdp.call(method, **params)
+
+    def js(self, code):
+        result = self.call("Runtime.evaluate", expression=f"(async () => {{\n{code}\n}})()",
+                           awaitPromise=True, returnByValue=True, userGesture=True)
+        if details := result.get("exceptionDetails"):
+            raise RuntimeError((details.get("exception") or {}).get("description") or details.get("text", ""))
+        return result.get("result", {}).get("value")
+
+    def events_until(self, deadline):
+        while True:
+            if self.cdp.events:
+                event = self.cdp.events.popleft()
+            else:
+                if time.monotonic() >= deadline:
+                    return
+                with automation_guard(self.browser.hub_dir):
+                    self.cdp.deadline = deadline
+                    try:
+                        event = self.cdp._message()
+                    except TimeoutError:
+                        return
+            yield event.get("method"), event.get("params", {})
+
+
+class ResponseCapture:
+    def __init__(self, tab, url_rx, after=0):
+        self.tab = tab
+        self.url_rx = re.compile(url_rx)
+        self.after = after
+        self.requests = set()
+        self.started = False
+
+    def bodies_until(self, deadline):
+        for method, event in self.tab.events_until(deadline):
+            request_id = event.get("requestId")
+            if method == "Network.requestWillBeSent":
+                request = event["request"]
+                if (request["method"] == "POST" and self.url_rx.search(request["url"])
+                        and event["wallTime"] >= self.after):
+                    self.requests.add(request_id)
+                    self.started = True
+            elif request_id in self.requests and method == "Network.loadingFailed":
+                raise Unavailable(self.tab.cfg["words"]["network_failed"].format(errorText=event["errorText"]))
+            elif request_id in self.requests and method == "Network.loadingFinished":
+                self.requests.remove(request_id)
+                result = self.tab.call("Network.getResponseBody", requestId=request_id)
+                body = result["body"]
+                yield base64.b64decode(body).decode("utf-8") if result.get("base64Encoded") else body
+
+
+def parse_answer(body, cfg):
+    shape = cfg["network"]["part"]
+    null_index, text_index, thought_index = shape["null_index"], shape["text_index"], shape["thought_index"]
+    try:
+        stack = [json.loads(body)]
+    except ValueError:
+        return "", ""
+    answer, thoughts = [], []
+    while stack:
+        value = stack.pop()
+        if not isinstance(value, list):
+            continue
+        if (len(value) > max(null_index, text_index) and value[null_index] is None
+                and isinstance(value[text_index], str)):
+            thought = (len(value) > thought_index and type(value[thought_index]) is int
+                       and value[thought_index] == shape["thought_value"])
+            (thoughts if thought else answer).append(value[text_index])
+        else:
+            stack.extend(reversed(value))
+    return "".join(answer), "".join(thoughts)
+
+
+# These functions touch only input controls. The network capture never reads a rendered reply.
+_INPUT_JS = """
+const findEditor = () => args.editor_selectors.map(s => document.querySelector(s)).find(e => e?.getClientRects().length);
+const findRun = () => args.run_selectors.map(s => document.querySelector(s)).find(e => e?.getClientRects().length)
+  || [...document.querySelectorAll(args.button_selector)].find(
+    b => new RegExp(args.run_text_rx).test((b.textContent || '').trim()) && b.getClientRects().length);
 """
-    res = browser.js(page, js, timeout_ms=20000)
-    if not isinstance(res, dict) or not res.get("ok"):
-        raise InputNotReady("找不到 AI Studio 输入框")
-    if not res.get("clicked"):
-        # Fallback to Ctrl+Enter shortcut via CDP when Run button selector does not match
-        with suppress(Exception):
-            if hasattr(browser, "_tab_cdp"):
-                with browser._tab_cdp(page, 10) as cdp:
-                    for ev in ("rawKeyDown", "keyUp"):
-                        cdp.call("Input.dispatchKeyEvent", type=ev, key="Enter", code="Enter",
-                                 windowsVirtualKeyCode=13, modifiers=2)
 
 
-def ask_once(
-    browser,
-    page,
-    cfg: dict,
-    text: str,
-    handle_state: dict,
-    step_counter: list[int],
-    submission: HubSubmission,
-) -> str:
-    before = inspect_page(browser, page, cfg)
-    _raise_if_human_needed(before, cfg)
-    before_turns = int(before.get("model_turns") or 0)
-    before_answer = str(before.get("latest_answer") or "")
+def input_control(tab, cfg, code):
+    args = {"editor_selectors": cfg["editor_selectors"], "run_selectors": cfg["run_button_selectors"],
+            "run_text_rx": cfg["run_button_text_rx"], "button_selector": cfg["button_selector"]}
+    return tab.js(f"const args = {json.dumps(args)};\n" + _INPUT_JS + code)
 
-    def on_send():
-        handle_state["keep"] = True
 
-    send_prompt(browser, page, cfg, text, before_click=on_send)
+def ask_once(browser, page, tab, cfg, text):
+    info = inspect_page(browser, page, cfg)
+    _raise_if_human_needed(info, cfg)
+    if info.get("paid_key"):
+        raise NeedsPerson(cfg["words"]["paid_key"])
+    if not input_control(tab, cfg, "const ed = findEditor(); ed?.focus(); return !!ed;"):
+        raise InputNotReady(cfg["words"]["missing_editor"])
+    tab.call("Input.insertText", text=text)
 
-    deadline = time.monotonic() + float(cfg.get("answer_timeout_sec") or 1800)
-    poll = float(cfg.get("poll_sec") or 0.8)
-    stable_need = int(cfg.get("stable_polls") or 3)
-
-    step_counter[0] += 1
-    resp_step = step_counter[0]
-    sent_thought = ""
-    sent_answer = ""
-    last_seen_answer = ""
-    stable = 0
-
+    capture = ResponseCapture(tab, cfg["network"]["generate_url_rx"], after=float("inf"))
+    answer, thoughts = [], []
+    saw_body = False
+    deadline = time.monotonic() + cfg["answer_timeout_sec"]
+    next_press = time.monotonic()
+    attempts = 0
     while time.monotonic() < deadline:
-        time.sleep(poll)
-        browser.pump(page)
+        if not capture.started and attempts < cfg["run_attempts"] and time.monotonic() >= next_press:
+            press = input_control(tab, cfg, """
+const editor = findEditor();
+const run = findRun();
+if (!run) return {reason: 'nobtn'};
+if (!editor || !(editor.value ?? editor.textContent) || run.disabled
+    || run.getAttribute('aria-disabled') === 'true') return {reason: 'disabled'};
+const pressedAt = Date.now() / 1000;
+run.click();
+return {pressedAt};
+""")
+            if "pressedAt" in press:
+                capture.after = min(capture.after, press["pressedAt"])
+            attempts += 1
+            if attempts == cfg["run_attempts"] and capture.after == float("inf"):
+                raise InputNotReady(cfg["words"]["run_not_sent"].format(attempts=attempts, reason=press["reason"]))
+            next_press = time.monotonic() + cfg["run_retry_sec"]
+
+        for body in capture.bodies_until(min(deadline, time.monotonic() + cfg["poll_sec"])):
+            saw_body |= bool(body)
+            reply, thought = parse_answer(body, cfg)
+            answer.append(reply)
+            thoughts.append(thought)
         info = inspect_page(browser, page, cfg)
         _raise_if_human_needed(info, cfg)
-        if info.get("limit"):
-            raise RuntimeError(f"AI Studio 用量受限：{info['limit']}")
+        if any(answer):
+            return "".join(answer), "".join(thoughts), info
+        if info.get("limit") and saw_body:
+            raise Unavailable(cfg["words"]["answer_limit"].format(limit=info["limit"]))
 
-        # Update conversation handle once Drive URL appears
-        if not handle_state["sent"]:
-            drive_id = extract_conversation_id(info.get("url") or "", cfg)
-            tid = browser.target_id(page) if hasattr(browser, "target_id") else None
-            chosen = drive_id or (f"tab:{tid}" if tid else "tab:active")
-            handle_state["id"] = chosen
-            handle_state["sent"] = True
-            if drive_id:
-                with suppress(BoardError, RuntimeError):
-                    submission.bind(page, drive_id)
-            else:
-                handle_state["keep"] = True
-            emit({"event": "init", "conversation_id": chosen})
-
-        thought = str(info.get("latest_thought") or "")
-        if len(thought) > len(sent_thought) and thought.startswith(sent_thought):
-            delta = thought[len(sent_thought):]
-            sent_thought = thought
-            emit({
-                "event": "step_update",
-                "step_update": {
-                    "conversation_id": handle_state["id"],
-                    "step_index": resp_step,
-                    "step_type": "agent_response",
-                    "state": "RUNNING",
-                    "thinking_delta": delta,
-                },
-            })
-
-        turns = int(info.get("model_turns") or 0)
-        answer = str(info.get("latest_answer") or "")
-        has_new = bool(answer) and (turns > before_turns or answer != before_answer)
-        if has_new:
-            if len(answer) > len(sent_answer) and answer.startswith(sent_answer):
-                delta = answer[len(sent_answer):]
-                sent_answer = answer
-                emit({
-                    "event": "step_update",
-                    "step_update": {
-                        "conversation_id": handle_state["id"],
-                        "step_index": resp_step,
-                        "step_type": "agent_response",
-                        "state": "RUNNING",
-                        "text_delta": delta,
-                    },
-                })
-            if not info.get("is_running"):
-                if answer == last_seen_answer:
-                    stable += 1
-                    if stable >= stable_need:
-                        if not sent_answer and answer:
-                            emit({
-                                "event": "step_update",
-                                "step_update": {
-                                    "conversation_id": handle_state["id"],
-                                    "step_index": resp_step,
-                                    "step_type": "agent_response",
-                                    "state": "RUNNING",
-                                    "text_delta": answer,
-                                },
-                            })
-                        return answer
-                else:
-                    last_seen_answer = answer
-                    stable = 0
-            else:
-                last_seen_answer = answer
-                stable = 0
-
-    raise RuntimeError("AI Studio 网页回复超时")
+    raise Unavailable(cfg["words"]["empty_answer" if saw_body else "no_body"])
 
 
-def _open_or_resume_tab(browser, cfg: dict, args) -> tuple[int | str, str | None]:
-    conv = (args.conversation or "").strip()
+def upload_files(browser, page, tab, cfg, files):
+    a = cfg["upload"]
+    words = cfg["words"]
+    args = json.dumps(a, ensure_ascii=False)
+    tab.call("Page.setInterceptFileChooserDialog", enabled=True)
+    try:
+        if not tab.js(f"""const a = {args};
+const button = document.querySelector(a.insert_selector);
+button?.click();
+return !!button;
+"""):
+            raise InputNotReady(words["missing_insert"])
+        time.sleep(a["menu_wait_sec"])
+        if not tab.js(f"""const a = {args};
+const item = [...document.querySelectorAll(a.menu_selector)].find(
+  el => new RegExp(a.menu_text_rx, 'i').test(el.textContent));
+item?.click();
+return !!item;
+"""):
+            raise InputNotReady(words["missing_upload"])
+        deadline = time.monotonic() + a["chooser_timeout_sec"]
+        chooser = None
+        while chooser is None and time.monotonic() < deadline:
+            chooser = next((event for method, event in tab.events_until(
+                min(deadline, time.monotonic() + a["chooser_poll_sec"]))
+                if method == "Page.fileChooserOpened"), None)
+            if browser.js(page, f"return !!document.querySelector({json.dumps(a['copyright_selector'])});"):
+                raise NeedsPerson(words["upload_copyright"])
+        if chooser is None:
+            raise InputNotReady(words["missing_chooser"])
+        tab.call("DOM.setFileInputFiles", files=files, backendNodeId=chooser["backendNodeId"])
+    finally:
+        tab.call("Page.setInterceptFileChooserDialog", enabled=False)
+
+    names = json.dumps([Path(file).name for file in files], ensure_ascii=False)
+    deadline = time.monotonic() + a["settle_timeout_sec"]
+    state = {"seen": 0, "busy": 0}
+    while time.monotonic() < deadline:
+        time.sleep(a["settle_poll_sec"])
+        _raise_if_human_needed(inspect_page(browser, page, cfg), cfg)
+        state = browser.js(page, f"""
+const a = {args}, names = {names};
+const text = (document.querySelector(a.prompt_box_selector) || document.body).textContent.replace(/\\s+/g, ' ');
+return {{
+  seen: names.filter(name => {{
+    const at = text.lastIndexOf(name);
+    return at >= 0 && new RegExp(a.token_rx, 'i').test(text.slice(at + name.length));
+  }}).length,
+  busy: document.querySelectorAll(a.busy_selector).length,
+  error: [...document.querySelectorAll(a.error_selector)].map(x => x.textContent.trim()).filter(Boolean).join(' / '),
+}};
+""")
+        if re.search(a["error_rx"], state["error"], re.I):
+            raise Unavailable(words["upload_failed"].format(error=state["error"]))
+        if state["seen"] == len(files) and not state["busy"]:
+            time.sleep(a["menu_wait_sec"])
+            return
+    raise Unavailable(words["upload_timeout"].format(total=len(files), **state))
+
+
+def parse_models(body, rules):
+    data = json.loads(body)
+    items = []
+    for row in data[0]:
+        if not isinstance(row, list) or len(row) <= max(rules["fields"].values()):
+            continue
+        item = {key: row[index] for key, index in rules["fields"].items()}
+        name = item["id"]
+        if not isinstance(name, str) or not name.startswith(rules["id_prefix"]):
+            continue
+        model_id = name.removeprefix(rules["id_prefix"])
+        if model_id.startswith(tuple(rules["keep_prefixes"])) and not any(
+                word in model_id for word in rules["drop_words"]):
+            items.append({**item, "id": model_id})
+    return items
+
+
+def list_models(browser, page, tab, cfg):
+    capture = ResponseCapture(tab, cfg["network"]["models_url_rx"])
+    tab.call("Page.navigate", url=cfg["url"])
+    deadline = time.monotonic() + cfg["models"]["timeout_sec"]
+    while time.monotonic() < deadline:
+        for body in capture.bodies_until(min(deadline, time.monotonic() + cfg["poll_sec"])):
+            if body:
+                return parse_models(body, cfg["models"])
+        try:
+            info = inspect_page(browser, page, cfg)
+        except RuntimeError:
+            continue
+        _raise_if_human_needed(info, cfg)
+    raise Unavailable(cfg["words"]["empty_answer"])
+
+
+def open_background_tab(browser):
+    browser._ensure_instance()
+    with automation_guard(browser.hub_dir):
+        endpoint = browser.manager._browser_cdp_ws({"cdp_port": browser.cdp_port})
+        with closing(hub_browser._CDP(endpoint, browser.cdp_port)) as cdp:
+            target = cdp.call("Target.createTarget", url="about:blank", background=True)
+    return browser._remember(target["targetId"])
+
+
+def turn_files(prompt, args, hub_dir, roots):
+    # The kernel's prompt also contains history, instructions and mounts. Only the triggering
+    # messages can name uploads, including when older rows contribute images to the CLI arguments.
+    sid, tid = os.getenv("HARNESS_BOARD_SESSION"), os.getenv("HARNESS_BOARD_TURN")
+    explicit = args.file
+    if sid and tid:
+        with store._read_snapshot(hub_dir) as db:
+            turn = store.get_turn(hub_dir, sid, tid, conn=db)
+            wanted = {turn["trigger_seq"], *(turn.get("drained") or [])} - {None}
+            if not wanted:
+                return [], []
+            rows = [row for row in store.get_log(hub_dir, sid, min(wanted) - 1, conn=db)
+                    if row["seq"] in wanted]
+        prompt = "\n".join(row.get("text") or "" for row in rows)
+        explicit = [path for row in rows for ref in row.get("refs") or [] if isinstance(ref, dict)
+                    for path in (ref.get("path"), ref.get("image")) if isinstance(path, str) and path]
+    attach_cfg = {"attach": {**GEMINI_CFG["attach"], "mention": True}}
+    return collect_files(prompt, explicit, roots, attach_cfg, cwd=roots[0])
+
+
+def _open_or_resume_tab(browser, cfg, args):
+    conv = args.conversation.strip()
     if conv.startswith("tab:"):
         wanted_tid = conv[4:]
         browser._ensure_instance()
-        targets = browser._targets()
+        host = urllib.parse.urlsplit(cfg["url"]).hostname
         matched = next(
-            (t for t in targets if t.get("type") == "page" and t.get("id") == wanted_tid
-             and "aistudio.google.com" in str(t.get("url") or "").lower()),
+            (t for t in browser._targets() if t.get("type") == "page" and t.get("id") == wanted_tid
+             and urllib.parse.urlsplit(t.get("url") or "").hostname == host),
             None,
         )
         if not matched:
             raise BoardError(f"conversation not found: {conv}")
-        page = browser._remember(wanted_tid)
-        return page, None
+        return browser._remember(wanted_tid), None, None
 
-    if conv:
-        url = str(cfg.get("conversation_url") or "https://aistudio.google.com/prompts/{id}").format(id=conv)
-        raw = browser.call("tabs", {"action": "new", "url": url, "background": True})
-        page = int(re.search(r"\d+", raw).group())
-        return page, conv
+    url = cfg["conversation_url"].format(id=conv) if conv else build_start_url(cfg, args.model)
+    return open_background_tab(browser), url, conv or None
 
-    url = build_start_url(cfg, args.model)
-    raw = browser.call("tabs", {"action": "new", "url": url, "background": True})
-    page = int(re.search(r"\d+", raw).group())
-    return page, None
+
+def run_turn(browser, cfg, args, prompt, hub_dir):
+    page, url, resuming_drive = _open_or_resume_tab(browser, cfg, args)
+    keep = not url  # A tab-only lease has no Drive URL to reopen.
+    submission = None
+    try:
+        submission = HubSubmission(browser, prompt, args.conversation or None)
+        with browser._tab_cdp(page, cfg["cdp_timeout_sec"]) as cdp:
+            tab = TabEvents(browser, cdp, cfg)
+            tab.call("Network.enable")
+            tab.call("Page.enable")
+            tab.call("DOM.enable")
+            if url:
+                tab.call("Page.navigate", url=url)
+            wait_ready(browser, page, cfg, resuming_drive_id=resuming_drive)
+            submission.bind(page, resuming_drive)
+            time.sleep(cfg["ready_settle_sec"])
+            info = inspect_page(browser, page, cfg)
+            _raise_if_human_needed(info, cfg)
+            if info.get("paid_key"):
+                raise NeedsPerson(cfg["words"]["paid_key"])
+
+            roots = [os.path.realpath(args.cwd or os.getcwd()), *args.root]
+            files, skipped = turn_files(prompt, args, hub_dir, roots)
+            if files or skipped:
+                words = cfg["words"]
+                label = words["attachments"].format(count=len(files))
+                if skipped:
+                    label += words["attachments_skipped"].format(count=len(skipped))
+                emit({"event": "step_update", "step_update": {"step_index": 1, "step_type": label, "state": "ACTIVE"}})
+                for name, why in skipped:
+                    sys.stderr.write(words["attachment_stderr"].format(name=name, reason=why) + "\n")
+                if files:
+                    upload_files(browser, page, tab, cfg, files)
+                emit({"event": "step_update", "step_update": {"step_index": 1, "step_type": label, "state": "DONE"}})
+
+            handle = args.conversation
+            if handle:
+                emit({"event": "init", "conversation_id": handle})
+            step = 1
+
+            def ask(message):
+                nonlocal handle, keep, step
+                step += 1
+                answer, thoughts, info = ask_once(browser, page, tab, cfg, message)
+                if not handle:
+                    drive_id = extract_conversation_id(info.get("url") or "", cfg)
+                    handle = drive_id or f"tab:{browser.target_id(page)}"
+                    keep = not drive_id
+                    if drive_id:
+                        with suppress(BoardError, RuntimeError):
+                            submission.bind(page, drive_id)
+                    emit({"event": "init", "conversation_id": handle})
+                if thoughts:
+                    emit_step(step, conversation_id=handle, thinking_delta=thoughts)
+                return answer
+
+            if args.tools:
+                tools_cfg = cfg["tools"]
+                limits = dict(tools_cfg["limits"])
+                if args.max_rounds is not None:
+                    limits["max_rounds"] = max(0, args.max_rounds)
+                proxy = ToolProxy(roots, deny_ext=GEMINI_CFG["attach"]["deny_ext"], limits=limits)
+                text = run_loop(ask, primer(proxy, tools_cfg) + prompt, proxy,
+                                on_round=lambda n, requests: tool_round(n, requests, tools_cfg))
+            else:
+                text = ask(prompt)
+            emit_step(step, conversation_id=handle, text_delta=text)
+            emit({"event": "result", "result": {"status": "SUCCESS", "response": text}})
+    except (BrowserPaused, NeedsPerson, InputNotReady):
+        keep = True
+        if submission is not None and not submission.binding:
+            with suppress(*hub_browser._CDP_ERRORS, RuntimeError):
+                submission.bind(page, None)
+        raise
+    finally:
+        if not keep:
+            with suppress(*hub_browser._CDP_ERRORS, RuntimeError):
+                browser.call("tabs", {"action": "close", "page": page})
 
 
 def main(argv=None) -> int:
@@ -412,121 +585,62 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Google AI Studio Web Playground driver for AmeHarness")
     ap.add_argument("--model", default="")
     ap.add_argument("--effort", default="")
-    ap.add_argument("--access", default="read")
     ap.add_argument("--cwd", default="")
     ap.add_argument("--root", action="append", default=[])
     ap.add_argument("--file", action="append", default=[])
     ap.add_argument("--conversation", default="")
-    ap.add_argument("--no-tools", action="store_true")
-    ap.add_argument("--max-rounds", type=int, default=24)
+    ap.add_argument("--tools", action="store_true")
+    ap.add_argument("--max-rounds", type=int)
+    ap.add_argument("--list-models", action="store_true")
     args, _ = ap.parse_known_args(argv)
 
-    prompt = sys.stdin.buffer.read().decode("utf-8", "replace").strip()
-    if not prompt:
-        fail("没有收到要发的内容")
-
+    words = cfg["words"]
+    prompt = ""
+    if not args.list_models:
+        prompt = sys.stdin.buffer.read().decode("utf-8", "replace").strip()
+        if not prompt:
+            fail(words["missing_prompt"])
     hub_dir = os.environ.get("HARNESS_HUB_DIR") or os.environ.get("HARNESS_BOARD_HUB")
+    if not hub_dir and args.list_models:
+        hub_dir = str(config.hub())
     if not hub_dir:
-        fail("缺少 HARNESS_HUB_DIR，无法连接托管浏览器")
+        fail(words["missing_hub"])
 
-    browser = CDPBrowser(hub_dir)
-    if not browser.available():
-        fail("未检测到可用的 Chrome / Edge 托管浏览器", 2)
-
-    submission = HubSubmission(browser, prompt, args.conversation or None)
-    page = None
-    handle_state = {"sent": False, "id": args.conversation or "", "keep": False}
+    def stop(error, code):
+        if args.list_models:
+            print(error, file=sys.stderr)
+            return code
+        fail(str(error), code)
 
     try:
-        page, resuming_drive = _open_or_resume_tab(browser, cfg, args)
-        submission.bind(page, resuming_drive)
-        wait_ready(browser, page, cfg, resuming_drive_id=resuming_drive)
-
-        if args.conversation:
-            handle_state["sent"] = True
-            handle_state["id"] = args.conversation
-            if args.conversation.startswith("tab:"):
-                handle_state["keep"] = True
-            emit({"event": "init", "conversation_id": args.conversation})
-
-        step_counter = [0]
-        cwd = os.path.realpath(args.cwd or os.getcwd())
-        access = (args.access or "read").strip().lower()
-        toolset = LocalToolset(cwd, args.root or [], access)
-        active_tool_steps: dict[str, int] = {}
-
-        def ask(msg: str) -> str:
-            return ask_once(browser, page, cfg, msg, handle_state, step_counter, submission)
-
-        def on_tool_start(name: str, t_args: dict) -> None:
-            step_counter[0] += 1
-            t_step = step_counter[0]
-            active_tool_steps[name] = t_step
-            emit({
-                "event": "step_update",
-                "step_update": {
-                    "conversation_id": handle_state["id"],
-                    "step_index": t_step,
-                    "step_type": name,
-                    "tool_name": name,
-                    "state": "RUNNING",
-                    "arguments": t_args,
-                },
-            })
-
-        def on_tool_end(name: str, meta: dict) -> None:
-            t_step = active_tool_steps.pop(name, step_counter[0])
-            body: dict = {
-                "conversation_id": handle_state["id"],
-                "step_index": t_step,
-                "step_type": name,
-                "tool_name": name,
-                "state": "ERROR" if meta.get("is_error") else "DONE",
-                "is_error": bool(meta.get("is_error")),
-            }
-            if meta.get("path"):
-                body["path"] = meta["path"]
-            if "exit_code" in meta:
-                body["exit_code"] = meta["exit_code"]
-            emit({"event": "step_update", "step_update": body})
-
-        if args.no_tools:
-            text = ask(prompt)
+        browser = CDPBrowser(hub_dir)
+        if not browser.available():
+            raise Unavailable(words["missing_browser"])
+        if args.list_models:
+            page = open_background_tab(browser)
+            try:
+                with browser._tab_cdp(page, cfg["cdp_timeout_sec"]) as cdp:
+                    tab = TabEvents(browser, cdp, cfg)
+                    tab.call("Network.enable")
+                    models = list_models(browser, page, tab, cfg)
+            finally:
+                with suppress(*hub_browser._CDP_ERRORS, RuntimeError):
+                    browser.call("tabs", {"action": "close", "page": page})
+            emit(models)
         else:
-            text = run_web_tool_loop(
-                ask,
-                prompt,
-                toolset,
-                access=access,
-                on_tool_start=on_tool_start,
-                on_tool_end=on_tool_end,
-                max_rounds=args.max_rounds,
-                min_gap_sec=float(cfg.get("min_gap_sec") or 3.0),
-            )
-
-        if not text:
-            fail("AI Studio 网页的回答读出来是空的")
-        emit({"event": "result", "result": {"status": "SUCCESS", "response": text}})
+            with turn_lock(hub_dir, cfg):
+                run_turn(browser, cfg, args, prompt, hub_dir)
         return 0
     except (BrowserPaused, NeedsPerson) as ex:
-        handle_state["keep"] = True
-        if page is not None and not submission.binding:
-            with suppress(*hub_browser._CDP_ERRORS, RuntimeError):
-                submission.bind(page, None)
-        fail(str(ex), 4)
+        return stop(ex, 4)
     except InputNotReady as ex:
-        handle_state["keep"] = True
-        fail(str(ex), 1)
+        return stop(ex, 1)
     except Unavailable as ex:
-        fail(str(ex), 2)
+        return stop(ex, 2)
     except BoardError as ex:
-        fail(str(ex), 3 if ex.status == 404 else 1)
+        return stop(ex, 3 if ex.status == 404 else 1)
     except (*hub_browser._CDP_ERRORS, RuntimeError) as ex:
-        fail(str(ex), 1)
-    finally:
-        if page is not None and not handle_state["keep"]:
-            with suppress(Exception):
-                browser.call("tabs", {"action": "close", "page": page})
+        return stop(ex, 1)
 
 
 if __name__ == "__main__":

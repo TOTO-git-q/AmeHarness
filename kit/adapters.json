@@ -224,7 +224,7 @@
   },
   "gemini-web": {
     "capabilities": {"mcp": false, "mcp_transport": null, "quota": null, "browser": true},
-    "dispatch": {"access":{"read":["local-read-tools","attachments"],"coord":["local-read-tools","attachments"]},"flags":{"--bundle":"cloud-linux"},"disable_flags":{"--no-tools":"local-read-tools"}},
+    "dispatch": {"access": {"read": ["attachments"]}, "flags": {"--bundle": "cloud-linux", "--tools": "local-read-tools"}},
     "seat_presets": {
       "web-review": {"model": "neon", "effort": "high", "access": "read", "receipt": "prose"},
       "auditor": {"model": "neon", "effort": "high", "access": "read"},
@@ -293,11 +293,10 @@
       "read": {
         "args": [],
         "lock": "shared"
-      },
-      "coord": {
-        "args": [],
-        "lock": "shared"
       }
+    },
+    "access_meta": {
+      "read": {"label": "顾问", "desc": "只回答问题：看得到消息里点名的文件，不改文件、不跑命令"}
     },
     "default_access": "read",
     "handle": "stream",
@@ -357,38 +356,37 @@
     "vendor": "Google",
     "label": "AI Studio 网页版",
     "capabilities": {"mcp": false, "mcp_transport": null, "quota": null, "browser": true},
-    "dispatch": {"access": {"read": ["local-read", "image-input"], "coord": ["local-read", "image-input"], "write": ["local-read", "local-write", "local-shell", "image-input"], "full": ["local-read", "local-write", "local-shell", "image-input"]}},
-    "exe": [["{python}", "{root}/drivers/aistudio_web.py"]],
-    "new": [["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--file", "{image}"], "{access_args}", "{extra_args}"],
-    "resume": [["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--file", "{image}"], "--conversation", "{handle}", "{access_args}", "{extra_args}"],
+    "dispatch": {"access": {"read": ["attachments"]}, "flags": {"--tools": "local-read-tools"}},
+    "exe": [["{python}", "-B", "{root}/drivers/aistudio_web.py"]],
+    "new": [["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--root", "{image_dir}"], ["--file", "{image}"], "{extra_args}"],
+    "resume": [["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--root", "{image_dir}"], ["--file", "{image}"], "--conversation", "{handle}", "{extra_args}"],
     "access": {
-      "read": {"args": ["--access", "read"], "lock": "shared"},
-      "coord": {"args": ["--access", "coord"], "lock": "shared"},
-      "write": {"args": ["--access", "write"]},
-      "full": {"args": ["--access", "full"]}
+      "read": {"args": [], "lock": "shared"}
     },
     "access_meta": {
-      "read": {"label": "只读审阅", "desc": "只读检索工程文件，不改文件、不占写锁", "lock": "shared"},
-      "coord": {"label": "协调", "desc": "只读工程文件；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "你的沙盒是只读的。建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
-      "write": {"label": "读写施工", "desc": "通过本地工具代理读写工作区与运行命令（自动占写锁）"},
-      "full": {"label": "完全放权", "desc": "不限制目录边界，可执行本地读写与命令（自动占写锁）"}
+      "read": {"label": "顾问", "desc": "只回答问题：看得到消息里点名的文件，不改文件、不跑命令"}
     },
-    "default_access": "write",
+    "default_access": "read",
     "clear_env": [],
     "handle": "stream",
     "resume_handle_check": true,
     "resume_fail": ["打不开原来的对话", "conversation not found"],
     "parser": "agy-stream",
     "result_usage_cumulative": false,
-    "file_tools": ["write_file", "edit_file"],
-    "models": ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-pro-preview", "gemini-3-flash-preview"],
+    "models": ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"],
     "model_catalog": [
-      {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro", "ctx_window": 1048576, "efforts": ["low", "medium", "high"]},
-      {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash", "ctx_window": 1048576, "efforts": ["low", "medium", "high"]},
-      {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash-Lite", "ctx_window": 1048576, "efforts": ["low", "medium", "high"]},
-      {"id": "gemini-3-pro-preview", "label": "Gemini 3 Pro Preview", "ctx_window": 1048576, "efforts": ["low", "medium", "high"]},
-      {"id": "gemini-3-flash-preview", "label": "Gemini 3 Flash Preview", "ctx_window": 1048576, "efforts": ["low", "medium", "high"]}
+      {"id": "gemini-4-carbon", "label": "Gemini 4 Carbon", "ctx_window": 1048576, "efforts": ["low", "medium", "high"]},
+      {"id": "gemini-4-neon", "label": "Gemini 4 Neon", "ctx_window": 1048576, "efforts": ["low", "medium", "high"]},
+      {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen", "ctx_window": 1048576, "efforts": ["low", "medium", "high"]}
     ],
+    "model_discovery": {
+      "kind": "cli-json",
+      "args": ["--list-models"],
+      "timeout_sec": 60,
+      "hub_scoped": true,
+      "inherit_efforts": true,
+      "fields": {"label": "label", "ctx_window": "ctx_window", "max_output": "max_output"}
+    },
     "efforts": ["low", "medium", "high"],
     "timeout_sec": 2400
   },

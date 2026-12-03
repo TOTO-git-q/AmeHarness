@@ -1,0 +1,8 @@
+[[
+  ["models/gemini-4-neon", null, "3.0", "Gemini 4 Neon", "Gemini 4 Neon", 1048576, 65536],
+  ["models/gemini-4-hydrogen", null, "3.0", "Gemini 4 Hydrogen", "Gemini 4 Hydrogen", 1048576, 65536],
+  ["models/gemini-4-carbon", null, "3.0", "Gemini 4 Carbon", "Gemini 4 Carbon", 1048576, 32768],
+  ["models/gemini-decision-1", null, "gemini-decision-1", "Gemini Decision 1", "Gemini Decision 1", 262144, 1],
+  ["models/gemini-3.8-flash-tts", null, "3.8-flash-tts", "Gemini 3.8 Flash TTS", "Gemini 3.8 Flash TTS", 8192, 16384],
+  ["models/gemini-3.1-flash-image", null, "3.0", "Nano Banana 2", "Gemini 3.1 Flash Image.", 65536, 65536]
+]]

@@ -1,5 +1,5 @@
 {
-  "_doc": "Selectors and page words for Google AI Studio Web Playground (drivers/aistudio_web.py). Update this file when AI Studio updates its UI.",
+  "_doc": "Selectors, page words and response shapes for Google AI Studio Web Playground (drivers/aistudio_web.py).",
   "url": "https://aistudio.google.com/prompts/new_chat",
   "conversation_url": "https://aistudio.google.com/prompts/{id}",
   "conversation_rx": "/prompts/(?!new_chat\\b)([A-Za-z0-9_-]{8,})",
@@ -10,29 +10,21 @@
     "textarea[aria-label*='Type something' i]",
     "footer textarea",
     "main textarea",
-    "[contenteditable='true'][role='textbox']"
+    "[contenteditable='true'][role='textbox']",
+    "textarea"
   ],
   "run_button_selectors": [
     "ms-run-button button",
     "button[aria-label*='Run' i]",
     "button.run-button"
   ],
-  "stop_button_selectors": [
-    "ms-run-button button[aria-label*='Stop' i]",
-    "button[aria-label*='Stop' i]",
-    "button.stoppable"
-  ],
-  "model_turn_selectors": [
-    "ms-chat-turn .chat-turn-container.model",
-    "ms-chat-turn[data-turn-role='Model']",
-    "[data-turn-role='Model']",
-    ".chat-turn-container.model"
-  ],
-  "thought_selectors": [
-    "ms-thought-chunk",
-    ".thought-container",
-    ".thoughts-wrapper"
-  ],
+  "run_button_text_rx": "^Run",
+  "button_selector": "button",
+  "paid_key_selector": "button[aria-label^='API key selected' i]",
+  "signin_control_selector": "a, button",
+  "signin_words": ["sign in", "登录", "sign in to google"],
+  "status_text_limit": 12000,
+  "not_found_rx": "prompt not found|unable to load prompt|无法加载此提示|找不到提示",
   "signin_hosts": [
     "accounts.google.com"
   ],
@@ -60,9 +52,72 @@
     "配额已用尽",
     "请求过多"
   ],
+  "network": {
+    "generate_url_rx": "MakerSuiteService/(Stream)?GenerateContent$",
+    "models_url_rx": "MakerSuiteService/ListModels$",
+    "part": {"null_index": 0, "text_index": 1, "thought_index": 12, "thought_value": 1}
+  },
+  "models": {
+    "timeout_sec": 40,
+    "id_prefix": "models/",
+    "fields": {"id": 0, "label": 3, "ctx_window": 5, "max_output": 6},
+    "keep_prefixes": ["gemini-4-", "gemini-3"],
+    "drop_words": ["live", "tts", "image", "transcribe", "robotics"]
+  },
+  "upload": {
+    "insert_selector": "button[aria-label*='Insert images' i]",
+    "menu_selector": "[role=menuitem]",
+    "menu_text_rx": "Upload files",
+    "copyright_selector": ".cdk-overlay-container button[aria-label*='copyright acknowledgement' i]",
+    "prompt_box_selector": "ms-prompt-box",
+    "busy_selector": "[role=progressbar], mat-progress-spinner, mat-progress-bar, .loading-spinner",
+    "error_selector": ".mat-mdc-snack-bar-container, [role=alert]",
+    "error_rx": "fail|error|unsupported|too large|失败",
+    "token_rx": "^ ?[0-9][0-9,.]* ?[kKmM]? ?token",
+    "menu_wait_sec": 0.8,
+    "chooser_poll_sec": 0.25,
+    "chooser_timeout_sec": 10,
+    "settle_poll_sec": 1,
+    "settle_timeout_sec": 600
+  },
+  "tools": {
+    "prompt": "tool_proxy.prompt.md",
+    "limits": {"max_rounds": 24, "min_gap_sec": 3}
+  },
+  "words": {
+    "paid_key": "Playground 现在绑着付费 API key（会扣 API 额度而不是订阅额度）。请在输入框左边的钥匙按钮里解绑后再用。",
+    "network_failed": "AI Studio 的回答请求失败：{errorText}",
+    "no_body": "没拿到回答：服务器一个字节都没回，多半是这个模型今天额度用完或在出故障，换个模型再试。",
+    "queue": "前面有别的提问在跑，排队等…",
+    "empty_answer": "AI Studio 网页的回答读出来是空的",
+    "answer_limit": "AI Studio 用量受限：{limit}",
+    "signin": "检测到 Google AI Studio 需要登录账号，请打开右侧浏览器点击「弹窗登录」完成登录后重试",
+    "blocked": "Google AI Studio 触发安全验证（{blocked}），请打开右侧浏览器人工确认后重试",
+    "missing_prompt": "没有收到要发的内容",
+    "missing_hub": "缺少 HARNESS_HUB_DIR，无法连接托管浏览器",
+    "missing_browser": "未检测到可用的 Chrome / Edge 托管浏览器",
+    "no_page": "一直读不到页面（浏览器没有回应，看看它是不是卡住或被关了）",
+    "page_limit": "页面提示额度用完了：{limit}",
+    "blank_page": "（空白页）",
+    "no_editor": "页面 {url} 上没有输入框（可能还没加载完、弹了窗口挡着，或页面改版了）",
+    "not_ready": "AI Studio 网页输入框没有准备好：{found}。可以打开右侧浏览器看一眼",
+    "run_not_sent": "点了 {attempts} 次 Run 都没发出去（最后一次：{reason}）",
+    "missing_editor": "找不到 AI Studio 输入框",
+    "missing_insert": "没找到 + 按钮",
+    "missing_upload": "没找到 Upload files 菜单",
+    "missing_chooser": "文件对话框没弹出来",
+    "upload_copyright": "AI Studio 弹出了「上传版权确认」框（上传内容可能被 Google 用于改进产品）。这是同意条款，要用户本人在 BrowserOS 的 AI Studio 里随便传一次文件、点 Acknowledge；点过一次以后就不再弹。",
+    "upload_failed": "上传出错：{error}",
+    "upload_timeout": "上传 10 分钟没完成（页面上看到 {seen}/{total} 个文件名，busy={busy}）",
+    "attachments": "附件 {count} 个",
+    "attachments_skipped": "（没传 {count} 个）",
+    "attachment_stderr": "[aistudio-web] 没传 {name}：{reason}"
+  },
   "poll_sec": 0.8,
-  "stable_polls": 3,
   "ready_timeout_sec": 120,
-  "answer_timeout_sec": 1800,
-  "min_gap_sec": 3.0
+  "ready_settle_sec": 1.2,
+  "cdp_timeout_sec": 20,
+  "run_attempts": 5,
+  "run_retry_sec": 5,
+  "answer_timeout_sec": 1800
 }

@@ -1,6 +1,9 @@
-"""Tests for Google AI Studio Web Playground driver, local web tool loop, and login detection."""
+"""Tests for the AI Studio advisor driver and login detection."""
 
-from contextlib import closing
+import base64
+from collections import deque
+from contextlib import nullcontext
+import io
 import json
 from pathlib import Path
 import shutil
@@ -13,8 +16,7 @@ import pytest
 
 from ameharness import adapters, browser as hub_browser, config, store
 from ameharness.browser import BrowserManager
-from drivers import aistudio_web, web_tools
-from drivers.llm_api import LocalToolset
+from drivers import aistudio_web
 
 
 @pytest.fixture
@@ -29,250 +31,267 @@ def tmp_path():
             shutil.rmtree(config.native_path(directory, force=True), ignore_errors=True)
 
 
-def test_web_tools_json_legacy_and_access_guards(tmp_path):
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    (ws / "a.txt").write_text("line1\nline2\n", encoding="utf-8")
 
-    # JSON single + array parsing
-    reply_single = 'Let me check.\n```hb-tools\n{"tool": "read_file", "path": "a.txt", "start_line": 1}\n```'
-    assert web_tools.parse_web_tools(reply_single) == [("read_file", {"path": "a.txt", "start_line": 1})]
-
-    reply_multi = (
-        'Editing now\n```hb-tools\n'
-        '[{"tool": "write_file", "path": "b.txt", "content": "hello\\nworld"},'
-        ' {"tool": "edit_file", "path": "a.txt", "old_text": "line2", "new_text": "LINE2"}]\n'
-        '```'
-    )
-    calls = web_tools.parse_web_tools(reply_multi)
-    assert calls == [
-        ("write_file", {"path": "b.txt", "content": "hello\nworld"}),
-        ("edit_file", {"path": "a.txt", "old_text": "line2", "new_text": "LINE2"}),
-    ]
-
-    # Legacy line syntax fallback
-    reply_legacy = "```hb-tools\nls . 2\nread a.txt 1 2\n```"
-    assert web_tools.parse_web_tools(reply_legacy) == [
-        ("list_dir", {"path": ".", "depth": 2}),
-        ("read_file", {"path": "a.txt", "start_line": 1, "end_line": 2}),
-    ]
-
-    # Plain answer without block -> None
-    assert web_tools.parse_web_tools("All done, no tools needed.") is None
-
-    # Read access rejects writes/shell
-    ro_ts = LocalToolset(str(ws), [], "read")
-    ro_prompts = []
-
-    def ask_ro(msg):
-        ro_prompts.append(msg)
-        if len(ro_prompts) == 1:
-            return '```hb-tools\n{"tool": "write_file", "path": "evil.txt", "content": "x"}\n```'
-        return "Blocked write noticed."
-
-    ans = web_tools.run_web_tool_loop(ask_ro, "Check workspace", ro_ts, access="read", min_gap_sec=0)
-    assert ans == "Blocked write noticed."
-    assert not (ws / "evil.txt").exists()
-    assert "Permission denied" in ro_prompts[1]
-
-    # Write access executes writes inside workspace & confines external paths
-    rw_ts = LocalToolset(str(ws), [], "write")
-    outside = tmp_path / "escape.txt"
-    rw_prompts = []
-
-    def ask_rw(msg):
-        rw_prompts.append(msg)
-        if len(rw_prompts) == 1:
-            return (
-                '```hb-tools\n'
-                '[{"tool": "write_file", "path": "sub/out.txt", "content": "created"},'
-                f' {{"tool": "write_file", "path": {json.dumps(str(outside))}, "content": "bad"}}]\n'
-                '```'
-            )
-        return "Created sub/out.txt."
-
-    ans_rw = web_tools.run_web_tool_loop(ask_rw, "Build out.txt", rw_ts, access="write", min_gap_sec=0)
-    assert ans_rw == "Created sub/out.txt."
-    assert (ws / "sub" / "out.txt").read_text(encoding="utf-8") == "created"
-    assert not outside.exists()
+def request(request_id, rpc="StreamGenerateContent", *, method="POST", sent_at=110):
+    return {"method": "Network.requestWillBeSent", "params": {
+        "requestId": request_id, "wallTime": sent_at,
+        "request": {"url": f"https://aistudio.google.com/rpc/MakerSuiteService/{rpc}", "method": method},
+    }}
 
 
-class _FakeCDPBrowser:
-    def __init__(self, script_fn):
-        self.script_fn = script_fn
-        self.pages = {}
-        self.next_page = 1
+def finish(request_id):
+    return {"method": "Network.loadingFinished", "params": {"requestId": request_id}}
+
+
+def generate_body(*parts):
+    return json.dumps([[[[None, text] + ([None] * 10 + [1] if thought else []) for text, thought in parts]]])
+
+
+class FakeCDP:
+    def __init__(self, browser):
+        self.browser = browser
+        self.calls = []
+        self.events = deque()
+        self.pending = deque()
+        self.bodies = {}
+
+    def call(self, method, **params):
+        self.calls.append((method, params))
+        if method == "Target.createTarget":
+            return {"targetId": "test-tab"}
+        if method == "Page.navigate":
+            self.browser.url = params["url"]
+            self.pending.extend(self.browser.on_navigate)
+        if method == "Runtime.evaluate":
+            assert params["userGesture"] is True
+            return {"result": {"value": self.browser.js(1, params["expression"])}}
+        if method == "Input.insertText":
+            self.browser.prompts.append(params["text"])
+        if method == "Network.getResponseBody":
+            return self.bodies[params["requestId"]]
+        return {}
+
+    def _message(self):
+        if not self.pending:
+            raise TimeoutError
+        return self.pending.popleft()
+
+    def close(self):
+        pass
+
+
+class FakeBrowser:
+    cdp_port = 9222
+    instance_id = "test-instance"
+
+    def __init__(self, hub_dir):
+        self.hub_dir = hub_dir
+        self.manager = SimpleNamespace(_browser_cdp_ws=lambda _: "ws://127.0.0.1:9222/test")
+        self.url = ""
         self.closed = []
-        self.sent_prompts = []
-        self.opened_urls = []
-        self.instance_id = "inst-1"
-        self.cdp_port = 9222
-        self.targets = []
-        self.hub_dir = None
+        self.prompts = []
+        self.presses = 0
+        self.paid_key = False
+        self.needs_login = False
+        self.on_run = []
+        self.on_navigate = []
+        self.cdp = FakeCDP(self)
 
     def available(self):
         return True
 
     def _ensure_instance(self):
-        return None
-
-    def _targets(self):
-        return list(self.targets)
+        pass
 
     def _remember(self, target_id):
-        p = self.next_page
-        self.next_page += 1
-        self.pages[p] = target_id
-        return p
+        assert target_id == self.target_id(1)
+        return 1
 
     def target_id(self, page):
-        return self.pages.get(page)
+        return "test-tab"
 
-    def pump(self, page):
-        return None
+    def _targets(self):
+        return []
 
-    def call(self, name, args, timeout=90, *, before_call=None):
-        if before_call:
-            before_call()
-        if name == "tabs" and args.get("action") == "new":
-            url = args["url"]
-            self.opened_urls.append(url)
-            tid = f"tid-{self.next_page}"
-            self.targets.append({"id": tid, "type": "page", "url": url})
-            return str(self._remember(tid))
-        if name == "tabs" and args.get("action") == "close":
-            self.closed.append(args.get("page"))
-            return ""
-        return ""
+    def _tab_cdp(self, page, timeout):
+        return nullcontext(self.cdp)
+
+    def call(self, method, args):
+        assert method == "tabs" and args["action"] == "close"
+        self.closed.append(args["page"])
 
     def js(self, page, code, timeout_ms=20000):
-        return self.script_fn(page, code, self)
+        if "pressedAt" in code:
+            self.presses += 1
+            self.url = "https://aistudio.google.com/prompts/drivePrompt123"
+            if self.on_run:
+                self.cdp.pending.extend(self.on_run.pop(0))
+            return {"pressedAt": 100}
+        if "ed?.focus()" in code:
+            return True
+        if "button?.click()" in code or "item?.click()" in code:
+            if "item?.click()" in code:
+                self.cdp.pending.append({"method": "Page.fileChooserOpened", "params": {"backendNodeId": 42}})
+            return True
+        if "copyright acknowledgement" in code and code.startswith("return"):
+            return False
+        if "const a =" in code:
+            return {"seen": 1, "busy": 0, "error": ""}
+        return {"has_editor": not self.needs_login, "url": self.url, "paid_key": self.paid_key,
+                "needs_login": self.needs_login, "latest_answer": "This text came from the DOM."}
 
 
-def test_aistudio_driver_fresh_tool_loop_thoughts_and_stepstream(tmp_path, monkeypatch, capsys):
+@pytest.fixture
+def advisor(tmp_path, monkeypatch):
     hub = tmp_path / "hub"
-    ws = tmp_path / "ws"
-    ws.mkdir(parents=True)
-    hub.mkdir(parents=True)
+    hub.mkdir()
+    fake = FakeBrowser(hub)
     monkeypatch.setenv("HARNESS_HUB_DIR", str(hub))
+    monkeypatch.delenv("HARNESS_BOARD_SESSION", raising=False)
+    monkeypatch.delenv("HARNESS_BOARD_TURN", raising=False)
+    monkeypatch.setattr(aistudio_web, "CDPBrowser", lambda _: fake)
+    monkeypatch.setattr(hub_browser, "_CDP", lambda *_: fake.cdp)
+    monkeypatch.setattr(aistudio_web.HubSubmission, "bind", lambda *_: None)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"One question")))
+    cfg = aistudio_web.load_cfg()
+    cfg.update(ready_settle_sec=0, answer_timeout_sec=0.05)
+    cfg["tools"]["limits"]["min_gap_sec"] = 0
+    cfg["upload"]["menu_wait_sec"] = cfg["upload"]["settle_poll_sec"] = 0
+    monkeypatch.setattr(aistudio_web, "load_cfg", lambda: cfg)
+    return fake
 
-    state = {
-        "round": 0,
-        "polls_after_send": 0,
-        "url": "https://aistudio.google.com/prompts/new_chat?model=gemini-2.5-pro",
+
+def stream(capsys):
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+
+def test_answer_uses_finished_network_bodies(advisor, capsys):
+    advisor.on_navigate = [request("old", sent_at=90), finish("old")]
+    advisor.on_run = [[
+        request("get", method="GET"), finish("get"),
+        request("thought"), finish("thought"),
+        request("answer", rpc="GenerateContent"), finish("answer"),
+    ]]
+    advisor.cdp.bodies = {
+        "thought": {"body": generate_body(("Thinking", True))},
+        "answer": {"body": base64.b64encode(generate_body(("One ", False), ("answer.", False)).encode()).decode(),
+                   "base64Encoded": True},
     }
 
-    def script_fn(page, code, br):
-        if "args.editor_selectors" in code:
-            marker = '"text": '
-            # Extract sent prompt from serialized JSON in send_prompt
-            payload = json.loads(code.split("const args = ", 1)[1].split(";\n", 1)[0])
-            br.sent_prompts.append(payload["text"])
-            state["round"] += 1
-            state["polls_after_send"] = 0
-            if state["round"] == 1:
-                state["url"] = "https://aistudio.google.com/prompts/drivePrompt123456"
-            return {"ok": True, "clicked": True}
+    assert aistudio_web.main(["--model", "gemini-4-carbon"]) == 0
+    assert advisor.prompts == ["One question"]
+    assert advisor.presses == 1
+    assert advisor.closed == [1]
+    calls = advisor.cdp.calls
+    assert calls[0] == ("Target.createTarget", {"url": "about:blank", "background": True})
+    assert calls.index(("Network.enable", {})) < calls.index(
+        ("Page.navigate", {"url": "https://aistudio.google.com/prompts/new_chat?model=gemini-4-carbon"}))
+    assert [args["requestId"] for method, args in calls if method == "Network.getResponseBody"] == ["thought", "answer"]
 
-        state["polls_after_send"] += 1
-        r = state["round"]
-        p = state["polls_after_send"]
-        if r == 0:
-            return {
-                "url": state["url"], "host": "aistudio.google.com",
-                "needs_login": False, "blocked": "", "limit": "", "not_found": False,
-                "has_editor": True, "is_running": False, "model_turns": 0,
-                "latest_thought": "", "latest_answer": "",
-            }
-        if r == 1:
-            ans = 'Let me create hello.py.\n```hb-tools\n{"tool": "write_file", "path": "hello.py", "content": "print(42)"}\n```'
-            return {
-                "url": state["url"], "host": "aistudio.google.com",
-                "needs_login": False, "blocked": "", "limit": "", "not_found": False,
-                "has_editor": True, "is_running": False, "model_turns": 1,
-                "latest_thought": "Thinking step 1", "latest_answer": ans,
-            }
-        return {
-            "url": state["url"], "host": "aistudio.google.com",
-            "needs_login": False, "blocked": "", "limit": "", "not_found": False,
-            "has_editor": True, "is_running": p < 2, "model_turns": 2,
-            "latest_thought": "Thinking step 1\nThinking step 2",
-            "latest_answer": "Done writing hello.py." if p >= 2 else "Done writing",
-        }
-
-    fake = _FakeCDPBrowser(script_fn)
-    monkeypatch.setattr(aistudio_web, "CDPBrowser", lambda h: fake)
-    monkeypatch.setattr(aistudio_web.HubSubmission, "bind", lambda self, p, c: None)
-    monkeypatch.setattr(aistudio_web.time, "sleep", lambda _: None)
-    orig_cfg = aistudio_web.load_cfg()
-    monkeypatch.setattr(aistudio_web, "load_cfg", lambda: {
-        **orig_cfg,
-        "poll_sec": 0, "stable_polls": 2, "min_gap_sec": 0,
-    })
-
-    import io
-    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"Create hello.py")))
-    rc = aistudio_web.main(["--model", "gemini-2.5-pro", "--access", "write", "--cwd", str(ws)])
-    assert rc == 0
-    assert (ws / "hello.py").read_text(encoding="utf-8") == "print(42)"
-    assert fake.opened_urls == ["https://aistudio.google.com/prompts/new_chat?model=gemini-2.5-pro"]
-
-    out_lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
-    assert out_lines[0] == {"event": "init", "conversation_id": "drivePrompt123456"}
-    res = next(ev for ev in out_lines if ev.get("event") == "result")["result"]
-    assert res["response"] == "Done writing hello.py."
-    assert "Thinking step" not in res["response"]
-
-    # StepStream captures thinking, file creation, and final result
-    parser = adapters.make_parser(adapters.get_adapter("aistudio-web", hub))
-    parsed = []
-    for ev in out_lines:
-        parsed.extend(parser.feed_line(json.dumps(ev)))
-    assert any(k == "thinking" and "Thinking step" in v for k, v, _ in parsed)
-    assert any(k == "file" and v == str(ws / "hello.py") for k, v, _ in parsed)
+    events = stream(capsys)
+    parser = adapters.make_parser(adapters.get_adapter("aistudio-web", advisor.hub_dir))
+    parsed = [event for item in events for event in parser.feed_line(json.dumps(item))]
+    assert [value for kind, value, _ in parsed if kind == "thinking"] == ["Thinking"]
+    assert events[-1]["result"] == {"status": "SUCCESS", "response": "One answer."}
 
 
-def test_aistudio_driver_tab_fallback_resume_and_login_stop(tmp_path, monkeypatch, capsys):
-    hub = tmp_path / "hub"
-    ws = tmp_path / "ws"
-    ws.mkdir(parents=True)
-    hub.mkdir(parents=True)
-    monkeypatch.setenv("HARNESS_HUB_DIR", str(hub))
-
-    # Case 1: needs_login stops with exit code 4 and keeps tab open (never bypasses)
-    def login_script(page, code, br):
-        return {
-            "url": "https://accounts.google.com/v3/signin", "host": "accounts.google.com",
-            "needs_login": True, "blocked": "", "limit": "", "not_found": False,
-            "has_editor": False, "is_running": False, "model_turns": 0,
-            "latest_thought": "", "latest_answer": "",
-        }
-
-    fake_login = _FakeCDPBrowser(login_script)
-    monkeypatch.setattr(aistudio_web, "CDPBrowser", lambda h: fake_login)
-    monkeypatch.setattr(aistudio_web.HubSubmission, "bind", lambda self, p, c: None)
-    monkeypatch.setattr(aistudio_web.time, "sleep", lambda _: None)
-    import io
-    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"Hi")))
+@pytest.mark.parametrize(("paid_key", "needs_login", "expected"), [
+    (True, False, "Playground 现在绑着付费 API key（会扣 API 额度而不是订阅额度）。请在输入框左边的钥匙按钮里解绑后再用。"),
+    (False, True, "检测到 Google AI Studio 需要登录账号，请打开右侧浏览器点击「弹窗登录」完成登录后重试"),
+])
+def test_refuses_paid_key_and_signin(advisor, capsys, paid_key, needs_login, expected):
+    advisor.paid_key, advisor.needs_login = paid_key, needs_login
     with pytest.raises(SystemExit) as exc:
-        aistudio_web.main(["--no-tools", "--cwd", str(ws)])
+        aistudio_web.main([])
     assert exc.value.code == 4
-    assert fake_login.closed == []
-    err_ev = json.loads(capsys.readouterr().out.strip())
-    assert "登录" in err_ev["result"]["error"]
+    assert stream(capsys) == [{"event": "result", "result": {"status": "ERROR", "error": expected}}]
+    assert advisor.prompts == advisor.closed == []
+    assert advisor.presses == 0
 
-    # Case 2: missing tab:<id> fails with conversation not found (triggers runner fresh rotation)
-    def ok_script(page, code, br):
-        return {}
-    fake_missing = _FakeCDPBrowser(ok_script)
-    fake_missing.targets = [{"id": "other-tab", "type": "page", "url": "https://aistudio.google.com/prompts/new_chat"}]
-    monkeypatch.setattr(aistudio_web, "CDPBrowser", lambda h: fake_missing)
-    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"Resume please")))
-    with pytest.raises(SystemExit) as exc2:
-        aistudio_web.main(["--conversation", "tab:missing-tab", "--no-tools", "--cwd", str(ws)])
-    assert exc2.value.code == 1
-    err_ev2 = json.loads(capsys.readouterr().out.strip())
-    assert "conversation not found" in err_ev2["result"]["error"]
+
+@pytest.mark.parametrize(("failure", "expected"), [
+    (True, "AI Studio 的回答请求失败：net::ERR_CONNECTION_RESET"),
+    (False, "没拿到回答：服务器一个字节都没回，多半是这个模型今天额度用完或在出故障，换个模型再试。"),
+])
+def test_network_failure_and_no_body(advisor, capsys, failure, expected):
+    events = [request("loading")]
+    if failure:
+        events.append({"method": "Network.loadingFailed", "params": {
+            "requestId": "loading", "errorText": "net::ERR_CONNECTION_RESET",
+        }})
+    advisor.on_run = [events]
+    with pytest.raises(SystemExit) as exc:
+        aistudio_web.main([])
+    assert exc.value.code == 2
+    assert stream(capsys)[-1]["result"] == {"status": "ERROR", "error": expected}
+    assert advisor.presses == 1
+
+
+def test_list_models_uses_captured_body(advisor, capsys):
+    advisor.on_navigate = [request("models", "ListModels"), finish("models")]
+    fixture = Path(__file__).with_name("fixtures") / "aistudio_list_models.json"
+    advisor.cdp.bodies["models"] = {"body": fixture.read_text(encoding="utf-8")}
+    expected = [
+        {"id": "gemini-4-neon", "label": "Gemini 4 Neon", "ctx_window": 1048576, "max_output": 65536},
+        {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen", "ctx_window": 1048576, "max_output": 65536},
+        {"id": "gemini-4-carbon", "label": "Gemini 4 Carbon", "ctx_window": 1048576, "max_output": 32768},
+    ]
+
+    assert aistudio_web.main(["--list-models"]) == 0
+    assert stream(capsys) == [expected]
+    assert advisor.closed == [1]
+    assert advisor.prompts == []
+    assert advisor.cdp.calls[1:3] == [
+        ("Network.enable", {}),
+        ("Page.navigate", {"url": "https://aistudio.google.com/prompts/new_chat"}),
+    ]
+
+
+def test_named_attachments_use_all_three_gates(advisor, tmp_path, monkeypatch):
+    work = tmp_path / "workspace"
+    work.mkdir()
+    for name in ("named notes.md", "untouched.md", "blocked.csv"):
+        (work / name).write_text("contents", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    question = f'Consider `named notes.md`, blocked.csv and "{outside}".'
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(question.encode())))
+    advisor.on_run = [[request("answer"), finish("answer")]]
+    advisor.cdp.bodies["answer"] = {"body": generate_body(("Done.", False))}
+
+    assert aistudio_web.main(["--cwd", str(work)]) == 0
+    assert [params for method, params in advisor.cdp.calls if method == "DOM.setFileInputFiles"] == [
+        {"files": [str(work / "named notes.md")], "backendNodeId": 42},
+    ]
+
+
+@pytest.mark.parametrize("tools", [False, True])
+def test_write_tools_are_gone(advisor, tmp_path, capsys, tools):
+    work = tmp_path / "workspace"
+    work.mkdir()
+    (work / "input.txt").write_text("local contents", encoding="utf-8")
+    reply = 'See below.\n```hb-tools\nread input.txt\nwrite_file output.txt bad\nrun_command arbitrary\n```'
+    advisor.on_run = [[request("ask"), finish("ask")], [request("final"), finish("final")]]
+    advisor.cdp.bodies = {"ask": {"body": generate_body((reply, False))},
+                          "final": {"body": generate_body(("Final answer.", False))}}
+    args = ["--cwd", str(work)] + (["--tools"] if tools else [])
+
+    assert aistudio_web.main(args) == 0
+    assert sorted(p.name for p in work.iterdir()) == ["input.txt"]
+    if tools:
+        assert len(advisor.prompts) == 2
+        assert "local contents" in advisor.prompts[1]
+        assert stream(capsys)[-1]["result"]["response"] == "Final answer."
+    else:
+        assert advisor.prompts == ["One question"]
+        assert stream(capsys)[-1]["result"]["response"] == reply
+
+
+def test_missing_tab_lease_reports_conversation_not_found(advisor, capsys):
+    with pytest.raises(SystemExit) as exc:
+        aistudio_web.main(["--conversation", "tab:missing"])
+    assert exc.value.code == 1
+    assert stream(capsys)[-1]["result"]["error"] == "conversation not found: tab:missing"
 
 
 def test_browser_login_status_for_aistudio(tmp_path, monkeypatch):

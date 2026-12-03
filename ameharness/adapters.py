@@ -47,8 +47,9 @@ _MODEL_DISCOVER_INFLIGHT: set = set()
 _MODEL_DISK_CACHE_LOCK = threading.Lock()
 
 
-def _model_cache_key(name: str, ad: dict, spec: dict) -> tuple:
-    return (name, json.dumps({'exe': ad.get('exe'), 'spec': spec}, sort_keys=True),
+def _model_cache_key(name: str, ad: dict, spec: dict, hub_dir=None) -> tuple:
+    source = str(hub(hub_dir)) if spec.get('hub_scoped') else name
+    return (source, json.dumps({'exe': ad.get('exe'), 'spec': spec}, sort_keys=True),
             tuple(sorted(ad.get('clear_env') or [])))
 
 
@@ -120,7 +121,7 @@ def invalidate_model_cache(name: str | None = None, hub_dir=None):
         ad = load_adapters(hub_dir).get(name) or {}
         spec = ad.get('model_discovery')
         if isinstance(spec, dict):
-            key_str = hashlib.sha256(json.dumps(_model_cache_key(name, ad, spec)).encode('utf-8')).hexdigest()
+            key_str = hashlib.sha256(json.dumps(_model_cache_key(name, ad, spec, hub_dir)).encode('utf-8')).hexdigest()
             if data.pop(key_str, None) is not None:
                 try:
                     atomic_write(path, json.dumps(data).encode('utf-8'))
@@ -135,7 +136,7 @@ def set_discovered_models(name: str, ad: dict, items: list, hub_dir=None):
     clean = [dict(m) for m in items if isinstance(m, dict) and isinstance(m.get('id'), str) and m['id']]
     if not clean:
         return
-    cache_key = _model_cache_key(name, ad, spec)
+    cache_key = _model_cache_key(name, ad, spec, hub_dir)
     with _MODEL_DISCOVER_LOCK:
         _MODEL_DISCOVER_CACHE[cache_key] = (time.monotonic(), clean)
     kind = str(spec.get('kind') or '').strip()
@@ -184,10 +185,11 @@ def _extract_catalog_items(raw_items, spec: dict) -> list:
                 val = _dot_get(raw, src_key)
                 if val not in (None, ''):
                     item[target_key] = str(val).strip()
-        if fields.get('ctx_window'):
-            ctx = _dot_get(raw, fields['ctx_window'])
-            if isinstance(ctx, (int, float)) and not isinstance(ctx, bool) and 0 < ctx < math.inf:
-                item['ctx_window'] = int(ctx)
+        for target_key in ('ctx_window', 'max_output'):
+            if source_key := fields.get(target_key):
+                value = _dot_get(raw, source_key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < math.inf:
+                    item[target_key] = int(value)
         if 'efforts' in fields:
             eff_raw = _dot_get(raw, fields['efforts']) if fields['efforts'] else None
             effs = []
@@ -208,7 +210,7 @@ def _run_discover_cli(name: str, ad: dict, spec: dict, *, hub_dir=None) -> str:
     env = os.environ.copy()
     for k in ad.get('clear_env') or []:
         env.pop(k, None)
-    if hub_dir is not None:
+    if hub_dir is not None or spec.get('hub_scoped'):
         env['HARNESS_HUB_DIR'] = str(hub(hub_dir))
     kw = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if IS_WIN else {}
     res = subprocess.run(argv, capture_output=True, text=True, encoding='utf-8', errors='replace',
@@ -318,6 +320,9 @@ def _collect_models(name, ad, spec, kind, *, hub_dir=None) -> list:
                 items.append(entry)
         if items and spec.get('effort_suffix_regex'):
             items = _group_by_effort_suffix(items, spec)
+        if spec.get('inherit_efforts'):
+            for item in items:
+                item.setdefault('efforts', list(ad.get('efforts') or []))
     except (OSError, ValueError, subprocess.SubprocessError, BoardError):
         items = []
     return items
@@ -369,7 +374,7 @@ def discover_models(name: str, ad: dict, refresh: bool = False, *, non_blocking:
     spec = ad.get('model_discovery')
     if not isinstance(spec, dict):
         return []
-    cache_key = _model_cache_key(name, ad, spec)
+    cache_key = _model_cache_key(name, ad, spec, hub_dir)
     kind = str(spec.get('kind') or '').strip()
     if kind not in _CLI_MODEL_DISCOVER_KINDS:
         with _MODEL_DISCOVER_LOCK:
@@ -393,11 +398,11 @@ def discover_models(name: str, ad: dict, refresh: bool = False, *, non_blocking:
     return _refresh_model_cache(name, ad, spec, kind, cache_key, key_str, hub_dir)
 
 
-def is_discovering(name: str, ad: dict) -> bool:
+def is_discovering(name: str, ad: dict, *, hub_dir=None) -> bool:
     spec = ad.get('model_discovery')
     if not isinstance(spec, dict):
         return False
-    cache_key = _model_cache_key(name, ad, spec)
+    cache_key = _model_cache_key(name, ad, spec, hub_dir)
     with _MODEL_DISCOVER_LOCK:
         return cache_key in _MODEL_DISCOVER_INFLIGHT
 
@@ -414,7 +419,19 @@ def effective_ctx_window(ad, model=None, observed=None) -> int | None:
     model = model or ad.get('default_model')
     if model:
         name = ad.get('parser') or ad.get('label') or ''
-        for catalog in (discover_models(name, ad), ad.get('model_catalog') or []):
+        spec = ad.get('model_discovery') or {}
+        if spec.get('hub_scoped'):
+            # A context-size lookup must not open the browser. Use the picker cache if populated.
+            key = _model_cache_key(name, ad, spec)
+            with _MODEL_DISCOVER_LOCK:
+                cached = _MODEL_DISCOVER_CACHE.get(key)
+            if not cached:
+                key_str = hashlib.sha256(json.dumps(key).encode('utf-8')).hexdigest()
+                cached = _read_disk_model_cache(None, key_str)
+            items = cached[1] if cached else []
+        else:
+            items = discover_models(name, ad)
+        for catalog in (items, ad.get('model_catalog') or []):
             for item in catalog:
                 if (model in (item.get('id'), item.get('base_id'))
                         or model in (item.get('aliases') or [])
@@ -453,7 +470,7 @@ def adapters_public(refresh: bool = False, *, hub_dir=None, non_blocking: bool =
             api_configured = bool(api_auth.get('configured'))
         if isinstance(v.get('model_discovery'), dict) and (not isinstance(api_spec, dict) or api_configured):
             found = discover_models(k, v, refresh=refresh, non_blocking=non_blocking, hub_dir=hub_dir)
-            if non_blocking and is_discovering(k, v):
+            if non_blocking and is_discovering(k, v, hub_dir=hub_dir):
                 entry['discovering'] = True
             if found:
                 entry['model_catalog'] = found
