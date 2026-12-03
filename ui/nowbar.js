@@ -46,9 +46,7 @@ export function initNowBar(host, store, ui) {
     } else if (L.status === 'running') {
       const norm = usual(L.seat, L.id);
       state = [elapsed == null ? '进行中' : `已 ${span(elapsed)}`, norm == null ? null : `它通常 ${span(norm)}`].filter(Boolean).join(' · ');
-      const last = L.tools[L.tools.length - 1];
-      // a call's summary usually opens with the tool's own name: say it once
-      detail = !last ? L.currentAction || '' : last.text && last.name && String(last.text).startsWith(last.name) ? last.text : [last.name, last.text].filter(Boolean).join(' ');
+      detail = store.doing(L);
     } else state = WORDS[L.status] || L.status;
     return { id: L.id, seat: L.seat, who: store.label(L.seat), what: about(L, turn), state, detail: firstLine(detail) };
   }

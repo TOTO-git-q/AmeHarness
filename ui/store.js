@@ -417,6 +417,18 @@ export class Store extends Bus {
   }
 
   /** Whom a turn waiting for the workspace is waiting for (its waiting_on record), as a phrase for the person. */
+  /** What a turn in flight is doing right now, in the person's words (kit words.live): the call it is inside,
+   *  with the file that call names when it names one. Nothing between calls: the typing dots already say so. */
+  doing(L) {
+    const call = L.tools[L.tools.length - 1];
+    if (!call || call.done) return '';
+    const words = this.state?.words?.live || {};
+    const row = (words.tools || []).find((r) => new RegExp(r.match, 'i').test(call.name || ''));
+    if (!row) return String(words.other || '{name}').replace('{name}', call.name || '');
+    const target = (String(call.text || '').match(/[^\s\\/"'()]+\.[A-Za-z0-9]{1,8}(?=[\s"')]|$)/g) || []).pop();
+    return target || !row.bare ? row.say.replace('{target}', target || '') : row.bare;
+  }
+
   waitingPhrase(waitingOn) {
     const seat = waitingOn?.seat_id;
     return seat ? `在等「${this.label(seat)}」用完工作区` : '在等工作区空出来';

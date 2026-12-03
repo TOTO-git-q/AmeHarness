@@ -175,15 +175,17 @@ body.offline #board { filter: grayscale(.6); }
 .bubble.live { min-width: 120px; }
 .bubble.live > [hidden] { display: none; }
 .live-foot { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
-.live-foot .work-strip { margin: 0; }
+.live-foot .work-strip { flex: 1; min-width: 0; margin: 0; }
 .live-err { margin-top: 4px; padding: 3px 6px; border: var(--ngo-bw) solid var(--ngo-danger); background: var(--ngo-body); color: var(--ngo-danger); font: 12px/1.5 var(--ngo-font-text); white-space: pre-wrap; }
 .live-av { flex: none; margin-top: 18px; }
-.ws-wait { font-size: 12px; color: var(--ngo-ink-purple); }
+.ws-wait { min-width: 0; font-size: 12px; color: var(--ngo-ink-purple); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .j-who { padding-left: 2px; font-size: 12px; line-height: 14px; color: var(--ngo-ink-purple); }
 /* a failed / timed-out / stopped turn: a red pixel strip under its bubble */
 .b-err { display: flex; flex-direction: column; gap: 4px; padding: 5px 8px; background: var(--ngo-body); border: var(--ngo-bw) solid var(--ngo-danger); box-shadow: 3px 3px 0 var(--ngo-danger); }
 .b-err.stopped { border-color: var(--ngo-amber); box-shadow: 3px 3px 0 var(--ngo-amber); }
-.be-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.be-head { display: flex; align-items: center; gap: 6px; min-width: 0; list-style: none; cursor: pointer; }
+.be-d[open] > .be-head { margin-bottom: 4px; }
+.be-d > .be-code, .be-d > .be-more { display: inline-block; margin-right: 6px; }
 .be-head .px-ico { width: 16px; height: 16px; }
 .be-label { font-weight: 400; color: var(--ngo-danger); font-size: 14px; }
 .b-err.stopped .be-label { color: var(--ngo-ink-purple); }
@@ -231,8 +233,17 @@ body.offline #board { filter: grayscale(.6); }
 .ws-cells i { display: block; width: 6px; height: 10px; background: var(--ngo-line-soft); }
 .ws-cells i.done { background: var(--seat); }
 .ws-cells i.run { background: var(--seat); animation: ngo-blink 1s steps(2, end) infinite; }
+.ws-cells.plan { border-style: dashed; }
+.ws-cells.plan i { width: 10px; }
 .ws-cells i.sub { outline: 1px solid var(--ngo-ink-purple); border-radius: 1px; }
-.ws-meta { font: 11.5px/14px var(--hb-mono); color: var(--ngo-ink-purple); white-space: nowrap; }
+.ws-meta { flex: none; font: 11.5px/14px var(--hb-mono); color: var(--ngo-ink-purple); white-space: nowrap; }
+/* a long reply's closed sections: one line each, its own heading as the handle */
+.fold { margin: 2px 0; padding-left: 6px; border-left: 3px solid var(--ngo-line-soft); }
+.fold[open] { border-left-color: var(--ngo-ink-purple); }
+.fold > summary { list-style: none; cursor: pointer; color: var(--ngo-ink-purple); font-weight: 600; }
+.fold > summary::before { content: '\25B8  '; }
+.fold[open] > summary::before { content: '\25BE  '; }
+.fold > summary:hover { background: var(--ngo-body); }
 .chat-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 220px; margin: auto; padding: 24px 12px; }
 .ce-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .ce-name { display: flex; align-items: center; gap: 6px; font-size: 16px; color: var(--ngo-ink-purple); }
@@ -326,6 +337,8 @@ body.offline #board { filter: grayscale(.6); }
 .send-btn.busy { animation: ngo-blink 1s steps(2, end) infinite; }
 .ref-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 220px; height: 24px; padding: 0 4px; background: var(--ngo-body); border: var(--ngo-bw) solid var(--ngo-ink-purple); cursor: pointer; font-size: 12px; }
 .ref-chip:hover { background: var(--ngo-rail); }
+.ref-shot { max-width: 220px; max-height: 124px; object-fit: contain; image-rendering: auto !important; border: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-body); cursor: pointer; }
+.ref-shot:hover { box-shadow: 3px 3px 0 var(--ngo-ink-purple); }
 .ref-thumb { width: 36px; height: 20px; object-fit: cover; image-rendering: auto !important; border: 1px solid var(--ngo-ink-purple); }
 .ref-pin { flex: none; width: 10px; height: 10px; background: var(--ngo-pink-d); border: var(--ngo-bw) solid var(--ngo-ink-purple); }
 .ref-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

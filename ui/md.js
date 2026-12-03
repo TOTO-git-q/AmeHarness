@@ -250,3 +250,41 @@ function blocks(src) {
 export function renderMarkdown(text, cls = '') {
   return h(`div.md${cls ? '.' + cls : ''}`, blocks(text));
 }
+
+/** How deep a rendered block starts a section: a heading by its level, a paragraph that opens in bold as the
+ *  deepest one, anything else 0 (it belongs to the section it follows). */
+function sectionLevel(el) {
+  const head = [...el.classList].map((c) => /^md-h(\d)$/.exec(c)).find(Boolean);
+  if (head) return Number(head[1]);
+  const first = el.firstChild;
+  return el.classList.contains('md-p') && first?.nodeType === 1 && /^(B|STRONG)$/.test(first.tagName) ? 9 : 0;
+}
+
+/** A long reply for someone who will not read all of it: its opening stays, the rest closes into the outline its
+ *  own headings give (deeper headings nest inside shallower ones). `policy` is the kit's words.reading. */
+export function folded(md, policy) {
+  const all = [...md.children];
+  if (!policy?.fold_after || md.textContent.length <= policy.fold_after || all.length < 3) return md;
+  const firstHead = all.findIndex((el, i) => i > 0 && sectionLevel(el));
+  const lead = all.slice(0, firstHead < 0 ? 1 : firstHead);
+  const stack = [{ level: 0, body: h('div.md', lead) }];
+  let loose = null; // a closed stretch that has no heading of its own
+  for (const el of all.slice(lead.length)) {
+    const level = sectionLevel(el);
+    if (!level && stack.length === 1) {
+      if (!loose) { loose = h('details.fold', h('summary')); stack[0].body.append(loose); }
+      loose.append(el);
+      loose.firstChild.textContent = String(policy.rest || '').replace('{n}', loose.children.length - 1);
+      continue;
+    }
+    if (!level) { stack[stack.length - 1].body.append(el); continue; }
+    loose = null;
+    while (stack.length > 1 && stack[stack.length - 1].level >= level) stack.pop();
+    const title = level === 9 ? el.firstChild.textContent.replace(/[：:\s]+$/, '') : el.textContent;
+    const section = h('details.fold', h('summary', title));
+    if (level === 9) section.append(el);
+    stack[stack.length - 1].body.append(section);
+    stack.push({ level, body: section });
+  }
+  return stack[0].body;
+}

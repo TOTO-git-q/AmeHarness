@@ -7,11 +7,11 @@
 // entry in seq order (who -> whom, delegations and reports between seats, decisions with their state and keys, pins,
 // asks). 沟通 is the filtered view (what concerns `you`); 黑板 is the log itself minus the bookkeeping `mark` entries.
 import { h, fill, HUMAN, seatColor, fmtTime, fmtNum, icon, rafThrottle, basename, IN_FLIGHT } from './util.js';
-import { avatar, meters, typing, envelopes, seatTip, kv, asksForYou, toolCells } from './seatviz.js';
+import { avatar, meters, typing, envelopes, seatTip, kv, asksForYou, toolCells, planCells } from './seatviz.js';
 import { modelDisplay, modelName, effortPlan, effortOfModel, seatSwitch, openModelPickerPopover, labelFollowsModel } from './modelpicker.js';
 import { initNowBar } from './nowbar.js';
 import { receiptOf, receiptCard } from './receipt.js';
-import { renderMarkdown } from './md.js';
+import { renderMarkdown, folded } from './md.js';
 import { stateWord, opsFor, opKey } from './words.js';
 import { tip } from './tip.js';
 import { toast } from './toast.js';
@@ -250,11 +250,14 @@ export function initChat(root, store, ui) {
   const emptyReply = (e, text = shown(e)) => replyToYou(e) && !text.trim() && !(e.refs || []).some(Boolean) &&
     !failedOf(e) && !markerCount(e) && !proposalsFor(e.seq).length;
 
-  /** A failed / timed-out / stopped turn says so: what happened, its exit code, the error, and a way to its stderr. */
-  function errBar(e) {
+  /** A turn that did not finish says so in one line; what the machine said about it (exit code, error text, the way
+   *  to its stderr) opens under that line. What the person can do about it stays in sight. */
+  const sameFailure = (a, b) => a.from === b.from && failedOf(a) && failedOf(b) && !shown(a).trim() && !shown(b).trim() &&
+    replyStatus(a) === replyStatus(b) && (a.data?.error || '') === (b.data?.error || '');
+  function errBar(e, times = 1) {
     const d = e.data || {};
     const status = replyStatus(e);
-    const label = STATUS_WORD[status] || '执行出错';
+    const label = (STATUS_WORD[status] || '执行出错') + (times > 1 ? ` ×${times}` : '');
     const detail = d.error || d.receipt?.blocker;
     const more = d.turn ? h('button.be-more', { type: 'button', onclick: (ev) => { ev.stopPropagation(); ui.inspectTurn?.(d.turn, 'stderr'); } }, '查看 stderr / 详情 ›') : null;
     // What a failed turn offers follows from what ran it (the adapter that turn used), never from the error's wording:
@@ -268,11 +271,13 @@ export function initChat(root, store, ui) {
       ? h('button.be-more', { type: 'button', onclick: (ev) => { ev.stopPropagation(); ui.openProviders(harness, ev.currentTarget); } }, '配置 API 密钥 ›')
       : null;
     return h(`div.b-err${status === 'stopped' ? '.stopped' : ''}`,
-      h('div.be-head', icon('warning', 16), h('b.be-label', label), d.exit_code != null ? h('span.be-code', `退出码 ${d.exit_code}`) : null, h('span.grow'), more, browser, apiCfg),
-      detail ? h('div.be-text', String(detail).slice(0, 1200)) : null);
+      h('details.be-d', h('summary.be-head', status === 'stopped' ? null : icon('warning', 16), h('b.be-label', label)),
+        d.exit_code != null ? h('span.be-code', `退出码 ${d.exit_code}`) : null,
+        detail ? h('div.be-text', String(detail).slice(0, 1200)) : null, more),
+      browser, apiCfg);
   }
 
-  function bubble(e) {
+  function bubble(e, times = 1) {
     const me = e.from === HUMAN;
     const text = shown(e);
     if (emptyReply(e, text)) {
@@ -284,18 +289,18 @@ export function initChat(root, store, ui) {
     if (!me && e.kind === 'ask') kids.push(h('span.q-mark', '?'));
     if (me) kids.push(text);
     else if (receiptOf(e)) kids.push(receiptCard(e, ui, { open: true }));
-    else if (text) kids.push(renderMarkdown(text));
+    else if (text) kids.push(folded(renderMarkdown(text), store.state?.words?.reading));
     let b = null;
     if (text || refs.length || (!me && e.kind === 'ask')) {
       b = h(`div.bubble${me ? '.me' : ''}`, kids);
-      if (refs.length) b.append(h('div.b-refs', refs.map((r) => refChip(r, false))));
+      if (refs.length) b.append(h('div.b-refs', refs.map((r) => (me ? refChip(r, false) : refShot(r)))));
       tip(b, () => kv([['seq', e.seq], ['from', e.from], ['to', (e.to || []).join(', ')], ['kind', e.kind], ['ts', fmtTime(e.ts)], e.re != null ? ['re', '#' + e.re] : null, e.data?.turn ? ['turn', e.data.turn] : null]), { delay: 900 });
     }
     // decisions / pins a reply carried are shown where they belong (topology, pins), not as dots here
     const extra = [];
     const dv = me ? deliveryOf(e) : null;
     if (dv) extra.push(h(`div.b-deliv.${dv}`, stateWord(store, 'msg', dv)));
-    if (!me && failedOf(e)) extra.push(errBar(e));
+    if (!me && failedOf(e)) extra.push(errBar(e, times));
     if (isOpenAsk(e)) extra.push(answerField(e));
     const props = proposalsFor(e.seq);
     if (props.length) extra.push(h('div.props', props.map((p) => {
@@ -487,13 +492,20 @@ export function initChat(root, store, ui) {
     try {
       if (S.mode === 'board') { withIdx(paintBoard); return; }
       withIdx(() => {
-        const items = store.entries.filter((e) => visible(e) && hasContent(e));
+        // a run of turns that failed the same way is one line with a count, not a column of the same line
+        const runs = new Map();
+        const items = store.entries.filter((e) => visible(e) && hasContent(e)).filter((e, i, all) => {
+          const times = runs.get(e.seq) || 1;
+          const again = all[i + 1] && sameFailure(e, all[i + 1]);
+          runs.set(again ? all[i + 1].seq : e.seq, times + (again ? 1 : 0));
+          return !again;
+        });
         const active = recipient() || '';
         // everything a bubble shows besides its own immutable entry; a bubble whose key is unchanged is reused as is
         const who = store.identity; // a bubble names its writer and, for my own messages, the seats it went to
         const keyOf = (e) => [e.seq, replyToYou(e) && emptyReply(e) ? '-' : '', isOpenAsk(e) ? '?' : '', deliveryOf(e) || '',
           proposalsFor(e.seq).map((p) => p.seq).join('.'), who, whoOf(e.from, e.data?.turn), store.archived ? 'A' : ''].join('|');
-        const keys = items.map(keyOf);
+        const keys = items.map((e) => keyOf(e) + '|' + runs.get(e.seq));
         // the view's name is part of the signature: switching back from 黑板 always repaints, even with no messages
         const want = 'chat|' + keys.join(',') + '|' + active + '|' + (items.length ? '' : modelSig(active)) + '|' + (S.optSend ? S.optSend.id : '');
         if (flow.dataset.sig === want) return;
@@ -503,7 +515,7 @@ export function initChat(root, store, ui) {
         const nodes = items.map((e, i) => {
           const c = S.bubbles.get(e.seq);
           if (c && c.k === keys[i]) return c.el;
-          const el = bubble(e);
+          const el = bubble(e, runs.get(e.seq));
           S.bubbles.set(e.seq, { k: keys[i], el });
           return el;
         });
@@ -555,7 +567,9 @@ export function initChat(root, store, ui) {
     const stop = h('button.live-stop', { type: 'button' }, h('i.sq'), '停止');
     stop.onclick = (e) => { e.stopPropagation(); stop.disabled = true; ui.stopTurn(L.seat, L.id); };
     tip(stop, () => h('div.tip-text', '立刻打断这个回合'));
-    const b = h('div.bubble.live', textHost, errHost, stallHost, h('div.live-foot', strip, h('span.grow'), stop));
+    // the numbers behind the strip (how much it holds in mind, how much of that was already cached) are a hover away
+    tip(strip, () => { const u = S.liveRows.get(L.id)?.usage; return u ? kv([['上下文', fmtNum(u.ctx)], ['缓存命中', u.hit == null ? '—' : u.hit + '%']]) : null; });
+    const b = h('div.bubble.live', textHost, errHost, stallHost, h('div.live-foot', strip, stop));
     const avHost = h('span.live-av');
     const whoEl = h('div.j-who');
     const el = h('div.jrow.live', { dataset: { turn: L.id } }, avHost, h('div.jcol', whoEl, b));
@@ -591,17 +605,21 @@ export function initChat(root, store, ui) {
         R.stallHost.textContent = blockTxt;
       }
       let metaText = '';
+      let planned = null; // a plan with a known length is drawn as cells; metaText still carries it for the repaint key
       if (!slot || slot.rank > 40) {
         if (slot && slot.rank === 50) metaText = slot.text;
         else if (L.plan && (L.plan.total || L.plan.current)) {
           metaText = L.plan.total ? `计划 ${L.plan.done ?? 0}/${L.plan.total}` : `计划 ${String(L.plan.current).slice(0, 24)}`;
-        } else if (L.callUsage) {
-          const u = L.callUsage;
-          const ctx = Number(u.ctx_tokens ?? (Number(u.input || u.input_tokens || 0) + Number(u.cache_read || u.cache_read_tokens || 0) + Number(u.cache_write || u.cache_write_tokens || 0)));
-          const cr = Number(u.cache_read ?? u.cache_read_tokens ?? 0);
-          if (ctx > 0) metaText = cr > 0 ? `${fmtNum(ctx)} · 命中 ${Math.round((cr / ctx) * 100)}%` : fmtNum(ctx);
+          if (L.plan.total) planned = L.plan;
         }
       }
+      if (L.callUsage) {
+        const u = L.callUsage;
+        const ctx = Number(u.ctx_tokens ?? (Number(u.input || u.input_tokens || 0) + Number(u.cache_read || u.cache_read_tokens || 0) + Number(u.cache_write || u.cache_write_tokens || 0)));
+        const cr = Number(u.cache_read ?? u.cache_read_tokens ?? 0);
+        R.usage = ctx > 0 ? { ctx, hit: cr > 0 ? Math.round((cr / ctx) * 100) : null } : null;
+      }
+      const doing = queued || waitWs ? '' : store.doing(L);
       // the name follows the seat while the turn runs: a seat renamed mid-turn is not left under its old name
       const who = whoOf(L.seat, L.id);
       if (R.who !== who) { R.who = who; R.whoEl.textContent = who; }
@@ -609,14 +627,14 @@ export function initChat(root, store, ui) {
       if (R.av !== avKey) { R.av = avKey; fill(R.avHost, avatar(L.seat, who, { size: 28, running: !queued && !waitWs })); }
       R.strip.style.setProperty('--seat', seatColor(L.seat));
       const waitText = waitWs ? store.waitingPhrase(L.waiting_on) : '';
-      const stripSig = `${L.status}|${L.tools.length}|${L.tools.length && L.tools[L.tools.length - 1].done}|${L.tools.some((x) => x.subagent)}|${L.currentAction || ''}|${metaText}|${waitText}`;
+      const stripSig = `${L.status}|${L.tools.length}|${L.tools.length && L.tools[L.tools.length - 1].done}|${L.tools.some((x) => x.subagent)}|${doing}|${metaText}|${waitText}`;
       if (R.stripSig !== stripSig) {
         R.stripSig = stripSig;
         fill(R.strip,
           queued || waitWs ? null : toolCells(L.tools, { ahead: Math.max(2, 6 - L.tools.length), tipFor: (t) => kv([['tool', t.name || '—'], ['', t.text || '']]) }),
           queued ? [icon('hourglass', 16), h('span.ws-wait', '排队等待中')]
             : waitWs ? [icon('hourglass', 16), h('span.ws-wait', waitText)]
-              : [typing(), L.currentAction ? h('span.ws-wait', L.currentAction) : null, metaText ? h('span.ws-meta', metaText) : null]);
+              : [typing(), doing ? h('span.ws-wait', doing) : null, planned ? planCells(planned) : metaText ? h('span.ws-meta', metaText) : null]);
       }
       R.stop.disabled = store.archived;
       want.push(R.el);
@@ -734,6 +752,16 @@ export function initChat(root, store, ui) {
   };
   tip(effortBtn, () => h('div.tip-text', '推理档位'));
 
+  /** What a seat's reply points at, drawn when it can be drawn. The browser decides whether the file is a picture
+   *  (its chip comes back when it is not), so nothing here goes by file names. */
+  function refShot(r) {
+    if (!r.path || r.image_url || r._thumb) return refChip(r, false);
+    const shot = h('img.ref-shot', { src: store.api.fsUrl(r.path, r.step ?? 'live'), alt: '', loading: 'lazy' });
+    tip(shot, () => kv([['文件', r.path]], '点击在舞台上打开'));
+    shot.onclick = () => ui.openRef(r);
+    shot.onerror = () => shot.replaceWith(refChip(r, false));
+    return shot;
+  }
   function refChip(r, removable, onRemove) {
     const name = r._name || basename(String(r.path || r.url || r.image || ''));
     const chip = h('span.ref-chip', r.image_url || r._thumb ? h('img.ref-thumb', { src: r._thumb || r.image_url, alt: '' }) : h('span.ref-pin'),

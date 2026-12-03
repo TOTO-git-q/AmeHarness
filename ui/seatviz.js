@@ -75,6 +75,17 @@ export function toolCells(tools, { max = 24, ahead = 0, tipFor = null } = {}) {
   return h('span.ws-cells', cells);
 }
 
+/** A plan's progress drawn, not written: one cell per step (grouped past `max`), the finished ones filled and the
+ *  one in hand blinking. The numbers and the step's name are a hover away. */
+export function planCells(plan, { max = 16 } = {}) {
+  const total = Number(plan.total) || 0;
+  const done = Math.min(total, Number(plan.done) || 0);
+  const per = Math.max(1, Math.ceil(total / max));
+  const cells = [];
+  for (let i = 0; i < total; i += per) cells.push(h(i + per <= done ? 'i.done' : i <= done ? 'i.run' : 'i'));
+  return tip(h('span.ws-cells.plan', cells), () => kv([['计划', `${done}/${total}`], plan.current ? ['正在做', String(plan.current).slice(0, 60)] : null]));
+}
+
 export function envelopes(n) {
   if (!n) return null;
   const k = Math.min(n, 4);
