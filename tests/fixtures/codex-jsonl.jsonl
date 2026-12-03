@@ -1,4 +1,0 @@
-{"type":"thread.started","thread_id":"01a22208-8769-70f3-b269-f0c111358b00"}
-{"type":"turn.started"}
-{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"3 + 3 = 6."}}
-{"type":"turn.completed","usage":{"input_tokens":15010,"cached_input_tokens":11648,"cache_write_input_tokens":0,"output_tokens":12,"reasoning_output_tokens":0}}
