@@ -127,6 +127,12 @@ export function asksForYou(store, id) {
 export function turnLoad(t) { const u = t?.usage || {}; return Number(u.input || 0) + Number(u.cache_read || 0) + Number(u.cache_write || 0); }
 export function turnHit(t) { const tot = turnLoad(t); return tot ? Number(t.usage?.cache_read || 0) / tot : null; }
 
+/** What a turn cost at API prices, where its CLI reports it (usage.cost_usd), else null. Nobody on a subscription is
+ *  billed this, but it is the one figure that compares turns honestly: token counts are swamped by cached reads (a turn
+ *  can read 60 million cached tokens and still be cheap per token). */
+export function turnCost(t) { const c = t?.usage?.cost_usd; return c == null || !Number.isFinite(Number(c)) ? null : Number(c); }
+export const fmtCost = (c) => (c == null ? '—' : '$' + (c < 10 ? c.toFixed(2) : c.toFixed(1)));
+
 /** A stepped bar history (one bar per turn), newest on the right; `hot` marks bars (e.g. the running turn). */
 export function barGraph(vals, { max = null, slots = null, tips = null, onClick = null, hot = null } = {}) {
   slots = slots || Math.min(20, Math.max(8, vals.length));

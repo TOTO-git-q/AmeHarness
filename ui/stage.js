@@ -5,9 +5,10 @@
 // two same-lens frames stacked at the same size, a draggable divider uncovering one over the other.
 import { h, fill, seatColor, samePath, pathKey, basename, isUrl, shortName, icon, clamp, rafThrottle, normPath, fmtTime, fmtBytes, pxImg, debounce } from './util.js';
 import { tip, hideTip } from './tip.js';
-import { kv, avatar } from './seatviz.js';
+import { kv, avatar, turnCost, fmtCost } from './seatviz.js';
 import { toast } from './toast.js';
 import { anchoredPopup, toggleWindow } from './windows.js';
+import { inline } from './md.js';
 
 const MIME = {
   html: 'text/html', htm: 'text/html', css: 'text/css', js: 'text/javascript', mjs: 'text/javascript', json: 'application/json',
@@ -74,6 +75,16 @@ export function candidates(lenses, t) {
     .sort((a, b) => b.score[0] - a.score[0] || b.score[1] - a.score[1] || String(a.lens.id).localeCompare(b.lens.id))
     .map((x) => x.lens);
 }
+/** How much a target is worth putting in front of the person, as [glance, lens priority]. glance: the lens shows it
+ *  as something to look at (a picture, a page, a document) rather than to read. A lens says so in lens.json `glance`:
+ *  true for everything it opens, or a match-shaped subset of it. Nothing opens it: null. */
+export function followRank(lenses, t) {
+  const lens = candidates(lenses, t)[0];
+  if (!lens) return null;
+  const g = lens.glance;
+  return [g === true || (!!g && !!lensScore({ match: g }, t)) ? 1 : 0, Number(lens.priority) || 0];
+}
+const rankDiff = (a, b) => a[0] - b[0] || a[1] - b[1];
 /** lens.json.icon: an image path (relative to the lens base, shown at an integer pixel scale) or a glyph. */
 export function lensIcon(lens, slot = 32) {
   const ic = lens && lens.icon;
@@ -538,19 +549,48 @@ export function initStage(root, store, ui) {
     row.onclick = () => open(t, { step: null });
     return row;
   }
-  /** One piece of work: who did it, what it was asked, how many files; click opens it, click again folds it. */
-  function taskCard(k, items, i) {
+  /** What a turn pointed its reader at (task.declared: its [show] lines, its receipt's artifacts), in its own order:
+   *  a file is one item; a folder is {dir, inside} holding every listed file below it. */
+  function pointedAt(k, byKey) {
+    return (k.declared || []).map((d) => {
+      const key = pathKey(d);
+      const hit = byKey.get(key);
+      if (hit) return hit;
+      const inside = [...byKey].filter(([p]) => p.startsWith(key + '/')).map(([, x]) => x).sort((a, b) => a.t.name.localeCompare(b.t.name));
+      return inside.length ? { dir: d, inside } : { t: normTarget(d), a: null, raw: null };
+    });
+  }
+  /** One piece of work: who did it, what it was about, how many files. What it pointed at comes first, then the rest
+   *  of what it changed; click opens the card, click again folds it. */
+  function taskCard(k, shown, rest, i) {
     const key = k.turn || '';
     const open = R.openTasks.has(key) ? R.openTasks.get(key) : (k.live || i === 0);
     const who = k.seat ? store.label(k.seat) : '';
     const when = (k.ended || k.started || k.last_ts) ? fmtTime(k.ended || k.started || k.last_ts).slice(-8, -3) : '';
+    const count = rest.length + shown.reduce((n, x) => n + (x.dir ? x.inside.length : 1), 0);
+    const cost = turnCost(store.turnById(key));
     const head = h(`button.task-h${k.live ? '.live' : ''}${open ? '.open' : ''}${S.hintSeat && k.seat === S.hintSeat ? '.hint' : ''}`,
       { dataset: { turn: key, seat: k.seat || '' }, style: { '--seat': k.seat ? seatColor(k.seat) : 'var(--ngo-muted)' } },
-      h('span.task-top', h('span.task-who', who || '—'), h('span.task-when', when), h('span.task-n', String(items.length))),
-      h('span.task-title', k.title || k.label || ''));
-    tip(head, () => kv([['turn', k.turn || '—'], ['seat', who || '—'], ['status', k.status || '—'], k.from ? ['from', store.label(k.from)] : null, k.trigger != null ? ['trigger', '#' + k.trigger] : null]), { delay: 700 });
+      h('span.task-top', h('span.task-who', who || '—'), h('span.task-when', when), cost != null ? h('span.task-when', fmtCost(cost)) : null, h('span.task-n', String(count))),
+      h('span.task-title', inline(k.title || k.label || '')));
+    tip(head, () => kv([['turn', k.turn || '—'], ['seat', who || '—'], ['status', k.status || '—'], k.from ? ['from', store.label(k.from)] : null, k.trigger != null ? ['trigger', '#' + k.trigger] : null,
+      cost != null ? ['花费（按 API 价折算）', fmtCost(cost)] : null]), { delay: 700 });
     head.onclick = () => { R.openTasks.set(key, !open); paintRail(); };
-    return h('div.task', head, open ? h('div.task-files', items.map((it) => fileRow(it, { dir: false }))) : null);
+    if (!open) return h('div.task', head);
+    const rows = [];
+    for (const x of shown) {
+      if (!x.dir) { rows.push(fileRow(x, { dir: false })); continue; }
+      const dkey = key + ':' + pathKey(x.dir);
+      const dopen = R.openDirs.has(dkey) ? R.openDirs.get(dkey) : true; // it was pointed at: start unfolded
+      const dh = h(`button.dir-h${dopen ? '.open' : ''}`, { style: { '--depth': 0 } }, h('span.dir-chev'), h('span.dir-name', basename(x.dir)), h('span.task-n', String(x.inside.length)));
+      dh.onclick = () => { R.openDirs.set(dkey, !dopen); paintRail(); };
+      rows.push(dh);
+      if (dopen) for (const it of x.inside) { const r = fileRow(it, { dir: false }); r.style.setProperty('--depth', 1); rows.push(r); }
+    }
+    return h('div.task', head,
+      rows.length ? h('div.task-files.shown', rows) : null,
+      rows.length && rest.length ? h('div.rail-sep') : null,
+      rest.length ? h('div.task-files', rest.map((it) => fileRow(it, { dir: false }))) : null);
   }
   /** Folders as a tree: the project's own files under its folder name, a turn's products under that turn. */
   function dirTree(items) {
@@ -607,9 +647,12 @@ export function initStage(root, store, ui) {
       const tasks = (store.topology.tasks || []).filter((k) => !sel || k.seat === sel);
       const used = new Set();
       body = tasks.map((k, i) => {
-        const its = k.files.map((p) => byKey.get(pathKey(p))).filter(Boolean);
-        its.forEach((x) => used.add(x.t.key));
-        return its.length ? taskCard(k, its, i) : null;
+        const shown = pointedAt(k, byKey);
+        const taken = new Set(shown.flatMap((x) => (x.dir ? x.inside : [x])).map((x) => x.t.key));
+        const rest = k.files.map((p) => byKey.get(pathKey(p))).filter((x) => x && !taken.has(x.t.key));
+        for (const key of taken) used.add(key);
+        rest.forEach((x) => used.add(x.t.key));
+        return shown.length || rest.length ? taskCard(k, shown, rest, i) : null;
       });
       // files the kernel offers that no turn made (session URLs, a file opened by search) stay reachable
       const loose = sel ? [] : items.filter((x) => !used.has(x.t.key));
@@ -619,6 +662,7 @@ export function initStage(root, store, ui) {
     fill(railList, body);
     rail.classList.toggle('empty', !items.length && !S.target && !canBrowse);
     ui.wires();
+    showPointed();
   }
   /* the search also reaches every file of the workspace (the kernel's ?all=1 listing), not only the rail's own */
   let canBrowse = false;
@@ -1183,6 +1227,48 @@ export function initStage(root, store, ui) {
     for (const c of tlTrack.querySelectorAll('.tl-cell')) c.classList.toggle('hint', !!seat && store.steps.find((x) => x.n === Number(c.dataset.n))?.seat === seat);
   }
 
+  /** Of these targets, the one most worth looking at (followRank; the earliest wins a tie). */
+  function mostWorthLooking(targets) {
+    let best = null;
+    for (const t of targets) { const rank = t && followRank(lensList(), t); if (rank && (!best || rankDiff(rank, best.rank) > 0)) best = { t, rank }; }
+    return best;
+  }
+  /** Of what a reply pointed at (paths, folders, web addresses), the one to put on stage: the most worth looking
+   *  at, the reply's own order breaking ties. null while a folder it named has not reached the rail yet. */
+  function pickPointed(paths) {
+    const items = fileItems().filter((x) => x.t.path);
+    const targets = [];
+    for (const raw of paths) {
+      if (isUrl(raw)) { targets.push(normTarget({ kind: 'url', url: raw })); continue; }
+      const key = pathKey(raw);
+      const exact = items.find((x) => pathKey(x.t.path) === key);
+      const inside = exact ? [exact] : items.filter((x) => pathKey(x.t.path).startsWith(key + '/'));
+      if (inside.length) targets.push(...inside.map((x) => x.t));
+      else if (/\.[a-z0-9]{1,8}$/i.test(basename(raw))) targets.push(normTarget(raw)); // a file the rail does not list
+    }
+    return mostWorthLooking(targets)?.t || targets[0] || null;
+  }
+  function showPointed() {
+    if (!S.pointed || !S.follow || S.viewStep != null || S.hoverSaved) return;
+    const t = pickPointed(S.pointed);
+    if (!t) return; // paintRail tries again once the rail has the folder's files
+    S.pointed = null;
+    open(t, { step: null });
+  }
+  /** What to put on stage when a session opens: what its newest turn pointed at, else the newest changed file a lens
+   *  really renders, else the first thing the rail lists. */
+  function newestWorthShowing(maxStep = null) {
+    if (maxStep == null) for (const k of store.topology.tasks || []) {
+      const t = (k.declared || []).length ? pickPointed(k.declared) : null;
+      if (t) return t;
+    }
+    for (const s of [...store.steps].reverse()) {
+      if (s.baseline || (maxStep != null && s.n > maxStep)) continue;
+      const best = mostWorthLooking((s.files || []).filter((f) => f.change !== 'D').map(normTarget));
+      if (best && best.rank[1] > 0) return best.t;
+    }
+    return store.targets[0] ? normTarget(store.targets[0]) : null;
+  }
   function onNewStep(step) {
     paintTimeline(true);
     if (!step) return;
@@ -1190,9 +1276,11 @@ export function initStage(root, store, ui) {
     const files = (step.files || []).filter((f) => f.change !== 'D');
     const touchesCur = S.target && S.target.kind === 'file' && files.some((f) => samePath(f.path, S.target.path));
     if (S.follow && !touchesCur) {
-      let best = null, bestP = -Infinity;
-      for (const f of files) { const l = candidates(lensList(), normTarget(f))[0]; const p = l ? Number(l.priority) || 0 : -Infinity; if (p > bestP) { best = f; bestP = p; } }
-      if (best && (bestP > 0 || !S.target)) { S.target = normTarget(best); S.compare = false; ui.layout?.autoOpenStage?.(); load(); return; }
+      // A newly written file takes the stage only when it is at least as much worth looking at as what is on it
+      // (followRank): a picture replaces anything, a log never pushes a picture off.
+      const best = mostWorthLooking(files.map(normTarget));
+      const cur = S.target ? followRank(lensList(), S.target) : null;
+      if (best && (!cur || (best.rank[1] > 0 && rankDiff(best.rank, cur) >= 0))) { S.target = best.t; S.compare = false; ui.layout?.autoOpenStage?.(); load(); return; }
     }
     if (files.length) ui.layout?.autoOpenStage?.();
     if (touchesCur || !S.target) load(); else paintBar();
@@ -1212,6 +1300,13 @@ export function initStage(root, store, ui) {
     if (sig !== liveTurns) { liveTurns = sig; paintRail(); }
   }));
   store.on('entry', (e) => { if ((e.refs || []).length) pushAnnotations(); });
+  // A reply that points at things puts the one most worth looking at on stage (pickPointed), unless the person is
+  // looking back at an earlier step. A folder's files reach the rail a moment after the reply, so the request waits
+  // until the rail has them.
+  store.on('entry', (e) => {
+    const pointed = [...(e.refs || []).map((r) => r.path || r.url), ...(e.data?.receipt?.artifact_paths || [])].filter(Boolean);
+    if (pointed.length && e.data?.turn) { S.pointed = pointed; showPointed(); }
+  });
   store.on('lenses', () => {
     paintRail();
     if (!S.target) return;
@@ -1224,13 +1319,8 @@ export function initStage(root, store, ui) {
     setMode('files');
     S.target = null; S.viewStep = null; S.compare = false; S.states.clear(); S.hoverSaved = null; S.temp = null;
     R.far = null; R.farQ = '';
-    const recent = [...store.steps].reverse().filter((s) => !s.baseline);
-    outer: for (const s of recent) for (const f of s.files || []) {
-      if (f.change === 'D') continue;
-      const l = candidates(lensList(), normTarget(f))[0];
-      if (l && (Number(l.priority) || 0) > 0) { S.target = normTarget(f); break outer; }
-    }
-    if (!S.target && store.targets[0]) S.target = normTarget(store.targets[0]);
+    S.pointed = null;
+    S.target = newestWorthShowing();
     store.api.targetsAll('', 1).then((r) => { canBrowse = !!r; paintRail(); }).catch(() => {});
     load();
   });
@@ -1242,15 +1332,7 @@ export function initStage(root, store, ui) {
     const openP = P.get('open');
     let t = null;
     if (openP) t = store.targets.map(normTarget).find((x) => x.key === normTarget(openP).key) || normTarget(openP);
-    else {
-      const recent = [...store.steps].reverse().filter((s) => !s.baseline && (S.viewStep == null || s.n <= S.viewStep));
-      outer: for (const s of recent) for (const f of s.files || []) {
-        if (f.change === 'D') continue;
-        const l = candidates(lensList(), normTarget(f))[0];
-        if (l && (Number(l.priority) || 0) > 0) { t = normTarget(f); break outer; }
-      }
-      if (!t && store.targets[0]) t = normTarget(store.targets[0]);
-    }
+    else t = newestWorthShowing(S.viewStep);
     S.target = t;
     if (P.get('focus') && t) S.pendingFocus = { locator: P.get('focus'), anchor: null };
     if (P.get('compare') === '1') S.compare = true;

@@ -5,6 +5,7 @@
   "version": "1.0.0",
   "entry": "view.html",
   "priority": 20,
+  "glance": {"mime": ["image/*", "application/pdf"]},
   "match": {
     "ext": [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".pdf",
             ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".json", ".jsonl", ".md", ".txt", ".log", ".css", ".scss",

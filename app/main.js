@@ -9,7 +9,7 @@
 // and only while we still hold the live child handle (a child that has exited is forgotten at once: its PID may
 // already belong to someone else).
 'use strict';
-const { app, BrowserWindow, Menu, shell, ipcMain, dialog, Tray, nativeImage, screen } = require('electron');
+const { app, BrowserWindow, Menu, shell, ipcMain, dialog, Tray, nativeImage, screen, Notification } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -318,6 +318,26 @@ ipcMain.handle('hb:pickDir', async (e, opts) => {
   return r.canceled || !r.filePaths || !r.filePaths.length ? null : r.filePaths[0];
 });
 
+// Something now needs the person (ui/notify.js decides what counts). Shown only while the workbench is not in front,
+// never in the shell's own automated runs; clicking it brings the window back. On Windows it goes through the tray
+// icon, which needs no installed shortcut and respects the system's quiet hours.
+const notes = new Set(); // keeps a shown Notification alive until it is clicked or goes away
+ipcMain.on('hb:notify', (e, note) => {
+  if (HEADLESS || e.senderFrame !== e.sender.mainFrame) return;
+  const win = BrowserWindow.fromWebContents(e.sender);
+  if (!win || (win.isVisible() && !win.isMinimized() && win.isFocused())) return;
+  const title = String((WORDS.notify || {})[note && note.kind] || '').replace('{who}', String((note && note.who) || ''));
+  if (!title) return;
+  const body = String((note && note.text) || '');
+  if (process.platform === 'win32' && tray.icon) { tray.icon.displayBalloon({ title, content: body || title, icon: nativeImage.createFromPath(ICON_PNG), respectQuietTime: true }); return; }
+  if (!Notification.isSupported()) return;
+  const n = new Notification({ title, body });
+  notes.add(n);
+  n.on('click', () => { notes.delete(n); showMain(); });
+  n.on('close', () => notes.delete(n));
+  n.show();
+});
+
 /* ---------------------------------------------------------------- tray + background */
 // Closing the workbench only hides it: the kernel and every running turn keep going, the tray icon brings the window
 // back, and only the tray's quit ends the app. The tray's words are data (app/shell.json).
@@ -348,6 +368,7 @@ function startTray(win) {
   tray.icon = new Tray(nativeImage.createFromPath(ICON));
   tray.icon.setToolTip(W('tray'));
   tray.icon.on('click', showMain);
+  tray.icon.on('balloon-click', showMain);
   paintTrayMenu();
   win.on('close', (e) => {
     if (tray.quitting) return;

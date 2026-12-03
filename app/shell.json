@@ -1,9 +1,15 @@
 {
-  "_doc": "Words of the desktop shell's tray (app/main.js): tooltip and menu items.",
+  "_doc": "Words of the desktop shell (app/main.js): the tray's tooltip and menu items, and notify = the title of the OS notification for each kind of call for attention the workbench reports ({who} = the seat's name).",
   "words": {
     "tray": "AmeHarness",
     "open": "打开 AmeHarness",
     "autostart": "开机时在后台启动",
-    "quit": "退出"
+    "quit": "退出",
+    "notify": {
+      "reply": "{who} 回复你了",
+      "ask": "{who} 在等你回答",
+      "failed": "{who} 这一轮没做成",
+      "notice": "AmeHarness 提醒"
+    }
   }
 }

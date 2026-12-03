@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>video lens</title>
+<link rel="stylesheet" href="../_sdk/lens.css">
+<style>
+  body { display: flex; flex-direction: column; }
+  .bar { flex: 0 0 auto; display: flex; align-items: center; gap: 10px; height: 30px; padding: 0 12px; background: var(--hb-surface); border-bottom: 1px solid var(--hb-border); font-size: 12px; color: var(--hb-muted); white-space: nowrap; }
+  .bar b { color: var(--hb-text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+  #stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: var(--hb-bg); }
+  video { max-width: 100%; max-height: 100%; background: #000; }
+  .err { margin: 40px; color: var(--hb-removed); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="bar"><b id="name">—</b><span id="meta"></span></div>
+<div id="stage"></div>
+<script src="../_sdk/lens.js"></script>
+<script>
+/* Video lens: plays the file with the browser's own player. It starts muted (a recording that suddenly makes noise in
+   a workbench is unwelcome) and keeps its position when the same file is loaded again. */
+(function () {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  let key = null;
+  const size = (n) => (n == null ? '' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB');
+  const clock = (s) => (Number.isFinite(s) ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}` : '');
+
+  HBLens.onLoad((msg) => new Promise((resolve, reject) => {
+    const t = msg.target || {};
+    const newKey = String(t.url || t.path || '');
+    const old = $('stage').querySelector('video');
+    const at = old && newKey === key ? old.currentTime : (msg.state && msg.state.key === newKey ? msg.state.at : 0);
+    key = newKey;
+    $('name').textContent = t.name || t.path || '—';
+    const video = document.createElement('video');
+    video.controls = true; video.muted = true; video.playsInline = true; video.preload = 'metadata';
+    video.addEventListener('loadedmetadata', () => {
+      if (at) video.currentTime = Math.min(at, video.duration || at);
+      $('meta').textContent = [`${video.videoWidth} × ${video.videoHeight}`, clock(video.duration), size(t.size)].filter(Boolean).join(' · ');
+      resolve({ kind: 'video', width: video.videoWidth, height: video.videoHeight, seconds: video.duration });
+    }, { once: true });
+    video.addEventListener('error', () => {
+      const note = document.createElement('div'); note.className = 'err'; note.textContent = '这个视频浏览器放不了（编码不支持或文件不完整）。';
+      $('stage').replaceChildren(note);
+      reject(new Error('video could not be decoded'));
+    }, { once: true });
+    video.addEventListener('timeupdate', () => HBLens.setState({ key, at: video.currentTime }));
+    video.src = t.url;
+    $('stage').replaceChildren(video);
+  }));
+})();
+</script>
+</body>
+</html>

@@ -1,12 +1,11 @@
 // Client-side mirror of one session. Holds no business state of its own: everything is re-read from the kernel
 // (state, log, steps, targets, lenses, topology) and SSE only tells us *when* to re-read or appends to what we have.
 import { Api } from './api.js';
-import { Bus, debounce, HUMAN, assignSeatColors, splitMarkers, openFence, isCloseFence } from './util.js';
+import { Bus, debounce, HUMAN, assignSeatColors, splitMarkers, openFence, isCloseFence, IN_FLIGHT } from './util.js';
 
-const BUSY = new Set(['queued', 'starting', 'running', 'settling', 'waiting_workspace']);
 
 function inFlight(state) {
-  return new Set(state.inflight_turns ?? (state.turns || []).filter((t) => BUSY.has(t.status)).map((t) => t.id));
+  return new Set(state.inflight_turns ?? (state.turns || []).filter((t) => IN_FLIGHT.has(t.status)).map((t) => t.id));
 }
 
 function loadSavedDrafts() {
@@ -344,6 +343,17 @@ export class Store extends Bus {
         L.waiting_on = d.waiting_on || d;
         L.currentAction = '等待工作区锁';
         break;
+      case 'workspace_ready':
+        L.status = 'starting';
+        L.waiting_on = null;
+        L.currentAction = '启动中';
+        break;
+      case 'look_only': // it stopped waiting for the workspace and runs read-only, because the person is waiting on it
+        L.status = 'starting';
+        L.waiting_on = null;
+        L.lookOnly = { ...d };
+        L.currentAction = '先只读回答';
+        break;
       case 'stall_warning':
         L.stall = { ...d, text: ev.text || d.reason || '长时间无新事件', ts: ev.ts };
         break;
@@ -385,7 +395,7 @@ export class Store extends Bus {
     const inQueue = (this.seats || []).some((s) => (s.queue || []).some((q) => seqOf(q) === seq));
     let best = null;
     for (const L of this.live?.values?.() || []) {
-      if (!BUSY.has(L.status) && !inQueue) continue;
+      if (!IN_FLIGHT.has(L.status) && !inQueue) continue;
       const rec = L.injections?.get(seq);
       if (rec && (!best || rec.version >= best.version)) best = rec;
     }
@@ -394,7 +404,7 @@ export class Store extends Bus {
       return best.state;
     }
     for (const t of this.state?.turns || []) {
-      if (!BUSY.has(t.status)) continue;
+      if (!IN_FLIGHT.has(t.status)) continue;
       for (const item of t.injected || []) {
         if (typeof item === 'number' && item === seq) return 'injected';
         if (item && typeof item === 'object' && item.seq === seq) {
@@ -406,10 +416,16 @@ export class Store extends Bus {
     return inQueue ? 'queued' : null;
   }
 
+  /** Whom a turn waiting for the workspace is waiting for (its waiting_on record), as a phrase for the person. */
+  waitingPhrase(waitingOn) {
+    const seat = waitingOn?.seat_id;
+    return seat ? `在等「${this.label(seat)}」用完工作区` : '在等工作区空出来';
+  }
+
   seatSlotStatus(seatId) {
     const candidates = [];
     const t = this.topoSeat(seatId);
-    const lives = [...(this.live?.values?.() || [])].filter((L) => L.seat === seatId && BUSY.has(L.status));
+    const lives = [...(this.live?.values?.() || [])].filter((L) => L.seat === seatId && IN_FLIGHT.has(L.status));
     const bindings = (this.browser?.bindings || []).filter((b) => b.seat_id === seatId && (!b.session_id || b.session_id === this.sid));
     for (const b of bindings) {
       if (b.submission_state === 'auth_or_captcha_needed') {
@@ -422,12 +438,12 @@ export class Store extends Bus {
       if (L.authNeeded) candidates.push({ rank: 10, kind: 'auth_or_captcha_needed', tone: 'bad', text: '待验证', detail: L.authNeeded.text || '需要人工验证' });
       if (L.tabNavigated?.needs_reconciliation) candidates.push({ rank: 10, kind: 'needs_reconciliation', tone: 'bad', text: '待核对', detail: L.tabNavigated.url || '标签页已跳转' });
       if (L.protocolError) candidates.push({ rank: 20, kind: 'protocol_error', tone: 'bad', text: '协议错误', detail: L.protocolError });
-      if (L.status === 'waiting_workspace') candidates.push({ rank: 30, kind: 'waiting_workspace', tone: 'warn', text: '等待工作区锁', detail: '等待其它回合释放工作区锁' });
+      if (L.status === 'waiting_workspace') candidates.push({ rank: 30, kind: 'waiting_workspace', tone: 'warn', text: '等待工作区锁', detail: this.waitingPhrase(L.waiting_on) });
       if (L.stall) candidates.push({ rank: 40, kind: 'stall_warning', tone: 'warn', text: L.stall.reason === 'repeated_tool_error' ? '工具反复失败' : '长时间静默', detail: L.stall.text });
       if (L.rateLimit) candidates.push({ rank: 50, kind: 'rate_limit_backoff', tone: 'warn', text: L.rateLimit.retry_after_sec != null ? `限流退避 ${Math.round(L.rateLimit.retry_after_sec)}s` : '限流退避', detail: L.rateLimit.text });
     }
     if (t?.status === 'waiting_workspace' || t?.waiting_on) {
-      candidates.push({ rank: 30, kind: 'waiting_workspace', tone: 'warn', text: '等待工作区锁', detail: '等待工作区锁' });
+      candidates.push({ rank: 30, kind: 'waiting_workspace', tone: 'warn', text: '等待工作区锁', detail: this.waitingPhrase(t.waiting_on) });
     }
     if (!candidates.length) return null;
     candidates.sort((a, b) => a.rank - b.rank);
@@ -541,11 +557,11 @@ export class Store extends Bus {
       // a live record whose turn the kernel already holds as finished (its `end` passed while we were not listening)
       // is settled from the turn itself, so no bubble stays "running" for ever
       for (const L of [...this.live.values()]) {
-        if (!BUSY.has(L.status)) { this.endLive(L); continue; }
+        if (!IN_FLIGHT.has(L.status)) { this.endLive(L); continue; }
         let t = byId.get(L.id);
         if (!t && catchUp) t = await api.turn(L.id).catch(() => null);
         if (gen !== this._stateGen || sw !== this._switchGen || this.sid !== sid || this.api !== api) return;
-        if (t?.status && (st.inflight_turns ? !inflight.has(t.id) : !BUSY.has(t.status))) {
+        if (t?.status && (st.inflight_turns ? !inflight.has(t.id) : !IN_FLIGHT.has(t.status))) {
           this.endLive(L, t.status);
           this.emit('live', L, null);
         }

@@ -2,7 +2,7 @@
 // one first-level view read left to right: 沟通 → 编排拓扑 → 舞台, tied together by real wires. The three columns can
 // be resized with the two purple splitters (remembered per machine); the stage can fold into a narrow dock on the
 // right, or widen to take most of the board.
-import { h, fill, seatColor, icon, rafThrottle, clamp } from './util.js';
+import { h, fill, seatColor, icon, rafThrottle, clamp, IN_FLIGHT } from './util.js';
 import { Store } from './store.js';
 import { Api } from './api.js';
 import { initChat } from './chat.js';
@@ -17,6 +17,7 @@ import { modelDisplay } from './modelpicker.js';
 import * as W from './wins.js';
 import { initInspector } from './inspector.js';
 import { stateGroups } from './words.js';
+import { initNotify } from './notify.js';
 
 const params = new URLSearchParams(location.search);
 window.__HB_ERRORS = [];
@@ -142,6 +143,7 @@ async function boot() {
 
     ui.layout = initLayout(board, [split1, split2], ui, store);
     initChat(chatCol, store, ui);
+    initNotify(store);
     initTopo(topoCol, store, ui);
     ui.stage = initStage(stageCol, store, ui);
     const draw = initWires(board, store, ui);
@@ -350,8 +352,7 @@ function buildTitlebar(ui) {
     try { await store.api.patchSession({ auto: { ...auto, relay: relaySw.checked } }); await store.refreshState(); } catch (e) { toast(e.message, 'bad'); relaySw.checked = !!auto.relay; }
   };
   tip(relayBtn, () => { const a = ui.store?.topology?.auto || ui.store?.session?.auto; return a ? kv([['状态', a.relay ? '开：Agent 之间的回复自动接力' : '停：回复停在连线上等你放行'], ['最多跳数', a.max_hops ?? '—']], '自动') : null; });
-  const BUSY_SET = new Set(['queued', 'starting', 'running', 'settling', 'waiting_workspace']);
-  const busy = (store) => (store?.state?.turns || []).some((t) => BUSY_SET.has(t.status)) || [...(store?.live?.values?.() || [])].some((L) => BUSY_SET.has(L.status));
+  const busy = (store) => (store?.state?.turns || []).some((t) => IN_FLIGHT.has(t.status)) || [...(store?.live?.values?.() || [])].some((L) => IN_FLIGHT.has(L.status));
   function paintStop(store) { stopAll.hidden = !store?.state || !!store.archived || !busy(store); }
   function paint(store) {
     const s = store?.session;

@@ -6,9 +6,11 @@
 // The same column has a second reading of the same log, one click away: 黑板 = the whole board as it really is, every
 // entry in seq order (who -> whom, delegations and reports between seats, decisions with their state and keys, pins,
 // asks). 沟通 is the filtered view (what concerns `you`); 黑板 is the log itself minus the bookkeeping `mark` entries.
-import { h, fill, HUMAN, seatColor, fmtTime, fmtNum, icon, rafThrottle, basename } from './util.js';
+import { h, fill, HUMAN, seatColor, fmtTime, fmtNum, icon, rafThrottle, basename, IN_FLIGHT } from './util.js';
 import { avatar, meters, typing, envelopes, seatTip, kv, asksForYou, toolCells } from './seatviz.js';
-import { modelDisplay, modelName, modelOf, effortsOf, effortOfModel, openModelPickerPopover, labelFollowsModel } from './modelpicker.js';
+import { modelDisplay, modelName, effortPlan, effortOfModel, seatSwitch, openModelPickerPopover, labelFollowsModel } from './modelpicker.js';
+import { initNowBar } from './nowbar.js';
+import { receiptOf, receiptCard } from './receipt.js';
 import { renderMarkdown } from './md.js';
 import { stateWord, opsFor, opKey } from './words.js';
 import { tip } from './tip.js';
@@ -26,7 +28,6 @@ function replyStatus(entry) {
   if (data.status && data.status !== 'done') return data.status;
   return data.delivery_status || (data.signals?.includes('no_reply') ? 'no_reply' : data.receipt?.status);
 }
-const BUSY = new Set(['queued', 'starting', 'running', 'settling', 'waiting_workspace']);
 
 export function initChat(root, store, ui) {
   const head = h('div.root-node#root-node');
@@ -67,7 +68,9 @@ export function initChat(root, store, ui) {
   const compBox = h('div.comp-box', dirBar, quotes, input,
     h('div.comp-bar', addBtn, modelBtn, effortBtn, askChip, h('span.grow'), stopBtn, sendBtn, fileIn));
   const comp = h('div.composer', compBox);
-  root.append(head, modeBar, h('div.chat-mid', scroll, toBottom), comp);
+  const nowBar = h('div.now-bar', { hidden: true });
+  root.append(head, modeBar, nowBar, h('div.chat-mid', scroll, toBottom), comp);
+  initNowBar(nowBar, store, ui);
 
   const lastSeq = () => (store.entries.length ? store.entries[store.entries.length - 1].seq : 0);
   const S = { to: null, refs: [], atBottom: true, mode: 'chat', boardSeen: lastSeq(), boardLimit: 300, open: new Set(), sending: false, optSend: null, states: null, liveRows: new Map(), askDrafts: new Map(),
@@ -128,7 +131,7 @@ export function initChat(root, store, ui) {
     if (!s) { fill(head, h('div.av.ghost'), h('div.rn-main', h('div.skel-line'))); head.dataset.seat = ''; head.dataset.sig = ''; return; }
     const t = store.topoSeat(id) || {};
     const running = t.status === 'running';
-    const busy = BUSY.has(t.status) || [...store.live.values()].some((L) => L.seat === id && BUSY.has(L.status));
+    const busy = IN_FLIGHT.has(t.status) || [...store.live.values()].some((L) => L.seat === id && IN_FLIGHT.has(L.status));
     const isRoot = id === store.root;
     // rebuilt only when something structural changed (exclude idle_sec so head never rebuilds every second!)
     const sig = JSON.stringify([id, isRoot, s.label, s.harness, s.model, s.effort, t.status, (t.queue || []).length, busy, asksForYou(store, id).length, store.archived,
@@ -154,32 +157,28 @@ export function initChat(root, store, ui) {
   function toggleSeat(id, anchor) {
     if (store.seat(id) && !toggleWindow('seat:' + id, () => ui.openSeat(id, anchor)) && ui.topo?.selected) ui.topo.select(null);
   }
+  /** Change a seat's vendor / model / tier (every control that does so goes through here). false: it was refused. */
+  async function applySwitch(id, v) {
+    const s = store.seat(id);
+    if (!s) return false;
+    const sw = seatSwitch(store.adapters, s, v);
+    try { await store.api.patchSeat(id, sw.patch); }
+    catch (e) {
+      toast(e.status === 409 ? `「${s.label || id}」正在运行：先停止它的回合，再更换厂商` : `切换失败：${e.message}`, 'bad', 6000);
+      return false;
+    }
+    toast(sw.vendorChanged ? `已切换厂商，下回合将开启新租约：${sw.label}` : `已切换为 ${sw.label}`, 'ok', 3600);
+    await store.refreshState();
+    return true;
+  }
   function openPicker(id, anchor) {
     const s = store.seat(id);
     if (!s || store.archived) return;
     openModelPickerPopover(anchor, {
-      adapters: store.adapters, quotas: store.quotas, harness: s.harness, model: s.model || '', effort: s.effort || '', title: `切换「${s.label || id}」的模型`,
+      adapters: store.adapters, quotas: store.quotas, harness: s.harness, model: s.model || '', effort: s.effort || '', title: `切换「${s.label || id}」的模型`, seat: s,
       onConfigureApi: (pid, el) => ui.openProviders?.(pid, el || anchor),
       onRefreshModels: async () => await store.refreshAdapters?.(true),
-      onApply: async (v) => {
-        const nextHarness = v.harness || s.harness;
-        const patch = { model: v.model || null, effort: v.effort || null };
-        const vendorChanged = !!v.harness && v.harness !== s.harness;
-        if (vendorChanged) patch.harness = v.harness;
-        if (labelFollowsModel(store.adapters, s)) {
-          const autoLabel = modelName(store.adapters, nextHarness, v.model) || nextHarness || '';
-          if (autoLabel && autoLabel !== s.label) patch.label = autoLabel;
-        }
-        try { await store.api.patchSeat(id, patch); }
-        catch (e) {
-          toast(e.status === 409 ? `「${s.label || id}」正在运行：先停止它的回合，再更换厂商` : `切换失败：${e.message}`, 'bad', 6000);
-          return false;
-        }
-        const label = modelDisplay(store.adapters, nextHarness, v.model, v.effort);
-        toast(vendorChanged ? `已切换厂商，下回合将开启新租约：${label}` : `已切换为 ${label}`, 'ok', 3600);
-        await store.refreshState();
-        return true;
-      },
+      onApply: (v) => applySwitch(id, v),
     });
   }
 
@@ -284,6 +283,7 @@ export function initChat(root, store, ui) {
     const kids = [];
     if (!me && e.kind === 'ask') kids.push(h('span.q-mark', '?'));
     if (me) kids.push(text);
+    else if (receiptOf(e)) kids.push(receiptCard(e, ui, { open: true }));
     else if (text) kids.push(renderMarkdown(text));
     let b = null;
     if (text || refs.length || (!me && e.kind === 'ask')) {
@@ -404,8 +404,8 @@ export function initChat(root, store, ui) {
     const av = avatar(e.from, who, { size: 18 });
     if (store.seat(e.from)) { seatTip(av, store, e.from); av.onclick = () => toggleSeat(e.from, av); }
     const liveNow = e.data?.live && store.turnById(e.data.turn)?.status === 'running';
-    const textEl = h(`div.bb-text${S.open.has(e.seq) ? '.full' : ''}`, text);
-    textEl.onclick = () => { if (String(getSelection?.() || '')) return; if (S.open.has(e.seq)) S.open.delete(e.seq); else S.open.add(e.seq); textEl.classList.toggle('full'); };
+    const textEl = receiptCard(e, ui) || h(`div.bb-text${S.open.has(e.seq) ? '.full' : ''}`, text);
+    if (!receiptOf(e)) textEl.onclick = () => { if (String(getSelection?.() || '')) return; if (S.open.has(e.seq)) S.open.delete(e.seq); else S.open.add(e.seq); textEl.classList.toggle('full'); };
     // a proposal's state is its own (open / done / dismissed); everything else is named by its kind (words.js)
     const wk = e.data?.propose ? 'propose' : kind;
     const keys = opsFor(store, wk, st).map((o) => opKey(o, async (op, b) => {
@@ -608,13 +608,14 @@ export function initChat(root, store, ui) {
       const avKey = (queued || waitWs ? 'q' : 'r') + '|' + who;
       if (R.av !== avKey) { R.av = avKey; fill(R.avHost, avatar(L.seat, who, { size: 28, running: !queued && !waitWs })); }
       R.strip.style.setProperty('--seat', seatColor(L.seat));
-      const stripSig = `${L.status}|${L.tools.length}|${L.tools.length && L.tools[L.tools.length - 1].done}|${L.tools.some((x) => x.subagent)}|${L.currentAction || ''}|${metaText}`;
+      const waitText = waitWs ? store.waitingPhrase(L.waiting_on) : '';
+      const stripSig = `${L.status}|${L.tools.length}|${L.tools.length && L.tools[L.tools.length - 1].done}|${L.tools.some((x) => x.subagent)}|${L.currentAction || ''}|${metaText}|${waitText}`;
       if (R.stripSig !== stripSig) {
         R.stripSig = stripSig;
         fill(R.strip,
           queued || waitWs ? null : toolCells(L.tools, { ahead: Math.max(2, 6 - L.tools.length), tipFor: (t) => kv([['tool', t.name || '—'], ['', t.text || '']]) }),
           queued ? [icon('hourglass', 16), h('span.ws-wait', '排队等待中')]
-            : waitWs ? [icon('hourglass', 16), h('span.ws-wait', '等待工作区锁')]
+            : waitWs ? [icon('hourglass', 16), h('span.ws-wait', waitText)]
               : [typing(), L.currentAction ? h('span.ws-wait', L.currentAction) : null, metaText ? h('span.ws-meta', metaText) : null]);
       }
       R.stop.disabled = store.archived;
@@ -650,7 +651,7 @@ export function initChat(root, store, ui) {
   /* ---------------------------------------------------------------- composer */
   const busySeat = (id) => {
     const t = store.topoSeat(id);
-    return BUSY.has(t?.status) || [...store.live.values()].some((L) => L.seat === id && BUSY.has(L.status));
+    return IN_FLIGHT.has(t?.status) || [...store.live.values()].some((L) => L.seat === id && IN_FLIGHT.has(L.status));
   };
   let lastSendSig = '';
   function paintSendBtn() {
@@ -669,10 +670,16 @@ export function initChat(root, store, ui) {
   stopBtn.onclick = () => {
     const id = recipient();
     const t = store.topoSeat(id);
-    const tid = t?.running_turn || [...store.live.values()].find((L) => L.seat === id && BUSY.has(L.status))?.id;
+    const tid = t?.running_turn || [...store.live.values()].find((L) => L.seat === id && IN_FLIGHT.has(L.status))?.id;
     ui.stopTurn(id, tid);
   };
-  tip(stopBtn, () => h('div.tip-text', '停止当前回合'));
+  tip(stopBtn, () => h('div.tip-text', '停止当前回合（Esc）。你已经发出、还在排队的消息会接着发给它'));
+  // Esc in the message box stops the seat you are talking to, as in each vendor's own app
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape' || ev.isComposing || stopBtn.hidden || stopBtn.disabled) return;
+    ev.preventDefault();
+    stopBtn.onclick();
+  });
   tip(sendBtn, () => h('div.tip-text', '发送'));
   let lastCompSig = '';
   function paintComposer() {
@@ -680,8 +687,9 @@ export function initChat(root, store, ui) {
     const s = to ? store.seat(to) : null;
     const isRoot = to === store.root;
     const ad = s ? (store.adapters?.[s.harness] || {}) : {};
-    const offered = s ? effortsOf(ad, s.model) : [];
-    const effVal = s ? effortOfModel(ad, s.model, s.effort) : '';
+    const plan = s ? effortPlan(ad, s.model, s.effort) : null;
+    const offered = plan ? plan.tiers : [];
+    const effVal = plan ? plan.current : '';
     const refSig = S.refs.map((r) => `${r.path || r.url || r.image || ''}:${r.step || ''}`).join(',');
     const sig = JSON.stringify([to, isRoot, s?.label, s?.harness, s?.model, effVal, offered.join(','), store.archived, refSig]);
     if (lastCompSig !== sig) {
@@ -720,27 +728,9 @@ export function initChat(root, store, ui) {
     const id = recipient();
     const s = store.seat(id);
     if (!s || store.archived) return;
-    const ad = store.adapters?.[s.harness];
-    const m = modelOf(ad, s.model);
-    const offered = effortsOf(ad, s.model);
-    const applyPatch = async (patch) => {
-      try {
-        await store.api.patchSeat(id, patch);
-        await store.refreshState();
-      } catch (err) { toast(`切换档位失败：${err.message}`, 'bad'); }
-    };
-    if (m?.effort_models) {
-      const effVal = effortOfModel(ad, s.model, '');
-      ui.menu(effortBtn, offered.map((x) => ({
-        node: h('span', x), on: effVal === x, act: () => applyPatch({ model: m.effort_models[x], effort: null }),
-      })));
-      return;
-    }
-    const all = s.effort && !offered.includes(s.effort) ? [...offered, s.effort] : offered;
-    ui.menu(effortBtn, [
-      { node: h('span', '默认'), on: !s.effort, act: () => applyPatch({ effort: null }) },
-      ...all.map((x) => ({ node: h('span', x), on: s.effort === x, act: () => applyPatch({ effort: x }) })),
-    ]);
+    const plan = effortPlan(store.adapters?.[s.harness], s.model, s.effort);
+    const item = (tier, word) => ({ node: h('span', word), on: tier === plan.current, act: () => applySwitch(id, { harness: s.harness, ...plan.pick(tier) }) });
+    ui.menu(effortBtn, [...(plan.hasDefault ? [item('', '默认')] : []), ...plan.tiers.map((x) => item(x, x))]);
   };
   tip(effortBtn, () => h('div.tip-text', '推理档位'));
 

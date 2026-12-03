@@ -38,6 +38,9 @@ export function fill(el, ...kids) { el.replaceChildren(); add(el, kids); return 
 // A fixed palette of the kit's candy colours. Which seat gets which is a hash of its id, never its name or role.
 const SEAT_PALETTE = ['--ngo-pink-d', '--ngo-stat-blue', '--ngo-ok', '--ngo-amber', '--ngo-link-blue', '--ngo-rust', '--ngo-cyan-d', '--ngo-rose', '--ngo-ink-purple-d', '--ngo-orchid'];
 export const HUMAN = 'you';
+/** The statuses of a turn that is still going (the kernel's INFLIGHT): queued, starting, running, settling, or
+ *  waiting for the workspace. The one list every view asks. */
+export const IN_FLIGHT = new Set(['queued', 'starting', 'running', 'settling', 'waiting_workspace']);
 export function hashStr(s) {
   let x = 2166136261;
   for (const c of String(s)) { x ^= c.codePointAt(0); x = Math.imul(x, 16777619); }

@@ -5,6 +5,7 @@
   "version": "1.0.0",
   "entry": "view.html",
   "priority": 70,
+  "glance": true,
   "match": {
     "ext": [".glb", ".gltf", ".obj", ".stl", ".scene.js", ".scene.json"],
     "glob": [],

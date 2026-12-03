@@ -2,11 +2,12 @@
 // third-level inspector. Windows take their content's size (capped) and open next to what was clicked.
 import { h, fill, HUMAN, seatColor, seatHex, cssVar, icon, fmtNum, fmtBytes, fmtTime, fmtDur, tsMs, basename, glyph, pxImg, rafThrottle } from './util.js';
 import { openWindow, findWin, menu, workWidth, toggleWindow, inlineNickname, seatNickname } from './windows.js';
-import { avatar, kv, loadFrac, cacheTemp, thermo, tempVar, capOf, barGraph, statusRow, turnLoad, turnHit, toolCells } from './seatviz.js';
+import { avatar, kv, loadFrac, cacheTemp, thermo, tempVar, capOf, barGraph, statusRow, turnLoad, turnHit, turnCost, fmtCost, toolCells } from './seatviz.js';
 import { tip } from './tip.js';
 import { toast } from './toast.js';
 import { turnNum, reduceTopology, Api } from './api.js';
 import { createModelPicker, catalogOf, modelOf, effortsOf, modelName, modelDisplay, accessOf, labelFollowsModel } from './modelpicker.js';
+import { receiptCard } from './receipt.js';
 import { stateWord, plainWord, stateGroups, opsFor, opKey } from './words.js';
 
 export function open(name, store, ui, origin, opts = {}) {
@@ -135,7 +136,10 @@ function statusPanel(store, ui, id) {
       c.onclick = () => ui.inspectTurn(x.id, 'prompt');
       return c;
     })));
-  return h('div.ngo-status.sw-status', ctxRow, cacheRow, queueRow, shiftRow);
+  const costs = turns.map(turnCost);
+  const costRow = costs.some((c) => c != null) ? statusRow(icon('notebook', 32), '花费 · 按 API 价折算', fmtCost(costs.reduce((a, c) => a + (c || 0), 0)), null,
+    barGraph(costs, { tips: (k) => turnTip(k, (x) => [['花费', fmtCost(turnCost(x))], ['命中', turnHit(x) == null ? '—' : (turnHit(x) * 100).toFixed(1) + '%']])(), onClick: inspect, hot: running })) : null;
+  return h('div.ngo-status.sw-status', ctxRow, cacheRow, costRow, queueRow, shiftRow);
 }
 
 /** Which turns ran on which lease: by handle first, then by time window. */
@@ -177,7 +181,7 @@ function trackTab(page, store, ui, id, scrollToBottom = false) {
         diamonds(steps, id, ui),
         h('span.grow'),
         h('button.ngo-btn.text.tt-id', { onclick: () => ui.inspectTurn(t.id, 'prompt') }, t.id)),
-      rep ? h('div.tt-reply.reading', repBody) : L ? h('div.tt-reply.live', liveBody || h('span.typing', h('i'), h('i'), h('i'))) : null,
+      rep ? (receiptCard(rep, ui) || h('div.tt-reply.reading', repBody)) : L ? h('div.tt-reply.live', liveBody || h('span.typing', h('i'), h('i'), h('i'))) : null,
       L?.cmdTail?.length ? h('pre.tt-cmd-tail', L.cmdTail.slice(-3).join('\n')) : null);
     tip(card.querySelector('.tt-id'), () => kv([['status', t.status], ['model', t.model], ['effort', t.effort], ['mode', t.mode], ['trigger', t.trigger != null ? '#' + t.trigger : '—'], ['trigger_from', t.trigger_from], t.parent_turn ? ['parent_turn', t.parent_turn] : null, t.hop != null ? ['hop', t.hop] : null, ['signals', (t.signals || []).join(' ') || '—'], ['started', fmtTime(t.started)], ['ended', fmtTime(t.ended)]]));
     if (!tools && !L) loadTools(store, t, card);

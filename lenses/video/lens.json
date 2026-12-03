@@ -1,0 +1,11 @@
+{
+  "id": "video",
+  "name": "视频",
+  "icon": "icon.png",
+  "version": "1.0.0",
+  "entry": "view.html",
+  "priority": 40,
+  "glance": true,
+  "match": { "ext": [".mp4", ".webm", ".mov", ".m4v", ".ogv"], "glob": [], "url": [], "mime": ["video/*"] },
+  "capabilities": []
+}

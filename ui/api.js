@@ -1,7 +1,7 @@
 // AmeHarness workbench · the ONLY module that talks to the kernel (ARCHITECTURE.md §4 / §8).
 // Every call is a plain contract call. Missing endpoints (404) and missing fields degrade quietly: the caller gets
 // `null` / an empty shape and simply draws less. The /topology fallback reducer below is a permanent path, not a stub.
-import { HUMAN, samePath, basename, tsMs } from './util.js';
+import { HUMAN, samePath, basename, tsMs, IN_FLIGHT } from './util.js';
 
 const J = 'application/json';
 // The kernel writes this process's handshake token into the top-level page only. It is taken into this module's
@@ -335,7 +335,6 @@ export function normTopology(t) {
   };
 }
 
-const LIVE = new Set(['queued', 'starting', 'running', 'settling', 'waiting_workspace']);
 export function reduceTopology(st, steps = []) {
   const sess = st.session || {};
   const seats = st.seats || [];
@@ -343,7 +342,7 @@ export function reduceTopology(st, steps = []) {
   const root = sess.lead && ids.has(sess.lead) ? sess.lead : seats[0]?.id ?? null;
   const turns = (st.turns || []).slice().sort((a, b) => num(a.id) - num(b.id));
   const runningBySeat = new Map();
-  for (const t of turns) if (LIVE.has(t.status)) runningBySeat.set(t.seat, t);
+  for (const t of turns) if (IN_FLIGHT.has(t.status)) runningBySeat.set(t.seat, t);
   const asks = st.asks || [], work = st.worklog || [];
   const outSeats = seats.map((s) => {
     const rt = (s.running_turn && turns.find((t) => t.id === s.running_turn)) || runningBySeat.get(s.id) || null;
@@ -381,8 +380,8 @@ export function reduceTopology(st, steps = []) {
   }
   for (const t of turns) {
     const from = t.trigger_from || HUMAN;
-    edge('dispatch', from, t.seat, t, { seq: t.trigger, live: LIVE.has(t.status) });
-    if (!LIVE.has(t.status) && t.reply_seq != null) {
+    edge('dispatch', from, t.seat, t, { seq: t.trigger, live: IN_FLIGHT.has(t.status) });
+    if (!IN_FLIGHT.has(t.status) && t.reply_seq != null) {
       const sig = (t.signals || []).map(String);
       const held = sig.some((x) => x === 'relay_held' || x.startsWith('relay_paused'));
       edge('reply', t.seat, from, t, { seq: t.reply_seq, held });

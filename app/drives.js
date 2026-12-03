@@ -257,9 +257,13 @@ async function workbenchChecks(c, tag = '') {
     c.check(T('composer addresses it too'), await c.js(`window.__HB.ui.chat.recipient === ${JSON.stringify(other)}`));
   } else c.check(T('a second seat to talk to'), true, 'only the root: picker checked on the root');
   await c.clickSel('.comp-model-btn');
-  const pick = await c.waitFor(`(() => { const p = document.querySelector('.mp-pop'); if (!p) return null; const n = Object.keys(window.__HB.store.adapters || {}).length;
-    return { vendors: p.querySelectorAll('.mp-vendor').length, adapters: n, models: p.querySelectorAll('.mp-model').length, efforts: p.querySelectorAll('.mp-efforts button').length }; })()`, 3000);
-  c.check(T('model key opens the vendor -> model picker'), pick && pick.vendors >= pick.adapters && pick.vendors > 0 && pick.models > 0 && pick.efforts > 0, pick);
+  // every harness of a channel the kit shows is reachable in the first column: a row of its own, or under its
+  // channel's row when the channel folds (kit: picker.channels)
+  const pick = await c.waitFor(`(() => { const p = document.querySelector('.mp-pop'); if (!p) return null;
+    const shown = Object.values(window.__HB.store.adapters || {}).filter((a) => !a.channel?.hidden);
+    const rows = shown.filter((a) => !a.channel?.group).length + new Set(shown.filter((a) => a.channel?.group).map((a) => a.channel.id)).size;
+    return { vendors: p.querySelectorAll('.mp-vendor').length, rows, models: p.querySelectorAll('.mp-model').length, efforts: p.querySelectorAll('.mp-efforts button').length }; })()`, 3000);
+  c.check(T('model key opens the vendor -> model picker'), pick && pick.vendors >= pick.rows && pick.vendors > 0 && pick.models > 0 && pick.efforts > 0, pick);
   // pick a different vendor in the picker: its own models replace the list (no apply: nothing is changed)
   if (pick && pick.vendors > 1) {
     const before = await c.js(`[...document.querySelectorAll('.mp-pop .mp-model')].map((b) => b.dataset.model).join()`);

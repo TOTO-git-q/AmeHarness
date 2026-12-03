@@ -5,6 +5,7 @@
   "version": "1.0.0",
   "entry": "view.html",
   "priority": 60,
+  "glance": true,
   "match": {
     "ext": [".pptx"],
     "glob": [],

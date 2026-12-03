@@ -989,6 +989,33 @@ html.still .bb-row.ngo-shake, html.still .ngo-open, html.still .ngo-pop, html.st
 .task-title { font-size: 12px; line-height: 15px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .task-files { display: flex; flex-direction: column; border: var(--ngo-bw) solid var(--ngo-ink-purple); border-top: 0; background: var(--ngo-body); }
 .task-files.loose { border-top: var(--ngo-bw) solid var(--ngo-ink-purple); }
+/* a worker's receipt as a card (ui/receipt.js): one line folded, the lists unfolded */
+.rc { font-size: 12px; line-height: 17px; }
+.rc-head { cursor: pointer; font-weight: 700; color: var(--ngo-ink-purple); }
+.rc[data-status="blocked"] > .rc-head, .rc[data-status="failed"] > .rc-head { color: var(--ngo-danger); }
+.rc-done { margin: 4px 0; padding-left: 18px; }
+.rc-done li { margin: 2px 0; overflow-wrap: anywhere; }
+.rc-block { margin: 4px 0; padding: 2px 6px; border-left: 3px solid var(--ngo-danger); overflow-wrap: anywhere; }
+.rc-note { margin: 4px 0; opacity: .75; }
+.rc-mades { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
+.rc-made { border: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-body); font: inherit; font-size: 12px; padding: 0 6px; cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rc-made:hover { background: var(--ngo-panel); }
+.rc-foot { display: flex; justify-content: flex-end; }
+/* "right now": one line per turn in flight, above the conversation (ui/nowbar.js) */
+.now-bar { flex: none; display: flex; flex-direction: column; border-bottom: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-panel); }
+.now-row { display: flex; align-items: center; gap: 6px; min-height: 22px; padding: 2px 8px; border: 0; background: none; font: inherit; font-size: 12px; color: var(--ngo-ink-purple); text-align: left; white-space: nowrap; cursor: pointer; overflow: hidden; }
+.now-row:hover { background: var(--ngo-body); }
+.now-who { flex: none; font-weight: 700; }
+.now-what { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
+.now-state { flex: none; }
+.now-detail { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; opacity: .7; font-family: var(--ngo-mono, monospace); }
+/* the model picker's first column: a channel that folds (web pages, APIs) and the harnesses under it */
+.mp-vendor.mp-sub { padding-left: 18px; }
+/* the model picker's popover: what the choice on screen would cost the seat */
+.mp-note { margin: 6px 0 0; padding: 4px 8px; border: var(--ngo-bw) dashed var(--ngo-ink-purple); background: var(--ngo-panel); font-size: 12px; line-height: 16px; max-width: 520px; }
+/* what the turn pointed its reader at: first in the card, set apart from the rest of what it changed */
+.task-files.shown { background: var(--ngo-panel); }
+.task > .rail-sep { margin: 0; border-left: var(--ngo-bw) solid var(--ngo-ink-purple); border-right: var(--ngo-bw) solid var(--ngo-ink-purple); }
 .art-f { display: flex; align-items: center; gap: 5px; width: 100%; min-height: 24px; padding: 2px 4px 2px calc(4px + var(--depth, 0) * 10px); border: 0; background: none; text-align: left; cursor: pointer; font: inherit; font-size: 12px; color: var(--ngo-ink); }
 .art-f:hover { background: var(--ngo-ink-purple); color: var(--ngo-on-dark); }
 .art-f.cur { background: var(--ngo-panel); box-shadow: inset 4px 0 0 var(--ngo-ink-purple); }
