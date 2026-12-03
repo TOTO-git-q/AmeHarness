@@ -66,6 +66,9 @@ export class Store extends Bus {
   get root() { return this.topology.root || this.session.lead || this.seats[0]?.id || null; }
   get archived() { return this.session.status === 'archived'; }
   label(id) { if (id === HUMAN) return HUMAN; const s = this.seat(id); return s ? s.label || s.id : id; }
+  /** One string that changes whenever what any seat is shown as changes (name, vendor, model, effort). A view that
+   *  keeps drawn rows showing seat names puts this in the rows' key, so a rename redraws every one of them. */
+  get identity() { return this.seats.map((s) => [s.id, s.label, s.harness, s.model, s.effort].join('\u0001')).join('\u0002'); }
   turnById(tid) { return (this.state?.turns || []).find((t) => t.id === tid) || null; }
   topoSeat(id) { return this.topology.seats.find((s) => s.id === id) || null; }
   /** The reply markers this kernel extracts into entries of their own (data: defaults / session), for display. */

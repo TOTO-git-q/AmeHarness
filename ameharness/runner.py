@@ -18,7 +18,8 @@ import time
 from uuid import uuid4
 
 from . import adapters, browser, config, engine, inbox, markers, mcp_bridge, prompt, receipt, store, workspace, worktrees
-from .contracts import BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, coalescible_prefix, now_iso
+from .contracts import (BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, STEP_OUTSIDE, STEP_TURN, coalescible_prefix,
+                        now_iso)
 
 SETTLE_STEPS = ("reply", "markers", "acts", "requeue", "turn_end", "relay", "next")
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -854,7 +855,7 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
 def _probe(root, sid, turn, scope, exclusive, attempt=None, *, since_step=None):
     attempt = attempt or {}
     for _ in range(3):
-        result = workspace.probe(root, sid, cause="turn" if attempt else "baseline", turn_id=turn["id"] if attempt else None,
+        result = workspace.probe(root, sid, cause=STEP_TURN if attempt else STEP_OUTSIDE, turn_id=turn["id"] if attempt else None,
                                  seat_id=turn["seat_id"] if attempt else None, own=scope,
                                  evidence=attempt.get("evidence"), adapter_wrote=attempt.get("wrote", False),
                                  exclusive_scope=exclusive, since_step=since_step)

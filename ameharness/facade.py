@@ -13,7 +13,7 @@ import time
 from uuid import uuid4
 
 from . import adapters, config, engine, inbox, mcp_bridge, prompt, receipt, runner, store, workspace, worktrees
-from .contracts import BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, now_iso
+from .contracts import BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, STEP_INVENTORY, STEP_OUTSIDE, now_iso
 from .workspace import process_create_time, under, ws_key as path_key
 
 ROOT = config.ROOT
@@ -290,7 +290,7 @@ def create_session(title="", cwd=None, roots=None, sid=None, background=False, i
 
 def _baseline(sid):
     baseline = load_session(sid).get("baseline") or {}
-    result = workspace.probe(hub(), sid, cause="baseline", label="baseline",
+    result = workspace.probe(hub(), sid, cause=STEP_INVENTORY, label="baseline",
                              force=baseline.get("state") in (None, "scanning"))
     with store.write_transaction(hub()) as db:
         stats = db.execute("SELECT COUNT(*),COALESCE(SUM(size),0),"
@@ -321,7 +321,7 @@ def list_sessions():
 def patch_session(sid, patch):
     with store.write_transaction(hub()) as db:
         row = _session(db, sid, active=True)
-        values, extra = {}, {}
+        values, extra, added_roots = {}, {}, []
         if "relay" in patch:
             patch = {**patch, "auto": {**(patch.get("auto_cfg") or {}), **(patch.get("auto") or {}),
                                       "relay": patch["relay"]}}
@@ -336,6 +336,8 @@ def patch_session(sid, patch):
             elif field in ("roots", "trust", "probe_cfg", "prompt_cfg", "auto_cfg", "markers", "targets"):
                 if field == "roots" and value is not None:
                     value = [str(Path(item).resolve()) for item in value]
+                    known = row["roots"] if row["roots"] is not None else [row["cwd"]]
+                    added_roots = [item for item in value if not any(under(item, old) for old in known)]
                 if isinstance(value, dict) and isinstance(row[field], dict):
                     value = config.merge_defaults(row[field], value)
                 values[field + "_json"] = store.dumps(value)
@@ -346,7 +348,8 @@ def patch_session(sid, patch):
         _update(db, "sessions", {**values, "updated_at": now_iso()}, "id=?", sid)
         store._defer_projection(db, hub(), sid)
     if "roots" in patch:
-        workspace.probe(hub(), sid, cause="baseline", label="add root")
+        # what a newly added folder already holds is inventory; anything else this scan finds is an outside change
+        workspace.probe(hub(), sid, cause=STEP_OUTSIDE, label="add root", first_listing=added_roots)
     return load_session(sid)
 
 

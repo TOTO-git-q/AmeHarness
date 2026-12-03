@@ -13,7 +13,9 @@ import time
 from uuid import uuid4
 
 from . import config
-from .contracts import BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, PROPOSE_OPS, TRANSITIONS, coalescible_prefix, now_iso
+from .contracts import (BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, PROPOSE_OPS, STEP_INVENTORY, TRANSITIONS,
+                        coalescible_prefix, now_iso)
+from .rail import rail_filter
 
 DB_NAME = "harness.db"
 _BUSY_DEADLINE_SEC = 2.0
@@ -531,6 +533,10 @@ CREATE TABLE IF NOT EXISTS turn_api_calls (
     ts TEXT,
     UNIQUE(session_id, turn_id, response_id)
 );
+"""), (4, f"""
+-- Until now a folder's first inventory and changes found between turns were both written as cause 'baseline',
+-- told apart only by the label the session-start and add-root scans carried. Give those inventories their own cause.
+UPDATE steps SET cause='{STEP_INVENTORY}' WHERE cause='baseline' AND label IN ('baseline', 'add root');
 """))
 
 
@@ -1405,9 +1411,13 @@ def topology(hub_dir=None, session_id=None, *, conn=None):
         entries = {e["seq"]: e for e in get_log(hub_dir, session_id, conn=db)}
         turns = [_turn_view(t) for t in _select_all(db, "SELECT * FROM turns WHERE session_id=? ORDER BY turn_num",
                                                    session_id)]
+        # the rail shows changes: an inventory step lists what a folder already held, so it has no place there
         files = _select_all(db, "SELECT f.*, s.turn_id, s.seat_id, s.ts, s.label, s.observed_turn "
                                 "FROM step_files f JOIN steps s ON s.session_id=f.session_id AND s.n=f.step_n "
-                                "WHERE s.session_id=? ORDER BY s.n, f.id", session_id)
+                                "WHERE s.session_id=? AND s.cause<>? ORDER BY s.n, f.id", session_id, STEP_INVENTORY)
+    session = state["session"]
+    shown = rail_filter(hub_dir, session_id, session.get("roots") or [session.get("cwd")])
+    files = [file for file in files if shown(file["path"])]
     inflight = set(state["inflight_turns"])
     edges, nodes, artifacts, tasks = {}, [], {}, {}
     by_turn = {t["id"]: t for t in turns}

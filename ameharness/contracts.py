@@ -5,6 +5,12 @@ from datetime import datetime, timezone
 HUMAN = "you"
 INFLIGHT = ("queued", "starting", "running", "settling", "waiting_workspace")
 INFLIGHT_SQL = ", ".join("?" for _ in INFLIGHT)
+# Why a workspace step exists. Whoever writes a step and whoever reads one use these names, so "is this a change"
+# and "did a seat do this" are each answered in one place instead of being guessed from labels.
+STEP_INVENTORY = "inventory"  # a folder listed for the first time: what was already there, not a change
+STEP_OUTSIDE = "baseline"     # changes found between turns that no turn made (someone edited by hand, a merge)
+STEP_TURN = "turn"            # changes a seat's turn made
+STEPS_NO_SEAT_WORK = (STEP_INVENTORY, STEP_OUTSIDE)
 
 
 class BoardError(Exception):

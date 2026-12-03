@@ -258,11 +258,15 @@ export function initChat(root, store, ui) {
     const label = STATUS_WORD[status] || '执行出错';
     const detail = d.error || d.receipt?.blocker;
     const more = d.turn ? h('button.be-more', { type: 'button', onclick: (ev) => { ev.stopPropagation(); ui.inspectTurn?.(d.turn, 'stderr'); } }, '查看 stderr / 详情 ›') : null;
-    const browser = /AI Studio|aistudio|BrowserOS|浏览器|登录|验证|输入框暂未就绪/i.test(String(detail || '')) && typeof ui.openBrowser === 'function'
+    // What a failed turn offers follows from what ran it (the adapter that turn used), never from the error's wording:
+    // a seat that drives a browser gets the browser, a seat that talks to an API with a key gets the key settings.
+    const harness = store.turnById(d.turn)?.harness || store.seat(e.from)?.harness || null;
+    const ad = store.adapters?.[harness] || {};
+    const browser = ad.capabilities?.browser && typeof ui.openBrowser === 'function'
       ? h('button.be-more', { type: 'button', onclick: (ev) => { ev.stopPropagation(); ui.openBrowser({ seatId: e.from }); } }, '打开右侧浏览器 ›')
       : null;
-    const apiCfg = /API Key|API 密钥|x-api-key|x-goog-api-key|invalid_api_key|Incorrect API key/i.test(String(detail || '')) && typeof ui.openProviders === 'function'
-      ? h('button.be-more', { type: 'button', onclick: (ev) => { ev.stopPropagation(); ui.openProviders(store.seat(e.from)?.harness || null, ev.currentTarget); } }, '配置 API 密钥 ›')
+    const apiCfg = ad.api_auth && typeof ui.openProviders === 'function'
+      ? h('button.be-more', { type: 'button', onclick: (ev) => { ev.stopPropagation(); ui.openProviders(harness, ev.currentTarget); } }, '配置 API 密钥 ›')
       : null;
     return h(`div.b-err${status === 'stopped' ? '.stopped' : ''}`,
       h('div.be-head', icon('warning', 16), h('b.be-label', label), d.exit_code != null ? h('span.be-code', `退出码 ${d.exit_code}`) : null, h('span.grow'), more, browser, apiCfg),
@@ -437,14 +441,15 @@ export function initChat(root, store, ui) {
     const all = boardItems();
     const items = all.slice(-S.boardLimit);
     const states = S.states || boardStates();
-    const want = 'board|' + all.length + '|' + items.map((e) => e.seq + ':' + (states.get(e.seq) ?? '') + (e.data?.live && store.turnById(e.data.turn)?.status === 'running' ? '*' : '')).join(',') + '|' + store.archived;
+    const who = store.identity; // rows show seat names (writer, recipients): part of what a drawn row depends on
+    const want = 'board|' + all.length + '|' + items.map((e) => e.seq + ':' + (states.get(e.seq) ?? '') + (e.data?.live && store.turnById(e.data.turn)?.status === 'running' ? '*' : '')).join(',') + '|' + store.archived + '|' + who;
     if (flow.dataset.sig === want) return;
     const was = S.atBottom;
     const older = all.length - items.length;
     const more = older > 0 ? h('button.ngo-btn.dashed.bb-more', { onclick: () => { S.boardLimit += 300; flow.dataset.sig = ''; S.atBottom = false; paintBoard(); } }, `更早的 ${older} 条`) : null;
     // a row is drawn once and kept while its state is the same: a new entry adds one row instead of redrawing 300
     const rows = items.map((e) => {
-      const k = (states.get(e.seq) ?? '') + (e.data?.live && store.turnById(e.data.turn)?.status === 'running' ? '*' : '') + '|' + store.archived;
+      const k = (states.get(e.seq) ?? '') + (e.data?.live && store.turnById(e.data.turn)?.status === 'running' ? '*' : '') + '|' + store.archived + '|' + who;
       const c = S.rows.get(e.seq);
       if (c && c.k === k) return c.el;
       const el = boardRow(e, states);
@@ -485,8 +490,9 @@ export function initChat(root, store, ui) {
         const items = store.entries.filter((e) => visible(e) && hasContent(e));
         const active = recipient() || '';
         // everything a bubble shows besides its own immutable entry; a bubble whose key is unchanged is reused as is
+        const who = store.identity; // a bubble names its writer and, for my own messages, the seats it went to
         const keyOf = (e) => [e.seq, replyToYou(e) && emptyReply(e) ? '-' : '', isOpenAsk(e) ? '?' : '', deliveryOf(e) || '',
-          proposalsFor(e.seq).map((p) => p.seq).join('.'), store.label(e.from), whoOf(e.from, e.data?.turn), store.archived ? 'A' : ''].join('|');
+          proposalsFor(e.seq).map((p) => p.seq).join('.'), who, whoOf(e.from, e.data?.turn), store.archived ? 'A' : ''].join('|');
         const keys = items.map(keyOf);
         // the view's name is part of the signature: switching back from 黑板 always repaints, even with no messages
         const want = 'chat|' + keys.join(',') + '|' + active + '|' + (items.length ? '' : modelSig(active)) + '|' + (S.optSend ? S.optSend.id : '');
@@ -551,8 +557,9 @@ export function initChat(root, store, ui) {
     tip(stop, () => h('div.tip-text', '立刻打断这个回合'));
     const b = h('div.bubble.live', textHost, errHost, stallHost, h('div.live-foot', strip, h('span.grow'), stop));
     const avHost = h('span.live-av');
-    const el = h('div.jrow.live', { dataset: { turn: L.id } }, avHost, h('div.jcol', h('div.j-who', whoOf(L.seat, L.id)), b));
-    R = { el, b, textHost, errHost, stallHost, strip, stop, avHost, body: null, err: null, stallSig: '', av: null, stripSig: '' };
+    const whoEl = h('div.j-who');
+    const el = h('div.jrow.live', { dataset: { turn: L.id } }, avHost, h('div.jcol', whoEl, b));
+    R = { el, b, textHost, errHost, stallHost, strip, stop, avHost, whoEl, who: null, body: null, err: null, stallSig: '', av: null, stripSig: '' };
     S.liveRows.set(L.id, R);
     return R;
   }
@@ -595,8 +602,11 @@ export function initChat(root, store, ui) {
           if (ctx > 0) metaText = cr > 0 ? `${fmtNum(ctx)} · 命中 ${Math.round((cr / ctx) * 100)}%` : fmtNum(ctx);
         }
       }
-      const avKey = queued || waitWs ? 'q' : 'r';
-      if (R.av !== avKey) { R.av = avKey; fill(R.avHost, avatar(L.seat, whoOf(L.seat, L.id), { size: 28, running: !queued && !waitWs })); }
+      // the name follows the seat while the turn runs: a seat renamed mid-turn is not left under its old name
+      const who = whoOf(L.seat, L.id);
+      if (R.who !== who) { R.who = who; R.whoEl.textContent = who; }
+      const avKey = (queued || waitWs ? 'q' : 'r') + '|' + who;
+      if (R.av !== avKey) { R.av = avKey; fill(R.avHost, avatar(L.seat, who, { size: 28, running: !queued && !waitWs })); }
       R.strip.style.setProperty('--seat', seatColor(L.seat));
       const stripSig = `${L.status}|${L.tools.length}|${L.tools.length && L.tools[L.tools.length - 1].done}|${L.tools.some((x) => x.subagent)}|${L.currentAction || ''}|${metaText}`;
       if (R.stripSig !== stripSig) {

@@ -34,10 +34,45 @@ const INLINE = [
   { re: /\*\*([^*\n](?:[^\n]*?[^*\n])?)\*\*/, make: (m) => h('strong', inline(m[1])) },
   { re: /__([^_\n](?:[^\n]*?[^_\n])?)__/, make: (m) => h('strong', inline(m[1])) },
   { re: /(^|[^*\w])\*([^*\s](?:[^*\n]*?[^*\s])?)\*(?!\*)/, lead: true, make: (m) => h('em', inline(m[2])) },
-  { re: /\[([^\]\n]+)\]\(([^)\s]+)\)/, make: (m) => (SAFE_URL.test(m[2]) ? link(m[2], inline(m[1]))
+  { find: findLink, make: (m) => (SAFE_URL.test(m[2]) ? link(m[2], inline(m[1]))
     : localPath(m[2]) ? fileLink(localPath(m[2]), inline(m[1])) : m[0]) },
   { re: /https?:\/\/[^\s<>"'`)\]]+[^\s<>"'`)\].,;:!?。，；：！？]/, make: (m) => link(m[0], m[0]) },
 ];
+/** The first inline link in `s`, read the way Markdown defines one: [label](target) with an optional "title".
+ *  The target is bare (no spaces; parentheses inside it must balance) or in angle brackets, which is how a path
+ *  with spaces is written: [notes](</E:/my folder/notes.md>). Returns [whole, label, target] with .index, like a
+ *  RegExp match, or null. */
+export function findLink(s) {
+  for (let open = s.indexOf('['); open !== -1; open = s.indexOf('[', open + 1)) {
+    const close = s.indexOf('](', open + 1);
+    if (close === -1) return null;
+    const label = s.slice(open + 1, close);
+    if (!label || /[\]\n]/.test(label)) continue;
+    let i = close + 2;
+    let target = null;
+    if (s[i] === '<') {
+      const end = s.indexOf('>', i + 1);
+      if (end === -1 || /[<\n]/.test(s.slice(i + 1, end))) continue;
+      target = s.slice(i + 1, end);
+      i = end + 1;
+    } else {
+      const from = i;
+      let depth = 0;
+      for (; i < s.length && !/\s/.test(s[i]); i++) {
+        if (s[i] === '(') depth++;
+        else if (s[i] === ')') { if (!depth) break; depth--; }
+      }
+      if (depth) continue;
+      target = s.slice(from, i);
+    }
+    const tail = /^(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)/.exec(s.slice(i));
+    if (!target.trim() || !tail) continue;
+    const m = [s.slice(open, i + tail[0].length), label, target.trim()];
+    m.index = open;
+    return m;
+  }
+  return null;
+}
 function link(href, kids) { return h('a.md-a', { href, target: '_blank', rel: 'noopener noreferrer' }, kids); }
 /** A link target that names a file on this machine (file:///E:/a.py, /E:/a.py, E:\a.py, or a relative path) -> the
  *  path, without a #fragment or ?query; anything with another scheme (mailto:, javascript:, …) -> null. */
@@ -61,7 +96,7 @@ export function inline(text) {
   while (rest) {
     let best = null;
     for (const p of INLINE) {
-      const m = p.re.exec(rest);
+      const m = p.find ? p.find(rest) : p.re.exec(rest);
       if (!m) continue;
       const at = m.index + (p.lead ? m[1].length : 0);
       if (!best || at < best.at) best = { p, m, at };

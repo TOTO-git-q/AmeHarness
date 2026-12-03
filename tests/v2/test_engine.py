@@ -224,7 +224,7 @@ def test_turn_api_calls_migrate_and_deduplicate(board):
 
     assert not store.list_api_calls(legacy, "old")
     assert store.get_state(legacy, "old")["session"]["title"] == "Existing session"
-    assert [row["version"] for row in rows(legacy, "schema_migrations")] == [1, 2, 3]
+    assert [row["version"] for row in rows(legacy, "schema_migrations")] == [v for v, _ in store._MIGRATIONS]
     first = store.record_api_call(legacy, "old", "t-1", "lead", {"response_id": "r1", "call_index": 0,
                                                                 "is_first_call": True, "input_tokens": 17})
     with store.write_transaction(legacy) as db:
@@ -521,7 +521,7 @@ def test_quota_notices_scope_to_active_quota_harnesses_and_gemini_pool(board):
 
 
 def heartbeat_config(**updates):
-    return {"consensus_duplicates": 1, "notice_cooldown_sec": 60,
+    return {"rules": {"consensus": {"duplicates": 1}}, "notice_cooldown_sec": 60,
             "curator": {"prefer_harnesses": ["codex", "gemini-web"]},
             "critic": {"prefer_harnesses": ["gemini-web"]}, **updates}
 
@@ -542,7 +542,7 @@ def test_heartbeat_log_notices_cooldowns_and_meta_wake_are_independent(board):
     assert len(rows(hub, "seats")) == 2 and not rows(hub, "turns")
     third = engine.run_heartbeat_once(hub, "main", NOW + 60, cfg={**cfg, "auto_wake": True})
     wake, = third["wakes"]
-    assert len(third["notices"]) == 1
+    assert not third["notices"]  # the condition never went away, so it is not announced a second time
     turn = store.get_turn(hub, "main", wake["turn"]["id"])
     assert turn["harness"] == "gemini-web" and turn["timeout_sec"] == 300
     assert turn["no_relay"] and turn["no_trigger_meta"] and not turn["relay"]
@@ -875,15 +875,13 @@ def test_effect_admission_concurrency_cap_and_notice_tiers(board):
     quiet_tick = engine.run_heartbeat_once(
         hub, "main", datetime(2026, 12, 1, 23, 0, tzinfo=timezone.utc).timestamp(),
         cfg={"quiet_hours": [22, 7], "utc_offset_min": 0, "notice_cooldown_sec": 0,
-             "notice_tiers": {"os_tray_alert": ["silence", "stall_warning", "turn_silence"],
-                              "in_app_toast": [], "silent_badge": []}})
+             "rules": {"turn_silence": {"tier": "os_tray_alert"}}})
     with store.write_transaction(hub) as db:
         db.execute("UPDATE turns SET status='running', started_at=? WHERE id=?",
                    (engine._stamp(datetime(2026, 12, 1, 22, 50, tzinfo=timezone.utc).timestamp()), ordinary["turn"]["id"]))
     quiet_tick = engine.run_heartbeat_once(
         hub, "main", datetime(2026, 12, 1, 23, 0, tzinfo=timezone.utc).timestamp(),
         cfg={"quiet_hours": [22, 7], "utc_offset_min": 0, "notice_cooldown_sec": 0,
-             "notice_tiers": {"os_tray_alert": ["silence", "stall_warning", "turn_silence"],
-                              "in_app_toast": [], "silent_badge": []}})
+             "rules": {"turn_silence": {"tier": "os_tray_alert"}}})
     assert any(n["data"]["tier"] == "os_tray_alert" and n["data"]["quiet_suppressed"] for n in quiet_tick["notices"])
 

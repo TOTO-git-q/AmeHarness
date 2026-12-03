@@ -1010,8 +1010,8 @@ def _health_tick(root):
 def run_hub_health_hooks(root, *, now=None, conn=None) -> list[dict]:
     """Claim the hub's interval across processes before running its checks."""
     root = config.hub(root)
-    settings = config.dflt("heartbeat", fallback={}, hub_dir=root)
-    interval = float(settings.get("interval_sec", 60))
+    settings = config.load_defaults(root)["heartbeat"]
+    interval = float(settings["interval_sec"])
     if not settings.get("enabled", True) or interval <= 0 or not _hook_paths(root)[0].exists():
         return []
     now = _epoch(now)
@@ -1093,9 +1093,32 @@ def _collect_turns(turns, latest_live, entries, now):
     return active, token_count, failures
 
 
-def _failure_streak(failures, entries, definitions):
+def heartbeat_settings(hub_dir, session=None, cfg=None):
+    """The heartbeat's settings as one document: kit data, the hub's overrides, the session's own, then the caller's.
+    Every threshold, notice text and tier is read from here (kit/defaults.json: heartbeat); none lives in code."""
+    defaults = config.load_defaults(hub_dir)
+    settings = config.merge_defaults(defaults["heartbeat"], defaults.get("meta_seats", {}))
+    auto = (session or {}).get("auto_cfg") or {}
+    settings = config.merge_defaults(settings, auto.get("heartbeat") or {})
+    if "auto_wake" in auto:
+        settings["auto_wake"] = auto["auto_wake"]
+    return config.merge_defaults(settings, cfg or {})
+
+
+def _stop_loss_at(rule, turn, task):
+    """How many failures in a row stop a model family: the rule's own count, or its sooner one for the cases it lists."""
+    def applies(case):
+        return ((not case.get("harness") or case["harness"] == turn["harness"])
+                and (not case.get("model") or re.search(case["model"], turn["model"] or "", re.IGNORECASE))
+                and (not case.get("task") or re.search(case["task"], task, re.IGNORECASE)))
+
+    sooner = rule.get("sooner") or {}
+    return sooner["at"] if any(applies(case) for case in sooner.get("when") or ()) else rule["at"]
+
+
+def _failure_streak(failures, entries, definitions, rule):
     if not failures:
-        return {"count": 0, "threshold": 2}
+        return {"count": 0, "threshold": rule["at"]}
     latest = failures[0]
 
     def family(turn):
@@ -1111,14 +1134,11 @@ def _failure_streak(failures, entries, definitions):
     trigger = entries.get(latest["trigger_seq"], {})
     tags = store.dumps([latest.get("task_kind"), latest.get("category"), latest.get("profile"),
                         trigger.get("text"), trigger.get("data")])
-    model = latest["model"] or ""
-    strict = (re.search(r"\b(?:luna|hydrogen)\b", model, re.IGNORECASE)
-              or latest["harness"] == "codex" and re.search(r"\b(?:aesthetics?|f4)\b", tags, re.IGNORECASE))
-    return {"count": count, "threshold": 1 if strict else 2, "family": vendor,
+    return {"count": count, "threshold": _stop_loss_at(rule, latest, tags), "family": vendor,
             "turn_id": latest["id"], "project_id": latest["project_id"]}
 
 
-def collect(hub_dir, session_id, now=None):
+def collect(hub_dir, session_id, now=None, *, cfg=None):
     """Gather heartbeat observations using persisted adapter telemetry and local hooks."""
     now = _epoch(now)
     definitions = adapters.load_adapters(hub_dir)
@@ -1166,47 +1186,57 @@ def collect(hub_dir, session_id, now=None):
             "consensus_count": total, "consensus_duplicates": total - len(counts), "turns": active,
             "tokens_1h": token_count, "consecutive_failures": len(failures), "quotas": quotas,
             "session_quota_vendors": session_quota_vendors,
-            "fail_streak": _failure_streak(failures, by_seq, definitions),
+            "fail_streak": _failure_streak(failures, by_seq, definitions,
+                                           heartbeat_settings(hub_dir, session, cfg)["rules"]["fail_streak"]),
             "health_hooks": _health_tick(hub_dir).get("results", []) if session["status"] == "active" else []}
 
 
 def rules(metrics, cfg=None):
-    """Evaluate local observations. Only consensus and health events can request meta review."""
-    cfg = cfg or {}
+    """Evaluate local observations against the rule catalogue (settings: heartbeat.rules). Each rule's thresholds,
+    wording and tier are data; this function only knows how each observation is measured. A rule switched off in
+    the catalogue says nothing. Only consensus and health events can request meta review."""
+    catalogue = config.merge_defaults(config.read_json(config.KIT / "defaults.json")["heartbeat"]["rules"],
+                                      (cfg or {}).get("rules") or {})
     events = []
 
-    def add(rule, text, *, role=None, severity="warning", scope=None):
-        events.append({"rule": rule, "text": text, "role": role, "severity": severity, "scope": scope})
+    def add(name, *, role=None, severity="warning", scope=None, **facts):
+        rule = catalogue[name]
+        events.append({"rule": name, "text": rule["text"].format(**facts), "role": role, "severity": severity,
+                       "scope": scope, "tier": rule["tier"]})
 
-    if (metrics["consensus_entropy"] >= cfg.get("consensus_entropy", 3.0)
-            or metrics["consensus_duplicates"] >= cfg.get("consensus_duplicates", 3)):
-        add("consensus", "Active consensus needs review.", role="curator")
+    def on(name):
+        rule = catalogue[name]
+        return rule if rule.get("enabled", True) else None
+
+    if (rule := on("consensus")) and (metrics["consensus_entropy"] >= rule["entropy"]
+                                      or metrics["consensus_duplicates"] >= rule["duplicates"]):
+        add("consensus", role="curator")
     for turn in metrics["turns"]:
-        if turn["status"] in {"starting", "running"} and turn["silence_sec"] > cfg.get("silence_sec", 90):
-            add("turn_silence", f"Turn {turn['id']} has been silent for {turn['silence_sec']:.0f}s.", scope=turn["id"])
+        if ((rule := on("turn_silence")) and turn["status"] in {"starting", "running"}
+                and turn["silence_sec"] > rule["over_sec"]):
+            add("turn_silence", scope=turn["id"], turn=turn["id"], seconds=f"{turn['silence_sec']:.0f}")
         remaining = turn["eta_remaining_sec"]
-        if remaining is not None and remaining < -cfg.get("eta_grace_sec", 0):
-            add("turn_eta", f"Turn {turn['id']} is {-remaining:.0f}s past its ETA.", scope=turn["id"])
-    if metrics["tokens_1h"] >= cfg.get("tokens_1h", 250_000):
-        add("tokens_1h", f"Last-hour token use reached {metrics['tokens_1h']}.")
-    if metrics["consecutive_failures"] >= cfg.get("consecutive_failures", 3):
-        add("turn_failures", f"{metrics['consecutive_failures']} consecutive turns failed.")
+        if (rule := on("turn_eta")) and remaining is not None and remaining < -rule["grace_sec"]:
+            add("turn_eta", scope=turn["id"], turn=turn["id"], seconds=f"{-remaining:.0f}")
+    if (rule := on("tokens_1h")) and metrics["tokens_1h"] >= rule["at"]:
+        add("tokens_1h", tokens=metrics["tokens_1h"])
+    if (rule := on("turn_failures")) and metrics["consecutive_failures"] >= rule["at"]:
+        add("turn_failures", count=metrics["consecutive_failures"])
     streak = metrics.get("fail_streak", {})
-    if streak and streak["count"] >= streak["threshold"]:
-        add("fail_streak", f"{streak['family']} reached its stop-loss threshold after {streak['count']} failed "
-            "turn(s). Review the failure evidence and switch model families before retrying.",
-            scope=f"{streak['project_id'] or metrics['session_id']}:{streak['family']}")
+    if on("fail_streak") and streak and streak["count"] >= streak["threshold"]:
+        add("fail_streak", scope=f"{streak['project_id'] or metrics['session_id']}:{streak['family']}",
+            family=streak["family"], count=streak["count"])
     active_vendors = metrics.get("session_quota_vendors")
     for vendor, quota in metrics["quotas"].items():
         if active_vendors is not None and vendor not in active_vendors:
             continue
         ratio = quota["used_ratio"]
-        if ratio is not None and ratio >= cfg.get("quota_ratio", 0.95):
-            add("quota", f"{vendor} quota usage reached {ratio:.0%}.", scope=vendor)
+        if (rule := on("quota")) and ratio is not None and ratio >= rule["at"]:
+            add("quota", scope=vendor, vendor=vendor, percent=f"{ratio:.0%}")
     for hook in metrics["health_hooks"]:
-        if hook.get("ok") is False:
+        if on("health_hook") and hook.get("ok") is False:
             severity = "critical" if not hook["enabled"] else "warning"
-            add("health_hook", f"Health hook {hook['id']} failed.", role="critic", severity=severity, scope=hook["id"])
+            add("health_hook", role="critic", severity=severity, scope=hook["id"], hook=hook["id"])
     return events
 
 
@@ -1249,7 +1279,7 @@ def _guard(db, sid, role):
 
 
 def _quiet_hour(now, cfg):
-    start, end = cfg.get("quiet_hours", [22, 7])
+    start, end = cfg["quiet_hours"]
     offset = cfg.get("utc_offset_min")
     hour = datetime.fromtimestamp(now).hour if offset is None else datetime.fromtimestamp(
         now + offset * 60, timezone.utc).hour
@@ -1344,16 +1374,11 @@ def run_heartbeat_once(hub_dir, session_id, now=None, *, cfg=None):
     """Log every tick, apply notice cooldowns, and optionally admit one review per role."""
     now = _epoch(now)
     defaults = config.load_defaults(hub_dir)
-    metrics = collect(hub_dir, session_id, now)
+    metrics = collect(hub_dir, session_id, now, cfg=cfg)
     with store._read_snapshot(hub_dir) as db:
         session = _session(db, session_id)
-        auto = session["auto_cfg"] or {}
         lead = _seat(db, session_id, session["lead_seat"])
-    settings = config.merge_defaults(defaults.get("heartbeat", {}), defaults.get("meta_seats", {}))
-    settings = config.merge_defaults(settings, auto.get("heartbeat") or {})
-    if "auto_wake" in auto:
-        settings["auto_wake"] = auto["auto_wake"]
-    settings = config.merge_defaults(settings, cfg or {})
+    settings = heartbeat_settings(hub_dir, session, cfg)
     events = rules(metrics, settings)
     prepared = {}
     roles = {event["role"] for event in events if event["role"] in _ROLES}
@@ -1379,19 +1404,25 @@ def run_heartbeat_once(hub_dir, session_id, now=None, *, cfg=None):
         guard = _guard(db, session_id, "heartbeat")
         last_notice = guard["last_notice_by_rule"] or {}
         role_events = defaultdict(list)
-        tiers = settings.get("notice_tiers") or {}
+
+        def condition(event):
+            return store.dumps([event["rule"], event["scope"], event["severity"]])
+
+        # A notice says that a condition began. While the condition keeps holding (it was already there at the
+        # previous tick) it is not said again; the cooldown only keeps a condition that comes and goes from chattering.
+        previous = store._select_one(db, "SELECT events_json FROM heartbeat_log WHERE session_id=? AND id<? "
+                                     "ORDER BY id DESC LIMIT 1", session_id, log)
+        standing = {condition(event) for event in (previous or {}).get("events") or ()}
         for event in events:
-            rule = event["rule"]
-            tier = next((name for name, names in tiers.items() if isinstance(names, (list, tuple)) and rule in names),
-                        "in_app_toast" if event.get("severity") == "critical" else "silent_badge")
-            quiet_suppressed = bool(_quiet_hour(now, settings) and tier == "os_tray_alert")
-            key = store.dumps([rule, event["scope"], event["severity"]])
-            cooldown = settings.get("notice_cooldown_by_rule", {}).get(rule, settings.get("notice_cooldown_sec", 3600))
-            if key not in last_notice or now - last_notice[key] >= cooldown:
+            rule = settings["rules"][event["rule"]]
+            quiet_suppressed = bool(_quiet_hour(now, settings) and event["tier"] == "os_tray_alert")
+            key = condition(event)
+            cooldown = rule.get("cooldown_sec", settings["notice_cooldown_sec"])
+            if key not in standing and (key not in last_notice or now - last_notice[key] >= cooldown):
                 notices.append(store.append_entry(
                     hub_dir, session_id, kind="note", from_seat=_SYSTEM, to=[session["lead_seat"]],
                     text=event["text"],
-                    data={**event, "kind": "heartbeat_notice", "tier": tier,
+                    data={**event, "kind": "heartbeat_notice",
                           "quiet_suppressed": quiet_suppressed, "no_trigger_meta": True},
                     conn=db))
                 last_notice[key] = now
@@ -1709,7 +1740,7 @@ def run_meta(hub_dir, session_id, role):
     available = _available_harnesses(definitions)
     if existing and existing["harness"] not in available:
         available.append(existing["harness"])
-    settings = config.merge_defaults(defaults.get("heartbeat", {}), defaults.get("meta_seats", {}))
+    settings = heartbeat_settings(hub_dir, session)
     preferred = settings.get(role, {}).get("prefer_harnesses", preset.get("prefer_harnesses", []))
     candidates = list(dict.fromkeys([*(name for name in preferred if name in available), *available]))
     template = (config.KIT / f"prompt.{role}.md").read_text(encoding="utf-8").strip()

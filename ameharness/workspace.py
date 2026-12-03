@@ -11,7 +11,7 @@ import subprocess
 import time
 
 from . import config, store
-from .contracts import BoardError, now_iso
+from .contracts import BoardError, STEP_INVENTORY, now_iso
 
 
 def ws_key(path) -> str:
@@ -343,8 +343,12 @@ def _absolute_paths(paths, cwd):
 
 
 def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_id=None, own=None, evidence=None,
-          adapter_wrote=False, exclusive_scope=False, watch=(), exact=(), force=False, since_step=None):
-    """Hash outside SQLite and publish changes only against the scanned manifest generation."""
+          adapter_wrote=False, exclusive_scope=False, watch=(), exact=(), force=False, since_step=None,
+          first_listing=()):
+    """Hash outside SQLite and publish changes only against the scanned manifest generation.
+
+    first_listing names folders this probe lists for the first time: files found there were already present, so
+    they are recorded as an inventory step of their own, apart from the changes the same probe finds elsewhere."""
     hub_dir = config.hub(hub_dir)
     directory = config.session_dir(hub_dir, session_id)
     defaults = config.load_defaults(hub_dir)
@@ -426,10 +430,14 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
     evidence = evidence or {}
     if not versions and not changes and not force and not (turn_id and seat_id and evidence):
         return None
+    listed_keys = [ws_key(p) for p in _absolute_paths(first_listing, cwd)]
     groups = defaultdict(list)
     for key, path, change, size, sha, digest in sorted(changes):
         owner = next(((tid, seat) for base, (_, tid, seat) in private.items() if _under_key(key, base)), None)
-        if owner:
+        why = cause
+        if change == "A" and any(_under_key(key, base) for base in listed_keys):
+            source, why = ("unknown", None, None, None), STEP_INVENTORY
+        elif owner:
             source = ("private_out", *owner, None)
         elif turn_id and seat_id and key in evidence and (digest is not None or change == "D") and evidence[key] == digest:
             source = ("tool_verified", turn_id, seat_id, None)
@@ -437,11 +445,11 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
             source = ("observed_candidate", None, None, turn_id)
         else:
             source = ("unknown", None, None, turn_id)
-        groups[source].append({"path": path, "change": change, "sha": digest, "size": size, "stored": bool(sha),
-                               "provenance": source[0], "turn_id": source[1], "seat_id": source[2],
-                               "observed_turn": source[3]})
+        groups[(*source, why)].append({"path": path, "change": change, "sha": digest, "size": size, "stored": bool(sha),
+                                       "provenance": source[0], "turn_id": source[1], "seat_id": source[2],
+                                       "observed_turn": source[3]})
     if force and not groups:
-        groups["unknown", None, None, turn_id] = []
+        groups["unknown", None, None, turn_id, cause] = []
 
     stamp = now_iso()
     steps = []
@@ -464,7 +472,7 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
                     AND f.step_n>? ORDER BY f.step_n DESC, f.id DESC LIMIT 1
                     """, session_id, path, since_step if since_step is not None else 0)
                 if previous and previous["provenance"] == "unknown" and previous["sha"] == digest:
-                    groups["tool_verified", turn_id, seat_id, None].append({
+                    groups["tool_verified", turn_id, seat_id, None, cause].append({
                         **{field: previous[field] for field in ("path", "change", "size", "sha", "stored")},
                         "provenance": "tool_verified", "turn_id": turn_id, "seat_id": seat_id, "observed_turn": None,
                     })
@@ -479,8 +487,8 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
         for key, path, change, *_ in changes:
             if change == "D":
                 db.execute("DELETE FROM file_manifest WHERE session_id=? AND path=?", (session_id, path))
-        for n, ((provenance, turn, seat, observer), files) in enumerate(groups.items(), head + 1):
-            metadata = {"n": n, "ts": stamp, "turn_id": turn, "seat_id": seat, "cause": cause, "label": label,
+        for n, ((provenance, turn, seat, observer, why), files) in enumerate(groups.items(), head + 1):
+            metadata = {"n": n, "ts": stamp, "turn_id": turn, "seat_id": seat, "cause": why, "label": label,
                         "provenance": provenance, "observed_turn": observer}
             store._insert(db, "steps", {"session_id": session_id, **metadata})
             db.executemany("INSERT INTO step_files (session_id,step_n,path,change,sha,size,stored,provenance) "

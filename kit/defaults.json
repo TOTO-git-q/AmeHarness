@@ -51,10 +51,47 @@
     "auto_wake": false,
     "quiet_hours": [22, 7],
     "digest_hour": 7,
-    "notice_tiers": {
-      "os_tray_alert": ["auth_or_captcha_needed", "protocol_error", "approval_pending", "budget_exhausted"],
-      "in_app_toast": ["stall_warning", "rate_limit_backoff", "quota_warn", "hook_failed"],
-      "silent_badge": ["consensus_overflow", "waiting_workspace", "lease_rotated"]
+    "notice_cooldown_sec": 3600,
+    "rules": {
+      "consensus": {
+        "tier": "silent_badge", "entropy": 3.0, "duplicates": 3,
+        "text": "共识区的内容有重复或太散，需要整理。"
+      },
+      "turn_silence": {
+        "tier": "in_app_toast", "over_sec": 90,
+        "text": "回合 {turn} 已经 {seconds} 秒没有新输出。"
+      },
+      "turn_eta": {
+        "tier": "silent_badge", "grace_sec": 0,
+        "text": "回合 {turn} 已超出预计时间 {seconds} 秒。"
+      },
+      "tokens_1h": {
+        "enabled": false, "tier": "silent_badge", "at": 250000,
+        "text": "最近一小时用了 {tokens} 个 token（含缓存读取）。"
+      },
+      "turn_failures": {
+        "tier": "in_app_toast", "at": 3,
+        "text": "已经连续 {count} 个回合失败。"
+      },
+      "fail_streak": {
+        "tier": "os_tray_alert", "at": 2,
+        "sooner": {
+          "at": 1,
+          "when": [
+            {"model": "\\b(?:luna|hydrogen)\\b"},
+            {"harness": "codex", "task": "\\b(?:aesthetics?|f4)\\b"}
+          ]
+        },
+        "text": "{family} 的模型已连续失败 {count} 次，到了止损线。先看失败原因，换一家的模型再试。"
+      },
+      "quota": {
+        "tier": "in_app_toast", "at": 0.95,
+        "text": "{vendor} 的额度已经用了 {percent}。"
+      },
+      "health_hook": {
+        "tier": "in_app_toast",
+        "text": "健康检查 {hook} 没有通过。"
+      }
     }
   },
   "meta_seats": {

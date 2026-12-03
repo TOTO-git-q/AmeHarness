@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import pytest
 
-from ameharness import adapters, config, contracts, facade, inbox, store, workspace
+from ameharness import adapters, config, contracts, facade, files, inbox, store, workspace
 
 
 @pytest.fixture
@@ -78,7 +78,8 @@ def test_schema_and_runtime_pragmas(tmp_path):
             "idx_turns_inflight", "idx_queue_delivery", "idx_wakes_due", "idx_subtask_event_dedup", "idx_live_seq"}
         assert {r[1] for r in conn.execute("PRAGMA table_info(file_manifest)")} == {
             "session_id", "path", "size", "mtime_ns", "sha", "hash_digest", "generation"}
-        assert [row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3]
+        assert [row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")] == [
+            version for version, _ in store._MIGRATIONS]
     assert store.db_runtime_info() == {
         "sqlite_version": sqlite3.sqlite_version, "journal_mode": store.journal_mode_for_runtime(),
         "synchronous": "FULL", "wal_bug_mitigated": store.journal_mode_for_runtime() == "DELETE"}
@@ -93,13 +94,13 @@ def test_simultaneous_process_bootstrap(tmp_path):
     try:
         for proc in procs:
             output, _ = proc.communicate(timeout=30)
-            assert (proc.returncode, output.strip()) == (0, "3")
+            assert (proc.returncode, output.strip()) == (0, str(len(store._MIGRATIONS)))
     finally:
         for proc in procs:
             if proc.poll() is None:
                 proc.kill()
                 proc.communicate()
-    assert len(rows(tmp_path, "SELECT * FROM schema_migrations")) == 3
+    assert len(rows(tmp_path, "SELECT * FROM schema_migrations")) == len(store._MIGRATIONS)
 
 
 def test_v1_migration_preserves_existing_gate_without_verifying_it(tmp_path):
@@ -347,6 +348,32 @@ def test_layered_probe_and_same_size_mtime_overwrite(foundation, tmp_path):
     linked = {Path(f["path"]).name: f for f in store.topology(hub, sid)["artifacts"]}
     assert linked["external.txt"]["live_turn"] is None
     assert linked["deliverable.txt"]["turn"] == tid
+
+
+def test_first_inventory_stays_off_the_rail_but_later_outside_changes_show(tmp_path, monkeypatch):
+    # 2026-12-03: a session opened on a 13,789-file project listed every one of them on the rail as an outside change
+    hub, tree = tmp_path / "hub", tmp_path / "project"
+    tree.mkdir()
+    (tree / "old.txt").write_text("already here\n", encoding="utf-8")
+    (tree / "edited.txt").write_text("before\n", encoding="utf-8")
+    monkeypatch.setenv("HARNESS_HUB_DIR", str(hub))
+    sid = facade.create_session("Inventory", tree, sid="inventory")["id"]
+    assert rows(hub, "SELECT COUNT(*) AS n FROM step_files WHERE session_id=?", (sid,)) == [{"n": 2}]
+    topo = store.topology(hub, sid)
+    assert topo["artifacts"] == topo["tasks"] == []
+    # a second folder is added while someone has edited a file in the first: one scan, two different things
+    extra = tmp_path / "reference"
+    extra.mkdir()
+    (extra / "notes.md").write_text("already here too\n", encoding="utf-8")
+    (tree / "edited.txt").write_text("after\n", encoding="utf-8")
+    facade.patch_session(sid, {"roots": [tree, extra]})
+    kinds = {tuple(sorted(Path(f["path"]).name for f in step["files"])): step["inventory"]
+             for step in files.load_steps(sid)}
+    assert kinds == {("edited.txt", "old.txt"): True, ("notes.md",): True, ("edited.txt",): False}
+    topo = store.topology(hub, sid)
+    assert [Path(a["path"]).name for a in topo["artifacts"]] == ["edited.txt"]
+    task, = topo["tasks"]
+    assert task["turn"] is None and [Path(p).name for p in task["files"]] == ["edited.txt"]
 
 
 def test_file_event_digest_mismatch_and_deletion(foundation):

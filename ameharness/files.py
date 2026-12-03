@@ -10,7 +10,8 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from . import config, facade, store, workspace
-from .contracts import BoardError
+from .contracts import BoardError, STEP_INVENTORY, STEPS_NO_SEAT_WORK
+from .rail import rail_filter
 
 
 def load_steps(sid, after=-1):
@@ -21,8 +22,13 @@ def load_steps(sid, after=-1):
     by_step = {step["n"]: [] for step in steps}
     for row in files:
         by_step[row.pop("step_n")].append(row)
-    return [{**row, "turn": row["turn_id"], "seat": row["seat_id"], "baseline": row["cause"] == "baseline",
-             "files": by_step[row["n"]]} for row in steps]
+    return [step_view(row, by_step[row["n"]]) for row in steps]
+
+
+def step_view(row, files):
+    """A step as every reader gets it. baseline: no seat did this; inventory: it is not a change at all."""
+    return {**row, "turn": row["turn_id"], "seat": row["seat_id"], "files": files,
+            "baseline": row["cause"] in STEPS_NO_SEAT_WORK, "inventory": row["cause"] == STEP_INVENTORY}
 
 
 def _allowed(sid, path):
@@ -132,7 +138,8 @@ def manual_step(sid, label=""):
     for _ in range(3):
         result = workspace.probe(facade.hub(), sid, label=label, force=True)
         if result["steps"]:
-            return {**result["steps"][-1], "baseline": False}
+            step = result["steps"][-1]
+            return step_view(step, step["files"])
     raise BoardError("files changed during snapshot, retry the step", 409)
 
 
@@ -185,7 +192,7 @@ def restore(sid, n, paths=None):
 def targets(sid, all_=False, q=None, limit=None):
     session = facade.load_session(sid)
     product_root = config.session_dir(facade.hub(), sid) / "turns"
-    rail = config.dflt("rail", fallback={}, hub_dir=facade.hub())
+    shown = rail_filter(facade.hub(), sid, session.get("roots") or [session.get("cwd")])
     records = {}
 
     def record(path):
@@ -205,11 +212,9 @@ def targets(sid, all_=False, q=None, limit=None):
             record(row["path"])["size"] = row["size"]
     for out in product_root.glob("t-*/out"):
         for path in out.rglob("*"):
-            if len(path.relative_to(out).parts) <= int(rail.get("out_depth", 1)) and path.is_file():
+            if shown(path) and path.is_file():
                 record(path.as_posix()).update(turn=out.parent.name, size=path.stat().st_size)
-    items = [item for path, item in records.items() if (not q or q.casefold() in path.casefold())
-             and not any(fnmatch.fnmatchcase(part, rule.rstrip("/")) for part in Path(path).parts
-                         for rule in rail.get("ignore", []))]
+    items = [item for path, item in records.items() if (not q or q.casefold() in path.casefold()) and shown(path)]
     items.sort(key=lambda item: (-(item["last_step"] if item["last_step"] is not None else -1), item["path"]))
     total = len(items)
     limit = int(limit) if limit else config.dflt("targets", "page", 0, hub_dir=facade.hub()) if all_ else 0
