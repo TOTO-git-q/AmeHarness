@@ -584,6 +584,11 @@ UPDATE seats SET lease_json = json_set(lease_json, '$.cost_total', (
 -- An alarm may wait for something to happen instead of only for a time: the command that tells, where it runs,
 -- and what the last look found.
 ALTER TABLE wakes ADD COLUMN when_json TEXT;
+"""), (8, """
+-- step_files had no index: finding a file's earlier version, once per file of a step, read the whole table each
+-- time. A step of 12,666 files took 127 s inside a read snapshot, and every writer waited for it.
+CREATE INDEX IF NOT EXISTS idx_step_files_path ON step_files(session_id, path, step_n);
+CREATE INDEX IF NOT EXISTS idx_step_files_step ON step_files(session_id, step_n);
 """))
 
 

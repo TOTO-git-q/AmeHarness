@@ -75,7 +75,8 @@ def test_schema_and_runtime_pragmas(tmp_path):
                                            "AND name NOT LIKE 'sqlite_%'")} == expected
         assert {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index' "
                                            "AND name LIKE 'idx_%'")} == {
-            "idx_turns_inflight", "idx_queue_delivery", "idx_wakes_due", "idx_subtask_event_dedup", "idx_live_seq"}
+            "idx_turns_inflight", "idx_queue_delivery", "idx_wakes_due", "idx_subtask_event_dedup", "idx_live_seq",
+            "idx_step_files_path", "idx_step_files_step"}
         assert {r[1] for r in conn.execute("PRAGMA table_info(file_manifest)")} == {
             "session_id", "path", "size", "mtime_ns", "sha", "hash_digest", "generation"}
         assert [row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")] == [
@@ -955,8 +956,10 @@ def test_mark_validates_target_and_words_before_appending(foundation):
     assert error.value.status == 400 and error.value.extra["allowed_ops"] == ["dismiss", "done", "resolve"]
     assert len(store.get_log(hub, sid)) == 1
     inbox.do_action(hub, sid, "mark", {"re": ask["seq"], "op": "resolve"})
+    # asking again for what already is so changes nothing and appends nothing; another operation is still refused
+    assert inbox.do_action(hub, sid, "mark", {"re": ask["seq"], "op": "resolve"}) == {"unchanged": "resolved"}
     with pytest.raises(contracts.BoardError, match="state resolved"):
-        inbox.do_action(hub, sid, "mark", {"re": ask["seq"], "op": "resolve"})
+        inbox.do_action(hub, sid, "mark", {"re": ask["seq"], "op": "pin"})
     msg = store.append_entry(hub, sid, text="ordinary message")
     with pytest.raises(contracts.BoardError, match="allowed operations: none"):
         inbox.do_action(hub, sid, "mark", {"re": msg["seq"], "op": "pin"})

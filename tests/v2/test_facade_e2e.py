@@ -18,7 +18,7 @@ import pytest
 
 import hub_server
 from ameharness import browser, config, engine, facade, store, workspace, worktrees
-from ameharness.contracts import BoardError, HUMAN, now_iso
+from ameharness.contracts import BoardError, HUMAN, STEP_INVENTORY, now_iso
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -191,6 +191,22 @@ def attached_worktree(board):
     seat = cli("seat", "worker", "--worktree", "-s", "git")["seat"]
     path = Path(worktrees.prepare(root, "git", seat, tree))
     return root, tree, path, git
+
+
+def test_what_a_new_worktree_came_with_is_an_inventory_not_the_work_of_the_turn_that_holds_it(attached_worktree):
+    root, tree, path, git = attached_worktree
+    assert workspace.acquire_workspace_lock(root, "git", "t-worker", "worker", path)["acquired"]
+    try:
+        seen = workspace.probe(root, "git", cause="manual")          # any other turn's probe happens to look first
+        (path / "made.txt").write_text("by the worker", encoding="utf-8")
+        later = workspace.probe(root, "git", cause="manual")
+    finally:
+        workspace.release_workspace_lock(root, "git", "t-worker")
+    in_worktree = lambda found: {(step["cause"], step["provenance"], step["observed_turn"]) for step in found["steps"]
+                                 if any(workspace.under(f["path"], path) for f in step["files"])}
+    assert in_worktree(seen) == {(STEP_INVENTORY, "unknown", None)}
+    # what the seat does there afterwards is still seen as its turn's
+    assert in_worktree(later) == {("turn", "observed_candidate", "t-worker")}
 
 
 def test_a_turn_that_holds_the_main_repository_merges_a_seats_worktree_under_its_own_hold(attached_worktree):

@@ -476,7 +476,10 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
 
     if not versions and not changes and not force and not (turn_id and seat_id and evidence):
         return None
-    listed_keys = [ws_key(p) for p in _absolute_paths(first_listing, cwd)]
+    # A seat's worktree under which nothing is recorded yet is being listed for the first time: what is found there
+    # came with the worktree. It is an inventory, not the work of whichever turn holds that folder.
+    fresh = [base for base in (ws_key(path) for path in managed) if not any(_under_key(key, base) for key in old)]
+    listed_keys = [ws_key(p) for p in _absolute_paths(first_listing, cwd)] + fresh
     groups = defaultdict(list)
     for key, path, change, size, sha, digest in sorted(changes):
         owner = next(((tid, seat) for base, (_, tid, seat) in private.items() if _under_key(key, base)), None)
