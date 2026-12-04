@@ -366,7 +366,34 @@ body.offline #board { filter: grayscale(.6); }
 .sticky.removed { background: var(--ngo-inactive); box-shadow: none; text-decoration: line-through; color: var(--ngo-ink-purple); }
 .st-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font: 12px/1.45 var(--ngo-font-text); color: var(--ngo-ink); }
 .topo-scroll { position: relative; flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
-.topo-tree { padding: 6px 0 40px var(--gutter); }
+.topo-tree { padding: 6px 0 14px var(--gutter); }
+/* 现状 (standing.js): under the seats — what waits for the person, every open work order and who holds it, alarms, quota */
+.standing { display: flex; flex-direction: column; gap: 10px; margin: 0 var(--gutter) 40px var(--gutter); }
+.sd-asks, .sd-orders { display: flex; flex-direction: column; gap: 6px; }
+.sd-ask { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 4px 8px; background: var(--ngo-mark); border: var(--ngo-bw) solid var(--ngo-ink-purple);
+  box-shadow: var(--ngo-shadow-sm); font: inherit; color: var(--ngo-ink-purple); text-align: left; cursor: pointer; }
+.sd-ask-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 14px/1.4 var(--ngo-font-text); color: var(--ngo-ink); }
+/* a work order: a ticket with its seat's colour down the left edge; who holds it stands first, how it goes is drawn */
+.sd-order { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 8px 0 6px; background: var(--ngo-body); border: var(--ngo-bw) solid var(--ngo-ink-purple);
+  border-left: 6px solid var(--seat, var(--ngo-ink-purple)); font: inherit; color: var(--ngo-ink-purple); text-align: left; cursor: pointer; }
+.sd-order:hover { background: var(--ngo-panel); }
+.sd-order .px-ico { flex: none; }
+.sd-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 14px/1 var(--ngo-font-pixel); }
+.sd-checks i.done { background: var(--ngo-ok); }
+.sd-checks i.bad { background: var(--ngo-danger); }
+.sd-returns { border-style: dashed; }
+.sd-returns i { background: var(--ngo-amber); }
+.sd-cost { flex: none; font: 12px/1 var(--hb-mono); color: var(--ngo-muted); }
+.sd-order.sd-yours { background: var(--ngo-mark); }
+.sd-order.sd-stuck { border-color: var(--ngo-danger); border-left-color: var(--ngo-danger); }
+.sd-order.sd-paused, .sd-order.sd-closed { background: var(--ngo-inactive); }
+.sd-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; min-height: 24px; }
+.sd-alarm { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 6px 0 4px; background: var(--ngo-body); border: var(--ngo-bw) solid var(--ngo-ink-purple);
+  border-bottom: 4px solid var(--seat, var(--ngo-ink-purple)); font: 400 12px/1 var(--ngo-font-pixel); color: var(--ngo-ink-purple); }
+.sd-decided { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 6px; background: var(--ngo-ice); border: var(--ngo-bw) solid var(--ngo-ink-purple);
+  font: 400 12px/1 var(--ngo-font-pixel); color: var(--ngo-ink-purple); cursor: pointer; }
+.sd-quotas { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px 10px; margin-left: auto; }
+.sd-quota { display: inline-flex; align-items: center; gap: 4px; font: 400 12px/1 var(--ngo-font-pixel); color: var(--ngo-ink-purple); }
 .node-wrap { position: relative; margin-bottom: 10px; }
 .node-wrap.forked { margin-top: 26px; }
 .node { position: relative; z-index: 1; display: flex; align-items: center; gap: 8px; height: 52px; margin-right: var(--gutter); padding: 0 8px 0 7px;

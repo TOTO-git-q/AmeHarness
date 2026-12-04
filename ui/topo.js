@@ -11,6 +11,7 @@ import { tip } from './tip.js';
 import { toast } from './toast.js';
 import { findWin, onWinChange, seatNickname, toggleWindow } from './windows.js';
 import { opsFor, opKey } from './words.js';
+import { initStanding } from './standing.js';
 
 export const INDENT = 36;
 export const GUTTER = 44; // left wire gutter of the tree (lanes between a trunk and its children live here)
@@ -35,8 +36,11 @@ export function initTopo(root, store, ui) {
   paintWindows();
   head.append(addMini);
   const tree = h('div.topo-tree');
-  const scroll = h('div.topo-scroll', tree);
+  // under the seats (who there is): what is in flight and what waits (standing.js)
+  const standing = h('div.standing', { hidden: true });
+  const scroll = h('div.topo-scroll', tree, standing);
   root.append(head, scroll);
+  initStanding(standing, store, ui);
   const S = { order: [], hover: null, selected: null, popped: new Set(), poppedPins: new Set(), firstPaint: true, expanded: new Set() };
   ui.topo = { scroll, tree, gutter: GUTTER, get order() { return S.order; }, select, get selected() { return S.selected; }, get hover() { return S.hover; }, markActive: () => markActive(), paint: () => paint() };
 

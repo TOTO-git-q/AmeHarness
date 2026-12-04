@@ -35,6 +35,7 @@ export class Store extends Bus {
     this.sessions = [];
     this.approvals = [];
     this.projects = [];
+    this.standing = null; // the kernel's one-answer view for the person, plus `since`: the seq this window started at
     this.quotas = [];
     this.heartbeat = null;
     this.subtasks = { tasks: [], events: [], lastSeq: 0, conflicts: [] };
@@ -118,7 +119,7 @@ export class Store extends Bus {
     const sid = this.sid;
     await api.health().catch(() => null);
     const cachedAdapters = this.adapters;
-    const [st, entries, steps, lenses, adapters, targets, topo, approvals, projects, quotas, subtasks, subConflicts, hb, browser] = await Promise.all([
+    const [st, entries, steps, lenses, adapters, targets, topo, approvals, projects, quotas, subtasks, subConflicts, hb, browser, standing] = await Promise.all([
       api.state(), api.logAll(0), api.steps(), api.lenses(), Object.keys(cachedAdapters).length ? cachedAdapters : api.adapters(),
       api.targets().catch(() => []),
       api.caps.topology === false ? Promise.resolve(null) : api.topology(sid).catch(() => null),
@@ -129,9 +130,11 @@ export class Store extends Bus {
       api.subtaskConflicts().catch(() => []),
       api.heartbeat(false).catch(() => null),
       api.browserStatus().catch(() => null),
+      api.standing().catch(() => null),
     ]);
     if (gen !== this._bootGen || sw !== this._switchGen || this.sid !== sid || this.api !== api) return;
     this.state = st; this.entries = entries; this.steps = steps;
+    this.keepStanding(standing);
     assignSeatColors((st.seats || []).map((x) => x.id));
     this.lenses = { rev: lenses.rev, list: lenses.lenses };
     if (this.adapters === cachedAdapters) this.adapters = adapters;
@@ -192,6 +195,7 @@ export class Store extends Bus {
     this.steps = [];
     this.targets = [];
     this.state = null;
+    this.standing = null;
     this.approvals = [];
     this.projects = [];
     this.heartbeat = null;
@@ -539,6 +543,11 @@ export class Store extends Bus {
     await this.refreshState();
     await this.refreshTargets();
   }
+  /** Take the kernel's one-answer view. `since` is the board seq at which this window started watching: asked with
+   *  it, the answer keeps work orders that were closed after that in view. */
+  keepStanding(answer) {
+    if (answer) this.standing = { ...answer, since: this.standing?.since ?? answer.seq };
+  }
   async refreshState() {
     const gen = (this._stateGen = (this._stateGen || 0) + 1);
     const sw = this._switchGen, sid = this.sid, api = this.api;
@@ -546,14 +555,16 @@ export class Store extends Bus {
       const catchUp = !!this._catchUp;
       this._catchUp = false;
       const canTopo = api.caps.topology !== false;
-      const [st, topoPre, approvals, projects] = await Promise.all([
+      const [st, topoPre, approvals, projects, standing] = await Promise.all([
         api.state(),
         canTopo ? api.topology(sid).catch(() => null) : Promise.resolve(null),
         api.approvals('pending').catch(() => null),
         api.projects().catch(() => null),
+        api.standing(this.standing?.since).catch(() => null),
       ]);
       if (gen !== this._stateGen || sw !== this._switchGen || this.sid !== sid || this.api !== api) return;
       this.state = st;
+      this.keepStanding(standing);
       if (Array.isArray(approvals)) this.approvals = approvals;
       if (Array.isArray(projects)) this.projects = projects;
       assignSeatColors((st.seats || []).map((x) => x.id));

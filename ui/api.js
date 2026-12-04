@@ -101,6 +101,8 @@ export class Api {
 
   /* ------------------------------------------------------------ session reads */
   async state(sid = this.sid) { const r = await this._req('GET', `/api/sessions/${encodeURIComponent(sid)}/state`); return r.state && !r.seats ? r.state : r; }
+  /** Where the session stands for the person, in one answer; `after` (a board seq) is where they started watching. */
+  standing(after = null) { return this._s('GET', `/standing${after == null ? '' : `?after=${after}`}`); }
   async log(after = 0, limit = 5000) { return list(await this._s('GET', `/log?after=${after}&limit=${limit}`), 'entries'); }
   /** Every entry after `after`, page by page — however long the log is, none is cut off. */
   async logAll(after = 0, page = 2000) {

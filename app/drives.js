@@ -369,7 +369,63 @@ async function liveFoot(c) {
   return c.done();
 }
 
-module.exports = { ctx, 'live-foot': liveFoot, 'hover-node': hoverNode, 'hover-badge': hoverBadge, 'seat-window': seatWindow, 'seat-shifts': seatShifts, 'seat-actions': seatActions, 'seat-resize': seatResize,
+/** The person's one-answer view, staged in the page (the kernel is not asked): every state a work order can be in,
+ *  something held for the person's word, both kinds of alarm, quota. Each order has to stay one line, the one that
+ *  waits on the person has to stand out, and a check strip has to show what passed and what failed. */
+async function standing(c) {
+  // what the window holds before anything is staged came from the kernel at load: that path has to work by itself
+  c.check("the kernel's answer is there after the first load", await c.js(`Array.isArray(window.__HB.store.standing?.work)`));
+  const staged = await c.js(`(() => {
+    const { store } = window.__HB;
+    const [lead, a, b] = [store.root || store.seats[0].id, ...store.seats.map((s) => s.id).filter((id) => id !== store.root)];
+    const first = a || lead, second = b || first;
+    const at = (min) => new Date(Date.now() + min * 60000).toISOString();
+    const order = (name, state, extra) => ({ id: name, name, goal: name, state, seat: first, owner: lead, since: at(-90), turns: 2, returns: 0, checks: null, cost_usd: 0, waiting_on: null, ...extra });
+    store.standing = { since: 0, seq: 1,
+      asks: [{ seq: 9001, from: lead, kind: 'ask', text: '第 15 天要不要保留“阿P不在家”那一段？两种做法的截图在预览里。' }],
+      to_decide: [],
+      work: [
+        order('修巡游', 'working', { seat: second, waiting_on: second, turns: 1 }),
+        order('地基 3+4', 'returned', { waiting_on: first, checks: [5, 7], returns: 1, cost_usd: 6.42, turns: 3 }),
+        order('第 1 天重挂', 'handed_back', { waiting_on: 'you', checks: [8, 8], cost_usd: 3.1 }),
+        order('第 2 天重挂', 'handed_back', { waiting_on: lead, checks: [6, 6], cost_usd: 2.74 }),
+        order('录像审查', 'stuck', { seat: second, reason: 'timeout', turns: 1 }),
+        order('旧目录删除', 'closed', { seat: second, checks: [8, 8], returns: 1, cost_usd: 12.6, turns: 5 }),
+        { id: 'p-0f3a', name: null, goal: '把第 3 天的手账页接到公共流程上，验收是第 3 天的巡游全过，而且改第 2 天的台词以后不用再手改任何脚本', state: 'working', seat: first, owner: lead, since: at(-12), turns: 1, returns: 0, checks: null, cost_usd: 0.8, waiting_on: first },
+      ],
+      alarms: [
+        { id: 31, seat: lead, at: at(40).replace('Z', '+00:00'), text: '看第 1 天的录像审查回来没有', when: null },
+        { id: 32, seat: lead, at: at(180).replace('Z', '+00:00'), text: '普查跑完了：读 summary，派修巡游', when: { command: 'node -e "…summary.txt 里有 DONE…"', looked_at: 1, exit_code: 1 } },
+      ],
+      decided_for_you: [{ seq: 9002, from: first, text: '巡游脚本的开局一律用预设名字' }, { seq: 9003, from: second, text: '旧脚本里的手抄存档整段删掉' }, { seq: 9004, from: first, text: '登记表按文件夹分节' }],
+      quota: [{ vendor: 'anthropic', used: 0.52 }, { vendor: 'openai', used: 0.18 }, { vendor: 'google', used: 0.07 }],
+    };
+    store.emit('state');
+    return store.standing.work.length;
+  })()`);
+  const seen = await c.waitFor(`(() => {
+    const rows = [...document.querySelectorAll('.standing .sd-order')];
+    if (!rows.length) return null;
+    document.querySelector('.standing').scrollIntoView({ block: 'end' });
+    const yours = rows.filter((r) => r.classList.contains('sd-yours'));
+    const strip = rows[1].querySelectorAll('.sd-checks i');
+    return { rows: rows.length, heights: rows.map((r) => Math.round(r.getBoundingClientRect().height)), yours: yours.map((r) => r.querySelector('.sd-name').textContent),
+      passed: [...strip].filter((i) => i.classList.contains('done')).length, failed: [...strip].filter((i) => i.classList.contains('bad')).length,
+      overflow: rows.filter((r) => r.scrollWidth > r.clientWidth + 1).length, asks: document.querySelectorAll('.standing .sd-ask').length,
+      alarms: document.querySelectorAll('.standing .sd-alarm').length, quota: document.querySelectorAll('.standing .sd-quota').length };
+  })()`);
+  c.check('every staged work order is drawn', seen && seen.rows === staged, seen);
+  if (seen) {
+    c.check('each order stays one line', seen.heights.every((x) => x === seen.heights[0]) && seen.overflow === 0, seen);
+    c.check('only the order that waits on the person stands out', seen.yours.length === 1 && seen.yours[0] === '第 1 天重挂', seen.yours);
+    c.check('the check strip shows what passed and what failed', seen.passed === 5 && seen.failed === 2, seen);
+    c.check('what waits for the person, alarms and quota are there', seen.asks === 1 && seen.alarms === 2 && seen.quota === 3, seen);
+  }
+  await sleep(300);
+  return c.done();
+}
+
+module.exports = { ctx, standing, 'live-foot': liveFoot, 'hover-node': hoverNode, 'hover-badge': hoverBadge, 'seat-window': seatWindow, 'seat-shifts': seatShifts, 'seat-actions': seatActions, 'seat-resize': seatResize,
   relay, inspector, sessions, 'delete-confirm': deleteConfirm, 'anchor-to-chat': anchorToChat, compare, settle, blackboard, 'blackboard-act': (c) => blackboard(c, true),
   workbench, workbenchChecks };
 module.exports.probe = async (c) => {
