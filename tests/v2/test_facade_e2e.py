@@ -17,7 +17,7 @@ from uuid import uuid4
 import pytest
 
 import hub_server
-from ameharness import browser, config, engine, facade, store, worktrees
+from ameharness import browser, config, engine, facade, store, workspace, worktrees
 from ameharness.contracts import BoardError, HUMAN, now_iso
 
 
@@ -191,6 +191,26 @@ def attached_worktree(board):
     seat = cli("seat", "worker", "--worktree", "-s", "git")["seat"]
     path = Path(worktrees.prepare(root, "git", seat, tree))
     return root, tree, path, git
+
+
+def test_a_turn_that_holds_the_main_repository_merges_a_seats_worktree_under_its_own_hold(attached_worktree):
+    root, tree, path, git = attached_worktree
+    (path / "made.txt").write_text("by the worker", encoding="utf-8")
+    seat = facade.get_seat("git", "worker")
+    assert workspace.acquire_workspace_lock(root, "git", "t-lead", "lead", tree)["acquired"]
+    try:
+        # someone else cannot bring the work in while the lead's turn holds the repository
+        with pytest.raises(BoardError, match="main repo is busy"):
+            worktrees.merge(root, "git", seat, tree)
+        merged = worktrees.merge(root, "git", seat, tree, holder="t-lead")
+        assert merged["merged"] and merged["files_changed"] == 1
+        assert (tree / "made.txt").read_text(encoding="utf-8") == "by the worker"
+        assert "made.txt" in git("status", "--porcelain")  # brought in as a change, not committed
+        # the lead's turn still holds the repository afterwards
+        assert not workspace.acquire_workspace_lock(root, "git", "t-other", "other", tree)["acquired"]
+    finally:
+        workspace.release_workspace_lock(root, "git", "t-lead")
+        workspace.release_workspace_lock(root, "git", "t-other")
 
 
 def test_seal_golden_seat_persists_worktree_lease(attached_worktree):

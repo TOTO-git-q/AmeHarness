@@ -18,6 +18,7 @@
 - hub: --help --migrate --set
 - init: --cwd --help --roots --session --title
 - mark: --help --op --re --run --session --text --text-file
+- merge: --help --seat --session
 - meta run: --help --session role
 - meta: --help --session
 - post: --data --from --help --kind --re --refs --session --text --text-file --to
@@ -452,6 +453,7 @@
 - defaults: prompt.formats
 - defaults: prompt.formats.check_row
 - defaults: prompt.formats.check_tail
+- defaults: prompt.formats.check_timed_out
 - defaults: prompt.formats.check_touched
 - defaults: prompt.formats.checks
 - defaults: prompt.formats.checks_returned

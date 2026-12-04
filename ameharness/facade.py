@@ -631,7 +631,7 @@ def worktree_merge(sid, seat):
     if session["status"] != "active":
         raise BoardError("session archived", 409)
     with runner._launch_lock(hub(), sid):
-        return worktrees.merge(hub(), sid, get_seat(sid, seat), session["cwd"])
+        return worktrees.merge(hub(), sid, get_seat(sid, seat), session["cwd"], holder=_called_turn(sid).get("id"))
 
 
 def _seat_view(seat, definitions, first_call=None):

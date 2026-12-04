@@ -128,6 +128,9 @@ def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
     p = sub.add_parser('release', parents=[common])
     p.add_argument('--seat', required=True)
     p.add_argument('--reason', default='manual')
+    p = sub.add_parser('merge', parents=[common],
+                       help="bring what a worktree seat did into the main workspace, as uncommitted changes")
+    p.add_argument('--seat', required=True)
     p = sub.add_parser('step', parents=[common])
     p.add_argument('--label', default='')
     p = sub.add_parser('restore', parents=[common])
@@ -293,6 +296,8 @@ def _execute_cli(a, emit=out, sid=None, cwd=None):
         emit({'ok': True, **stop(sid, a.seat, a.turn)})
     elif a.cmd == 'release':
         emit({'ok': True, 'seat': release(sid, a.seat, a.reason)})
+    elif a.cmd == 'merge':
+        emit({'ok': True, **facade.worktree_merge(sid, a.seat)})
     elif a.cmd == 'step':
         emit({'ok': True, 'step': manual_step(sid, a.label)})
     elif a.cmd == 'restore':

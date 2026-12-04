@@ -131,17 +131,29 @@ def status(root, seat, *, cwd=None):
     return view
 
 
-def merge(root, sid, seat, cwd):
+def _holds(root, sid, turn_id, repo):
+    """Whether this turn holds the workspace the repository is in."""
+    with store._read_snapshot(root) as db:
+        keys = [row[0] for row in db.execute("SELECT ws_key FROM workspace_locks WHERE session_id=? AND turn_id=?",
+                                             (sid, turn_id))]
+    here = workspace.ws_key(repo)
+    return any(key == here or workspace._under_key(here, key) for key in keys)
+
+
+def merge(root, sid, seat, cwd, *, holder=None):
+    """Bring what a seat did in its own worktree into the main repository, as changes to the working tree.
+    holder: the turn that asks, when a seat asks from its own turn. A turn that already holds the main repository
+    (the one that will commit the result) merges under its own hold; anyone else takes the repository for the merge."""
     path = seat.get("worktree_dir")
     if seat.get("running_turn"):
         raise BoardError("seat is busy", 409)
     if not path or not seat.get("worktree_base") or not config.native_path(path).is_dir():
         raise BoardError("worktree unavailable", 409)
     repo = _attached_repo(seat, cwd)
-    lock_id = f"merge-{uuid4().hex}"
+    lock_id = None if holder and _holds(root, sid, holder, repo) else f"merge-{uuid4().hex}"
     try:
-        lock = workspace.acquire_workspace_lock(root, sid, lock_id, seat["id"], repo, [path])
-        if not lock["acquired"]:
+        lock = workspace.acquire_workspace_lock(root, sid, lock_id, seat["id"], repo, [path]) if lock_id else None
+        if lock and not lock["acquired"]:
             raise BoardError("main repo is busy", 409, waiting_on=lock["waiting_on"])
         tree = _tree(root, path)
         base = seat.get("last_merged_tree") or seat["worktree_base"]
@@ -159,7 +171,8 @@ def merge(root, sid, seat, cwd):
         workspace.probe(root, sid, cause="external", label="merge worktree")
         return {"merged": True, "files_changed": files, "diff_stat": stats}
     finally:
-        workspace.release_workspace_lock(root, sid, lock_id)
+        if lock_id:
+            workspace.release_workspace_lock(root, sid, lock_id)
 
 
 def remove(root, sid, seat, *, cwd, force=False):
