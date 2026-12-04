@@ -25,6 +25,7 @@ _FORMATS = {
     "checks_returned": "; handed back to the seat to fix, nothing for you to do yet",
     "check_row": "\n    {mark} {command} (exit {exit_code}, {seconds}s){touched}{tail}",
     "check_touched": " [this turn changed {files}]", "check_tail": "\n{tail}",
+    "check_timed_out": " [cut off at the {limit}s limit: no verdict, the work was not sent back for it]",
 }
 _FRESH = ("convention", "mounts", "access_note", "pins", "handoff", "seats", "discussion", "meta_brief",
           "open_items", "pending", "receipt")
@@ -154,9 +155,10 @@ def _board_checked(data, formats):
                           missing=_fmt(formats, "proof_missing", items="; ".join(
                               f"{row.get('at')} ({row.get('why')})" for row in missing)) if missing else ""))
     if checks := data.get("checks"):
-        rows = "".join(_fmt(formats, "check_row", mark="✓" if row["passed"] else "✗", command=row["command"],
-                            exit_code=row["exit_code"], seconds=row["seconds"],
-                            touched=_fmt(formats, "check_touched", files=", ".join(row["touched"])) if row.get("touched") else "",
+        rows = "".join(_fmt(formats, "check_row", mark="✓" if row["passed"] else "?" if row.get("timed_out") else "✗",
+                            command=row["command"], exit_code=row["exit_code"], seconds=row["seconds"],
+                            touched=(_fmt(formats, "check_touched", files=", ".join(row["touched"])) if row.get("touched") else "")
+                            + (_fmt(formats, "check_timed_out", limit=row.get("limit_sec")) if row.get("timed_out") else ""),
                             tail="" if row["passed"] else _fmt(formats, "check_tail", tail=row.get("tail") or ""))
                        for row in checks)
         lines.append(_fmt(formats, "checks", passed=sum(row["passed"] for row in checks), total=len(checks), rows=rows,

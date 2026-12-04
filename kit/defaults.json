@@ -24,7 +24,7 @@
     "list": 20
   },
   "checks": {
-    "_doc": "Lines `[check] command` become project acceptance criteria. On hand-back the board runs the commands in the seat's workspace and records gate evidence. The project's retry budget limits automatic returns. marker: the line marker. timeout_sec: one command's limit. tail_chars: how much of a command's last output is shown. words.returned = what the board says to the seat when it hands the work back ({failed} = the failing checks, each rendered with words.failed_row).",
+    "_doc": "Lines `[check] command` become project acceptance criteria. On hand-back the board runs the commands in the seat's workspace and records gate evidence. The project's retry budget limits automatic returns. marker: the line marker. timeout_sec: one command's limit; a command cut off there gives no verdict, so the work is not sent back for it (signal checks_timed_out) and whoever reads the hand-back is told the limit. tail_chars: how much of a command's last output is shown. words.returned = what the board says to the seat when it hands the work back ({failed} = the failing checks, each rendered with words.failed_row).",
     "marker": "check",
     "timeout_sec": 900,
     "tail_chars": 2000,
@@ -77,6 +77,7 @@
       "checks_returned": "；没过的已由黑板退回给它接着修，暂时不用你管",
       "check_row": "\n    {mark} {command}（退出码 {exit_code}，{seconds} 秒）{touched}{tail}",
       "check_touched": " 〔它这一轮改过这条检查用到的 {files}〕",
+      "check_timed_out": " 〔跑到 {limit} 秒的上限被掐掉了：没有结论，黑板没有为这条退回。把这条检查拆小再验〕",
       "check_tail": "\n{tail}",
       "note": " — {note}",
       "image": " ({image})",

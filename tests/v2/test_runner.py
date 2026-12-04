@@ -919,6 +919,20 @@ def test_board_environment_with_no_mcp_tools(board, monkeypatch):
     assert mcp_bridge.verify_turn_token(hub, env["HARNESS_MCP_TURN_TOKEN"])["turn_id"] == turn["id"]
 
 
+def test_a_check_cut_off_at_its_time_limit_gives_no_verdict_and_does_not_send_the_work_back(board, monkeypatch):
+    hub, _, sid = board
+    (hub / "defaults.json").write_text(json.dumps({"checks": {"timeout_sec": 1}}), encoding="utf-8")
+    started = []
+    monkeypatch.setattr(runner, "spawn_runner", lambda root, session, turn: started.append(turn))
+    slow = f'"{sys.executable}" -c "import time; time.sleep(30)"'
+    turn = _finish(board, _admit(board, text=f"Build it.\n[check] {slow}\n" + _directive(reply="built")))
+    reply = _reply(board, turn)
+    assert [(row["passed"], row.get("timed_out"), row.get("limit_sec")) for row in reply["data"]["checks"]] == [(False, True, 1)]
+    assert "checks_returned" not in reply["data"] and "checks_timed_out" in turn["signals"]
+    assert _db_rows(board, "SELECT id FROM turns WHERE retry_of=?", turn["id"]) == []
+    assert "1s limit" in prompt.render_entry(reply)
+
+
 def test_marking_an_entry_as_what_it_already_is_changes_nothing_and_is_no_error(board):
     hub, _, sid = board
     ask = store.append_entry(hub, sid, kind="ask", from_seat="lead", to=[store.HUMAN], text="which one?")

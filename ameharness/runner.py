@@ -1123,7 +1123,7 @@ def _run_checks(root, sid, turn, result, stopped):
         runs.append({**run, "criterion_id": criterion["id"], "command": command})
         rows.append({"command": command, "passed": run["passed"], "exit_code": run["exit_code"],
                      "seconds": run["seconds"], "tail": run["output"].strip()[-cfg["tail_chars"]:],
-                     **({"timed_out": True} if run["timed_out"] else {})})
+                     **({"timed_out": True, "limit_sec": cfg["timeout_sec"]} if run["timed_out"] else {})})
         _live(root, sid, turn, "check", command, {"state": "passed" if run["passed"] else "failed"})
     if runs:
         result["checks"] = rows
@@ -1217,7 +1217,11 @@ def _freeze(root, sid, tid, outcome, roots):
     auto = session.get("auto_cfg") or {}
     nudge = None
     check_nudge = None
-    failed_checks = [row for row in data.get("checks") or [] if not row["passed"]]
+    # A check the board cut off at its time limit gave no verdict: nothing says the work is wrong, so it is not a
+    # reason to send the work back. Whoever wrote the check hears of it and can make the check smaller.
+    failed_checks = [row for row in data.get("checks") or [] if not row["passed"] and not row.get("timed_out")]
+    if status == "done" and any(row.get("timed_out") for row in data.get("checks") or []):
+        signals.append("checks_timed_out")
     if status == "failed" and "denied" in signals and not turn["retry_of"]:
         nudge = (adapters.load_adapters(root).get(turn["harness"]) or {}).get("denied_retry")
     elif status == "failed" and HUB_RETRY in signals and not turn["retry_of"]:
