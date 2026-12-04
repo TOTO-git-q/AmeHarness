@@ -16,7 +16,7 @@ import time
 from uuid import uuid4
 
 from . import adapters, config, store, workspace
-from .contracts import BoardError, HUB_RETRY, HUMAN, INFLIGHT, INFLIGHT_SQL, now_iso
+from .contracts import BoardError, HUB_RETRY, HUMAN, INFLIGHT, INFLIGHT_SQL, STEP_OUTSIDE, now_iso
 
 
 _SYSTEM = "harness-engine"
@@ -119,12 +119,14 @@ def _criterion(value):
 
 
 def get_project(hub_dir, project_id, *, session_id=None, conn=None):
+    if conn is None:
+        _probe_project(hub_dir, project_id, session_id)
     with store._read_snapshot(hub_dir, conn) as db:
         project = _project(db, project_id, session_id)
         gates = _project_gates(db, project)
         final = _final_turn(db, project)
-    captures = {}
-    views = [_gate_view(hub_dir, gate, project, final, captures) for gate in gates]
+        fingerprints = {}
+        views = [_gate_view(db, gate, fingerprints) for gate in gates]
     latest = {gate["criterion_id"]: gate for gate in views if gate["attempt_id"] == (final or {}).get("attempt_id")}
     project["gate_evidence"] = views
     project["stale"] = any(gate["stale"] for gate in latest.values())
@@ -204,15 +206,14 @@ def record_checkpoint(hub_dir, project_id, checkpoint, *, stage=None, owner_seat
                    "acceptance": project["acceptance"], "stage": project["stage"] if stage is None else stage,
                    "owner_seat": project["owner_seat"] if owner_seat is None else owner_seat}
         gates = store._select_all(db, "SELECT id, criterion_id, attempt_id, command, cwd, exit_code, passed, "
-                                  "content_sha256, verified_execution, checkpoint_version, stale, git_commit FROM gate_evidence "
+                                  "content_sha256, verified_execution, checkpoint_version, stale FROM gate_evidence "
                                   "WHERE project_id=? ORDER BY created_at, rowid", project_id)
         content["gate_evidence"] = gates
         last = content.get("last_turn")
         attempt = last.get("attempt_id") if isinstance(last, dict) else None
         latest = {gate["criterion_id"]: gate for gate in gates if gate["attempt_id"] == attempt}
         content["gate_summary"] = [
-            {"criterion_id": gate["criterion_id"], "passed": bool(gate["passed"]),
-             "verified_execution": True, "head_commit": gate["git_commit"]}
+            {"criterion_id": gate["criterion_id"], "passed": bool(gate["passed"]), "verified_execution": True}
             for gate in latest.values() if gate["verified_execution"]
         ]
         if content == previous:
@@ -225,130 +226,72 @@ def record_checkpoint(hub_dir, project_id, checkpoint, *, stage=None, owner_seat
         return _project(db, project_id)
 
 
-def _git(cwd, *args):
-    return subprocess.run(["git", "-C", str(cwd), *args], stdin=subprocess.DEVNULL, capture_output=True,
-                          timeout=15, check=False)
-
-
-def _gate_git(cwd):
-    try:
-        root = _git(cwd, "rev-parse", "--show-toplevel")
-    except FileNotFoundError:
-        if any(os.path.lexists(parent / ".git") for parent in (cwd, *cwd.parents)):
-            raise BoardError("git is required to fingerprint this workspace", 409) from None
-        return cwd, None, b""
-    if root.returncode:
-        if b"not a git repository" in root.stderr:
-            return cwd, None, b""
-        raise BoardError("could not identify the gate repository", 409)
-    root = Path(os.fsdecode(root.stdout.rstrip(b"\r\n"))).resolve()
-    head = _git(root, "rev-parse", "--verify", "HEAD")
-    index = _git(root, "ls-files", "--stage", "-z")
-    if index.returncode or head.returncode and _git(root, "symbolic-ref", "-q", "HEAD").returncode:
-        raise BoardError("could not fingerprint the gate repository", 409)
-    return root, head.stdout.decode("ascii").strip() or None, index.stdout
-
-
-def _gate_paths(root, ignore, hub_dir):
-    """Watch lexical paths so changing an alias is observable even when both targets exist."""
-    def unreadable(error):
-        raise BoardError("gate input directory could not be read", 409, path=error.filename) from error
-
-    hub_key = workspace.ws_key(hub_dir)
-    for current, directories, filenames in os.walk(config.native_path(root), onerror=unreadable):
-        for name in directories[:]:
-            path = Path(workspace._ordinary_path(os.path.join(current, name)))
-            if workspace._ignored(name, True, ignore) or workspace.ws_key(path) == hub_key:
-                directories.remove(name)
-            elif path.is_symlink() or path.is_junction():
-                directories.remove(name)
-                yield path
-        for name in filenames:
-            if not workspace._ignored(name, False, ignore):
-                yield Path(workspace._ordinary_path(os.path.join(current, name)))
-
-
-def capture_gate_inputs(hub_dir, cwd, *, inputs=(), ignore=None):
-    """Fingerprint the repository/workspace and any explicit extra inputs before running a gate."""
-    cwd = Path(cwd).resolve()
-    if not cwd.is_dir():
+def _gate_cwd(cwd):
+    path = Path(cwd).resolve()
+    if not config.native_path(path).is_dir():
         raise BoardError("gate workspace is unavailable", 409)
-    root, commit, index = _gate_git(cwd)
-    hub_dir = config.hub(hub_dir)
-    if ignore is None:
-        defaults = config.load_defaults(hub_dir)
-        ignore = sorted(set(defaults.get("probe", {}).get("ignore", []) + defaults.get("rail", {}).get("ignore", [])))
-    if isinstance(inputs, (str, os.PathLike)):
-        inputs = [inputs]
-    explicit = sorted({str(Path(cwd, path).absolute()) for path in inputs})
-    paths = set(_gate_paths(root, [".git", *ignore], hub_dir))
-    for path in map(Path, explicit):
-        paths.add(path)
-        if path.is_dir():
-            paths.update(_gate_paths(path.resolve(), [".git"], hub_dir))
-    for entry in index.split(b"\0"):
-        if entry:
-            paths.add(root / os.fsdecode(entry.split(b"\t", 1)[1]))
-    manifest = {}
-    for path in sorted(paths):
-        native = config.native_path(path)
-        if native.is_symlink() or native.is_junction():
-            target = os.readlink(native)
-            manifest[str(path)] = {"link": target}
-            if native.is_dir():
-                continue
-        elif native.is_dir():
-            continue
-        if not native.exists():
-            manifest.setdefault(str(path), None)
-            continue
-        snapshot = workspace._file_snapshot(path)
-        if snapshot is None:
-            raise BoardError("gate input changed during capture or could not be read", 409, path=str(path))
-        manifest[str(path)] = {**(manifest.get(str(path)) or {}), "sha256": snapshot[1],
-                               "mode": snapshot[0].st_mode & 0o777}
-    if _gate_git(cwd) != (root, commit, index):
-        raise BoardError("git state changed during gate capture", 409)
-    snapshot = {"cwd": str(cwd), "root": str(root), "git_commit": commit, "inputs": explicit,
-                "ignore": list(ignore), "index_sha256": hashlib.sha256(index).hexdigest(), "files": manifest}
-    return {"input_manifest": snapshot, "content_sha256": _digest(snapshot)}
+    return str(path)
+
+
+def _probe_gate_workspace(hub_dir, sid, watch):
+    result = workspace.probe(hub_dir, sid, cause=STEP_OUTSIDE, watch=watch)
+    if result and result.get("stale"):
+        raise BoardError("workspace manifest changed during probe", 409)
+
+
+def _probe_project(hub_dir, pid, sid):
+    with store._read_snapshot(hub_dir) as db:
+        sid = _project(db, pid, sid)["session_id"]
+        paths = [row[0] for row in db.execute(
+            "SELECT DISTINCT cwd FROM gate_evidence WHERE session_id=? AND project_id=? AND cwd IS NOT NULL", (sid, pid))]
+    _probe_gate_workspace(hub_dir, sid, paths)
+
+
+def _gate_fingerprint(db, sid, cwd, fingerprints):
+    if cwd not in fingerprints:
+        base = workspace._lexical_key(cwd)
+        files = db.execute("SELECT step_n,path FROM step_files WHERE session_id=? AND provenance IS NOT 'private_out' "
+                           "ORDER BY step_n DESC", (sid,))
+        # The probe already records canonical paths. Reading steps needs no filesystem walk.
+        step = next((n for n, path in files if workspace._under_key(workspace._lexical_key(path), base)), -1)
+        manifest = {"cwd": cwd, "step": step}
+        fingerprints[cwd] = manifest, _digest(manifest)
+    return fingerprints[cwd]
 
 
 def record_gate_evidence(hub_dir, project_id, criterion_id, command, exit_code, cwd, *,
-                         evidence_id=None, attempt_id=None, inputs=(), output_tail="", passed=None,
-                         input_manifest=None, content_sha256=None, git_commit=None, session_id=None):
-    """Insert immutable evidence. Supply the pre-command capture to detect edits during the gate."""
+                         evidence_id=None, attempt_id=None, output_tail="", passed=None,
+                         input_manifest=None, content_sha256=None, session_id=None):
+    """Insert immutable evidence against the board's current workspace step."""
     if (type(exit_code) is not int or not isinstance(command, str) or not command.strip()
             or not isinstance(criterion_id, str) or not criterion_id.strip()):
         raise BoardError("gate evidence requires a command and integer exit code")
     if passed is not None and type(passed) is not bool:
         raise BoardError("gate passed must be a boolean")
-    if input_manifest is not None:
-        if not isinstance(input_manifest, dict) or not {"inputs", "ignore"} <= input_manifest.keys():
-            raise BoardError("invalid gate input manifest")
-        inputs = input_manifest["inputs"]
-    current = capture_gate_inputs(hub_dir, cwd, inputs=inputs,
-                                  ignore=input_manifest["ignore"] if input_manifest is not None else None)
-    manifest, digest = current["input_manifest"], current["content_sha256"]
-    if (input_manifest is not None and input_manifest != manifest
-            or content_sha256 is not None and content_sha256 != digest
-            or git_commit is not None and git_commit != manifest["git_commit"]):
-        raise BoardError("gate inputs changed since verification", 409)
+    cwd = _gate_cwd(cwd)
+    with store._read_snapshot(hub_dir) as db:
+        sid = _project(db, project_id, session_id)["session_id"]
+    _probe_gate_workspace(hub_dir, sid, [cwd])
     with store.write_transaction(hub_dir) as db:
-        project = _project(db, project_id, session_id)
-        return _save_gate(db, project, criterion_id, command, current, exit_code, output_tail,
+        project = _project(db, project_id, sid)
+        fingerprint = _gate_fingerprint(db, sid, cwd, {})
+        manifest, digest = fingerprint
+        if (input_manifest is not None and input_manifest != manifest
+                or content_sha256 is not None and content_sha256 != digest):
+            raise BoardError("gate inputs changed since verification", 409)
+        return _save_gate(db, project, criterion_id, command, fingerprint, exit_code, output_tail,
                           evidence_id=evidence_id, attempt_id=attempt_id, passed=exit_code == 0 and passed is not False)
 
 
-def _save_gate(db, project, criterion_id, command, capture, exit_code, output_tail, *, evidence_id=None,
-               attempt_id=None, passed=False, verified=False, stale=False, turn_id=None):
+def _save_gate(db, project, criterion_id, command, fingerprint, exit_code, output_tail, *, evidence_id=None,
+               attempt_id=None, passed=False, verified=False, turn_id=None):
     evidence_id = evidence_id or f"gate-{uuid4().hex}"
-    manifest = capture["input_manifest"]
+    manifest, digest = fingerprint
     row = {"id": evidence_id, "project_id": project["id"], "session_id": project["session_id"],
            "attempt_id": attempt_id, "criterion_id": criterion_id, "command": command, "exit_code": exit_code,
-           "cwd": manifest["cwd"], "git_commit": manifest["git_commit"], "input_manifest_json": store.dumps(manifest),
-           "content_sha256": capture["content_sha256"], "passed": int(passed), "verified_execution": int(verified),
-           "checkpoint_version": project["checkpoint_version"] if verified else None, "stale": int(stale),
+           "cwd": manifest["cwd"], "input_manifest_json": store.dumps(manifest), "content_sha256": digest,
+           "passed": int(passed), "verified_execution": int(verified),
+           "checkpoint_version": project["checkpoint_version"] if verified else None, "stale": 0,
            "turn_id": turn_id, "output_tail": str(output_tail)[-_HOOK_OUTPUT_LIMIT:]}
     prior = db.execute("SELECT * FROM gate_evidence WHERE id=?", (evidence_id,)).fetchone()
     if prior is None:
@@ -359,8 +302,8 @@ def _save_gate(db, project, criterion_id, command, capture, exit_code, output_ta
     return {**saved, "verified_execution": bool(saved["verified_execution"])}
 
 
-def run_project_gate(root, sid, pid, *, criterion_id, command, cwd, input_paths=None, timeout_sec=300, conn=None) -> dict:
-    """Execute a gate against a specific project checkpoint and fingerprinted workspace."""
+def run_project_gate(root, sid, pid, *, criterion_id, command, cwd, timeout_sec=300) -> dict:
+    """Execute a gate and bind its result to the workspace step after the command."""
     shell = isinstance(command, str)
     if shell and command.strip() and "\0" not in command:
         command_text = command
@@ -373,7 +316,7 @@ def run_project_gate(root, sid, pid, *, criterion_id, command, cwd, input_paths=
         raise BoardError("gate timeout must be positive and finite")
     if not isinstance(criterion_id, str) or not criterion_id.strip():
         raise BoardError("gate criterion ID is required")
-    with store._read_snapshot(root, conn) as db:
+    with store._read_snapshot(root) as db:
         project = _project(db, pid, sid)
         if project["status"] != "active" or project["paused"] or _session(db, sid)["status"] != "active":
             raise BoardError("gate requires an active, unpaused project", 409)
@@ -382,50 +325,41 @@ def run_project_gate(root, sid, pid, *, criterion_id, command, cwd, input_paths=
         final = _final_turn(db, project) or {}
         if final.get("status") in INFLIGHT:
             raise BoardError("wait for the project turn to finish before running a gate", 409)
-    capture = capture_gate_inputs(root, cwd, inputs=input_paths or ())
-    manifest = capture["input_manifest"]
-    result = _run_local_command(command, manifest["cwd"], timeout_sec, shell=shell, tail=True)
-    stale = not _gate_inputs_current(root, {**capture, "cwd": manifest["cwd"], "git_commit": manifest["git_commit"]}, {})
-    exit_code = result["exit_code"]
-    with store.write_transaction(root, conn=conn) as db:
+    cwd = _gate_cwd(cwd)
+    run = _run_gate(command, cwd, timeout_sec)
+    _probe_gate_workspace(root, sid, [cwd])
+    with store.write_transaction(root) as db:
         _project(db, pid, sid)
-        row = _save_gate(db, project, criterion_id, command_text, capture, exit_code,
-                         result.get("error") or result["output"], attempt_id=final.get("attempt_id"),
-                         passed=result["ok"] and not stale, verified=exit_code is not None,
-                         stale=stale, turn_id=final.get("id"))
-    return {**row, "stale": stale, "passed": bool(row["passed"]), "timed_out": result["timed_out"]}
+        row = _save_verified_gate(db, project, final, criterion_id, command_text, run, {})
+    return {**row, "stale": False, "passed": run["passed"], "timed_out": run["timed_out"]}
 
 
-def _gate_inputs_current(hub_dir, evidence, captures):
-    if evidence.get("stale"):
+def _run_gate(command, cwd, timeout_sec, *, env=None):
+    began = time.monotonic()
+    result = _run_local_command(command, cwd, timeout_sec, env=env, shell=isinstance(command, str), tail=True)
+    return {"cwd": cwd, "passed": result["ok"], "exit_code": result["exit_code"],
+            "output": result.get("error") or result["output"], "timed_out": result["timed_out"],
+            "seconds": round(time.monotonic() - began, 1)}
+
+
+def _save_verified_gate(db, project, turn, criterion_id, command, run, fingerprints):
+    fingerprint = _gate_fingerprint(db, project["session_id"], run["cwd"], fingerprints)
+    return _save_gate(db, project, criterion_id, command, fingerprint, run["exit_code"], run["output"],
+                      attempt_id=turn.get("attempt_id"), passed=run["passed"], verified=run["exit_code"] is not None,
+                      turn_id=turn.get("id"))
+
+
+def _gate_inputs_current(db, evidence, fingerprints):
+    if evidence["stale"] or not evidence["input_manifest"] or not evidence["cwd"]:
         return False
-    try:
-        manifest = evidence["input_manifest"]
-        if (_digest(manifest) != evidence["content_sha256"] or manifest["cwd"] != evidence["cwd"]
-                or manifest["git_commit"] != evidence["git_commit"]):
-            return False
-        key = (evidence["cwd"], tuple(manifest["inputs"]), tuple(manifest["ignore"]))
-        if key not in captures:
-            captures[key] = capture_gate_inputs(hub_dir, key[0], inputs=key[1], ignore=key[2])
-        return captures[key]["content_sha256"] == evidence["content_sha256"]
-    except (OSError, BoardError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        return False
+    return _gate_fingerprint(db, evidence["session_id"], evidence["cwd"], fingerprints) == (
+        evidence["input_manifest"], evidence["content_sha256"])
 
 
-def _gate_valid(hub_dir, evidence, captures):
-    return bool(evidence and evidence["passed"] and evidence["exit_code"] == 0
-                and _gate_inputs_current(hub_dir, evidence, captures))
-
-
-def _gate_version_current(gate, project, final):
-    return (gate["checkpoint_version"] == project["checkpoint_version"]
-            and gate["turn_id"] == (final or {}).get("id"))
-
-
-def _gate_view(hub_dir, gate, project, final, captures):
-    stale = (not _gate_inputs_current(hub_dir, gate, captures)
-             or bool(gate["verified_execution"]) and not _gate_version_current(gate, project, final))
-    return {**gate, "stale": stale, "verified_execution": bool(gate["verified_execution"])}
+def _gate_view(db, gate, fingerprints):
+    # A check stays true until a file under its folder changes; later turns and notes do not age it.
+    return {**gate, "stale": not _gate_inputs_current(db, gate, fingerprints),
+            "verified_execution": bool(gate["verified_execution"])}
 
 
 def _project_gates(db, project):
@@ -434,20 +368,19 @@ def _project_gates(db, project):
 
 
 def _final_turn(db, project):
-    return store._select_one(db, """
-        SELECT t.* FROM turns t LEFT JOIN settle_effects effect
-        ON effect.session_id=t.session_id AND effect.turn_id=t.id AND effect.effect_key='engine:finished'
-        WHERE t.session_id=? AND t.project_id=? AND COALESCE(json_extract(effect.result_json, '$.checkpoint_unchanged'), 0)=0
-        ORDER BY t.turn_num DESC LIMIT 1
-        """, project["session_id"], project["id"])
+    return store._select_one(db, "SELECT * FROM turns WHERE session_id=? AND project_id=? "
+                                 "ORDER BY turn_num DESC LIMIT 1", project["session_id"], project["id"])
 
 
 def is_gate_valid(hub_dir, evidence_id, *, project_id=None, session_id=None):
     with store._read_snapshot(hub_dir) as db:
         evidence = store._select_one(db, "SELECT * FROM gate_evidence WHERE id=?", evidence_id)
-    return bool(evidence and (project_id is None or evidence["project_id"] == project_id)
-                and (session_id is None or evidence["session_id"] == session_id)
-                and _gate_valid(hub_dir, evidence, {}))
+    if (not evidence or project_id is not None and evidence["project_id"] != project_id
+            or session_id is not None and evidence["session_id"] != session_id):
+        return False
+    _probe_gate_workspace(hub_dir, evidence["session_id"], [evidence["cwd"]] if evidence["cwd"] else [])
+    with store._read_snapshot(hub_dir) as db:
+        return bool(evidence["passed"] and evidence["exit_code"] == 0 and _gate_inputs_current(db, evidence, {}))
 
 
 def _receipt_status(turn, entry=None):
@@ -461,7 +394,7 @@ def _receipt_status(turn, entry=None):
             return receipt["status"]
     if turn["status"] in {"blocked", "invalid_receipt", "failed"}:
         return turn["status"]
-    return None
+    return turn.get("delivery_status")
 
 
 def _turn_result(turn, entry=None):
@@ -474,6 +407,8 @@ def _turn_result(turn, entry=None):
 
 def can_close_project(hub_dir, project_id, *, session_id=None, attempt_id=None, conn=None, details=False):
     """Check the current final receipt and the latest verified evidence for every criterion."""
+    if conn is None:
+        _probe_project(hub_dir, project_id, session_id)
     with store._read_snapshot(hub_dir, conn) as db:
         project = _project(db, project_id, session_id)
         sid = project["session_id"]
@@ -508,32 +443,30 @@ def can_close_project(hub_dir, project_id, *, session_id=None, attempt_id=None, 
                                    {"blocked", "invalid_receipt", "failed"} else "incomplete_receipt")
         seat = _seat(db, sid, project["owner_seat"])
         fallback_cwd = (seat or {}).get("worktree_dir") or (seat or {}).get("cwd") or session["cwd"]
-    criteria = [_criterion(item) for item in project["acceptance"] or ()]
-    if not criteria and not final:
-        reasons.append("missing_final_turn")
-    captures = {}
-    for criterion in criteria:
-        gate = next((row for row in reversed(evidence) if row["criterion_id"] == criterion["id"]
-                     and (final is None and attempt_id is None or row["attempt_id"] == attempt_id)), None)
-        base = final["cwd"] if final and final["cwd"] else fallback_cwd
-        expected_cwd = Path(base, criterion.get("cwd") or ".").resolve()
-        if gate is None:
-            reason = "missing_gate"
-        elif (criterion.get("command", gate["command"]) != gate["command"]
-              or workspace.ws_key(expected_cwd) != workspace.ws_key(gate["cwd"])):
-            reason = "gate_mismatch"
-        elif not _gate_inputs_current(hub_dir, gate, captures):
-            reason = "stale_inputs"
-        elif not gate["verified_execution"]:
-            reason = "unverified_gate"
-        elif not _gate_version_current(gate, project, final):
-            reason = "stale_checkpoint"
-        elif not gate["passed"] or gate["exit_code"] != 0:
-            reason = "failed_gate"
-        else:
-            continue
-        reasons.append(reason)
-        gates.append({"criterion_id": criterion["id"], "evidence_id": gate["id"] if gate else None, "reason": reason})
+        criteria = [_criterion(item) for item in project["acceptance"] or ()]
+        if not criteria and not final:
+            reasons.append("missing_final_turn")
+        fingerprints = {}
+        for criterion in criteria:
+            gate = next((row for row in reversed(evidence) if row["criterion_id"] == criterion["id"]
+                         and (final is None and attempt_id is None or row["attempt_id"] == attempt_id)), None)
+            base = final["cwd"] if final and final["cwd"] else fallback_cwd
+            expected_cwd = Path(base, criterion.get("cwd") or ".").resolve()
+            if gate is None:
+                reason = "missing_gate"
+            elif (criterion.get("command", gate["command"]) != gate["command"]
+                  or workspace.ws_key(expected_cwd) != workspace.ws_key(gate["cwd"])):
+                reason = "gate_mismatch"
+            elif not _gate_inputs_current(db, gate, fingerprints):
+                reason = "stale_inputs"
+            elif not gate["verified_execution"]:
+                reason = "unverified_gate"
+            elif not gate["passed"] or gate["exit_code"] != 0:
+                reason = "failed_gate"
+            else:
+                continue
+            reasons.append(reason)
+            gates.append({"criterion_id": criterion["id"], "evidence_id": gate["id"] if gate else None, "reason": reason})
     reasons = list(dict.fromkeys(reasons))
     return {"can_close": not reasons, "blocking_reasons": reasons, "gates": gates} if details else not reasons
 
@@ -542,6 +475,8 @@ def close_project(root, sid, pid, *, force=False, conn=None) -> dict:
     """Transition to completed only when the project closure checks pass or are overridden."""
     if type(force) is not bool:
         raise BoardError("force must be a boolean")
+    if conn is None:
+        _probe_project(root, pid, sid)
     with store.write_transaction(root, conn=conn) as db:
         project = _project(db, pid, sid)
         if project["status"] == "completed":
@@ -1703,22 +1638,15 @@ def on_turn_finished(hub_dir, session_id, turn_id, *, output=None, now=None, con
                 last = previous.get("last_turn") or {}
                 checkpoint = {"failed_attempts": failures}
                 if result["turn_num"] >= last.get("turn_num", 0):
-                    capsule = workspace.git_state_capsule(result["cwd"])
-                    steps = turn["steps"] or {}
-                    adapter = adapters.load_adapters(hub_dir).get(turn["harness"], {})
-                    if (not failed and result["receipt_status"] in {"done", None}
-                            and last.get("receipt_status") == "done" and last.get("exit_code") == 0
-                            and last.get("status") in _SUCCESS
-                            and result["attempt_id"] == last.get("attempt_id") and result["cwd"] == last.get("cwd")
-                            and capsule == previous.get("git_capsule") and not steps
-                            and seat and not adapters.needs_ws_lock(adapter, seat)):
-                        # Keep the gate bound to the work turn and recheck its input fingerprint at closure.
-                        effect["checkpoint_unchanged"] = True
-                    else:
-                        checkpoint.update(last_turn=result, workspace=result["cwd"], git_capsule=capsule)
-                effect["checkpoint_version"] = record_checkpoint(
-                    hub_dir, project["id"], checkpoint,
-                    session_id=session_id, conn=db)["checkpoint_version"]
+                    checkpoint.update(last_turn=result, workspace=result["cwd"],
+                                      git_capsule=workspace.git_state_capsule(result["cwd"]))
+                current = record_checkpoint(hub_dir, project["id"], checkpoint, session_id=session_id, conn=db)
+                effect["checkpoint_version"] = current["checkpoint_version"]
+                if batch := (turn["frozen_outcome"] or {}).get("gate_run"):
+                    fingerprints = {}
+                    for run in batch["runs"]:
+                        _save_verified_gate(db, current, turn, run["criterion_id"], run["command"], run, fingerprints)
+                    record_checkpoint(hub_dir, project["id"], {}, session_id=session_id, conn=db)
             db.execute("INSERT INTO settle_effects (session_id, turn_id, effect_key, step_name, status, result_json, created_at) "
                        "VALUES (?, ?, ?, 'engine', 'done', ?, ?)", (*keys, store.dumps(effect), now_iso()))
     fired = [] if meta else fire_due_continuations(hub_dir, session_id, now, conn=conn)

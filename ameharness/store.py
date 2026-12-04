@@ -3,18 +3,21 @@
 from collections import defaultdict
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import logging
 import os
 from pathlib import Path
 import random
+import re
 import sqlite3
 import time
 from uuid import uuid4
 
 from . import config
 from .contracts import (BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, PROPOSE_OPS, STEP_INVENTORY, TRANSITIONS,
-                        coalescible_prefix, now_iso)
+                        can_coalesce, coalescible_prefix, now_iso)
+from .markers import MarkerScanner
 from .rail import declared_by_turn, rail_filter
 
 DB_NAME = "harness.db"
@@ -577,6 +580,10 @@ UPDATE seats SET lease_json = json_set(lease_json, '$.cost_total', (
          WHERE t.session_id = seats.session_id AND t.seat_id = seats.id
            AND json_extract(t.lease_after_json, '$.born') = json_extract(seats.lease_json, '$.born')
            AND json_extract(t.usage_json, '$.cost_total_usd') IS NOT NULL);
+"""), (7, """
+-- An alarm may wait for something to happen instead of only for a time: the command that tells, where it runs,
+-- and what the last look found.
+ALTER TABLE wakes ADD COLUMN when_json TEXT;
 """))
 
 
@@ -858,7 +865,8 @@ def create_session(hub_dir, title, cwd, *, session_id=None, lead_seat="lead", le
                 "probe_cfg": config.merge_defaults(defaults.get("probe", {}), probe_cfg or {}),
                 "prompt_cfg": config.merge_defaults(defaults.get("prompt", {}), prompt_cfg or {}),
                 "auto_cfg": config.merge_defaults(defaults.get("auto", {}), auto_cfg or {}),
-                "markers": config.merge_defaults(defaults.get("markers", {}), markers or {}),
+                # only what this session changes: the kit's markers are read when they are used (markers.session_markers)
+                "markers": markers or None,
                 "targets": defaults.get("targets", {})}
     with write_transaction(root, conn=conn) as db:
         _refuse_unimported_session(root, sid, db)
@@ -894,6 +902,11 @@ def add_seat(hub_dir, session_id, seat_id, harness, *, conn=None, **fields):
                               "created_at": now_iso(), "extra_json": dumps(extra), **values})
         _defer_projection(db, root, session_id)
         return _select_one(db, "SELECT * FROM seats WHERE session_id=? AND id=?", session_id, seat_id)
+
+
+def project_name(project_id):
+    """The name a dispatcher gave a work order; None for an id create_project made up."""
+    return None if re.fullmatch(r"p-[0-9a-f]{32}", project_id) else project_id
 
 
 def create_project(hub_dir, session_id, goal, *, project_id=None, owner_seat=None, acceptance=None,
@@ -1069,11 +1082,37 @@ def _admission_transaction(root, conn):
         raise error
 
 
+def _work_order(root, db, session, sender, text, project_id, attempt_id, parent_turn, *, followup):
+    sid = session["id"]
+    parent = _select_one(db, "SELECT project_id, attempt_id FROM turns WHERE session_id=? AND id=?",
+                         sid, parent_turn) if parent_turn else None
+    if parent:
+        if project_id is None:
+            project_id = parent["project_id"]
+        if project_id == parent["project_id"] and attempt_id is None:
+            attempt_id = parent["attempt_id"]
+    commands = []
+    if text and not followup and (marker := config.dflt("checks", "marker", hub_dir=root)):
+        commands = list(dict.fromkeys(body for name, body in MarkerScanner({marker: {}}).block(text)
+                                      if name == marker))
+    dispatcher = not followup and sender != HUMAN and (text is not None or parent_turn) and db.execute(
+        "SELECT 1 FROM seats WHERE session_id=? AND id=?", (sid, sender)).fetchone()
+    project = _select_one(db, "SELECT * FROM projects WHERE id=?", project_id) if project_id is not None else None
+    if project and project["session_id"] != sid:
+        raise BoardError("project name is taken by another session", 409)
+    if project is None and (project_id is not None or dispatcher or commands):
+        goal = next((line.strip() for line in (text or "").splitlines() if line.strip()), project_id or "")
+        goal = goal[:config.dflt("project", "goal_chars", hub_dir=root)]
+        project = create_project(root, sid, goal, project_id=project_id,
+                                 owner_seat=sender if dispatcher else session["lead_seat"], conn=db)
+    return project, attempt_id, commands
+
+
 def admit_turn(hub_dir, session_id, seat_id, *, text=None, from_seat=None, refs=None, re_seq=None,
                model=None, effort=None, fresh=False, timeout_sec=None, allow_prose=False, eta_min=None,
                project_id=None, attempt_id=None, delivery_id=None, separate=False, relay=False,
                parent_turn=None, hop=0, retry_of=None, reply_to=None, allow_approval_bypass=False,
-               effect_tier=None, conn=None, now=None) -> dict:
+               effect_tier=None, order_text=None, conn=None, now=None) -> dict:
     root = config.hub(hub_dir)
     config.path_component(session_id)
     sender = from_seat or HUMAN
@@ -1094,11 +1133,12 @@ def admit_turn(hub_dir, session_id, seat_id, *, text=None, from_seat=None, refs=
         seat = _select_one(db, "SELECT * FROM seats WHERE session_id=? AND id=?", session_id, seat_id)
         if not seat:
             raise BoardError("seat not found", 404)
-        if project_id is not None:
-            project = _select_one(db, "SELECT * FROM projects WHERE id=? AND session_id=?", project_id, session_id)
-            if not project:
-                raise BoardError("project not found", 404)
-            wake = isinstance(delivery_id, str) and delivery_id.startswith("wake:")
+        wake = isinstance(delivery_id, str) and delivery_id.startswith("wake:")
+        project, attempt_id, commands = _work_order(
+            root, db, session, sender, text if order_text is None else order_text, project_id, attempt_id, parent_turn,
+            followup=relay or bool(retry_of) or wake)
+        if project:
+            project_id = project["id"]
             reason = project_dispatch_block(db, project, session, seat, automatic=automatic or bool(retry_of) or wake,
                                             now=time.time() if now is None else now)
             if reason != project["blocked_reason"]:
@@ -1136,6 +1176,8 @@ def admit_turn(hub_dir, session_id, seat_id, *, text=None, from_seat=None, refs=
                        "project_id": project_id, "attempt_id": attempt_id, "delivery_id": delivery_id, **options}
             if effect_tier is not None:
                 payload["effect_tier"] = effect_tier
+            if order_text is not None:
+                payload["order_text"] = order_text
             _insert(db, "approvals", {"id": approval_id, "session_id": session_id, "project_id": project_id,
                                       "requester_seat": sender, "delivery_id": delivery_id, "action": "dispatch",
                                       "payload_json": dumps(payload), "status": "pending", "created_at": stamp})
@@ -1143,6 +1185,15 @@ def admit_turn(hub_dir, session_id, seat_id, *, text=None, from_seat=None, refs=
             result = {"ok": True, "approval_pending": True, "approval": approval}
             _record_delivery(db, session_id, delivery_id, project_id, attempt_id, "approval_pending", result)
             return result
+
+        if commands:
+            acceptance = project["acceptance"] or []
+            existing = {item.get("command") for item in acceptance if isinstance(item, dict)}
+            added = [{"id": f"check-{sha256(command.encode('utf-8')).hexdigest()}", "command": command}
+                     for command in commands if command not in existing]
+            if added:
+                db.execute("UPDATE projects SET acceptance_json=?, updated_at=? WHERE id=?",
+                           (dumps([*acceptance, *added]), stamp, project_id))
 
         inflight = db.execute(f"SELECT 1 FROM turns WHERE session_id=? AND seat_id=? "
                               f"AND status IN ({INFLIGHT_SQL}) LIMIT 1", (session_id, seat_id, *INFLIGHT)).fetchone()
@@ -1196,14 +1247,38 @@ def admit_turn(hub_dir, session_id, seat_id, *, text=None, from_seat=None, refs=
                                   "model": seat["model"] if model is None else model,
                                   "effort": seat["effort"] if effort is None else effort})
             db.execute("UPDATE seats SET running_turn=? WHERE session_id=? AND id=?", (tid, session_id, seat_id))
+            held = []
+            if text or refs:
+                # What this sender left waiting behind a stop belongs to the same order: the turn reads it too.
+                order = {**common, "separate": separate, "retry_of": retry_of}
+                for item in _queue_by_seat(db, session_id).get(seat_id, []):
+                    if not (item["from_seat"] == sender and bool(item.get("relay")) == bool(relay)
+                            and (item.get("reply_to") or [sender]) == (reply_to or [sender])
+                            and can_coalesce(order, item)):
+                        break
+                    held.append(item)
+                if held:
+                    db.execute("UPDATE turns SET drained_json=? WHERE session_id=? AND id=?",
+                               (dumps([item["seq"] for item in held if item["seq"] is not None]), session_id, tid))
             if project_id is not None and (automatic or retry_of):
                 db.execute("UPDATE projects SET auto_turns_used=auto_turns_used+?, retries_used=retries_used+?, "
                            "updated_at=? WHERE id=?", (int(automatic), int(bool(retry_of)), stamp, project_id))
             turn = _turn_view(_select_one(db, "SELECT * FROM turns WHERE session_id=? AND id=?", session_id, tid))
             result = {"ok": True, "queued": False, "turn": turn}
             _record_delivery(db, session_id, delivery_id, project_id, attempt_id, "admitted", result, turn_id=tid)
+            _take_queued(db, session_id, tid, held, result)
         _defer_projection(db, root, session_id)
         return result
+
+
+def _take_queued(db, sid, tid, group, result):
+    """Hand queued messages to the turn that reads them."""
+    for item in group:
+        db.execute("UPDATE deliveries SET status='admitted',target_turn_id=?,target_queue_id=NULL,result_json=? "
+                   "WHERE session_id=? AND target_queue_id=?", (tid, dumps(result), sid, item["id"]))
+        db.execute("UPDATE entries SET state='admitted',updated_at=? WHERE session_id=? AND seq=? AND kind='msg'",
+                   (now_iso(), sid, item["seq"]))
+        db.execute("DELETE FROM turn_queue WHERE id=?", (item["id"],))
 
 
 def _queue_by_seat(db, sid):
@@ -1269,12 +1344,7 @@ def promote_queue(root, sid, seat_id, *, conn=None, overrides=None, project_id=N
                     dumps({"delivery_id": first["delivery_id"]}) if first["delivery_id"] is not None else None,
                     sid, tid))
         result["turn"] = get_turn(root, sid, tid, conn=db)
-        for item in group:
-            db.execute("UPDATE deliveries SET status='admitted',target_turn_id=?,target_queue_id=NULL,result_json=? "
-                       "WHERE session_id=? AND target_queue_id=?", (tid, dumps(result), sid, item["id"]))
-            db.execute("UPDATE entries SET state='admitted',updated_at=? WHERE session_id=? AND seq=? AND kind='msg'",
-                       (now_iso(), sid, item["seq"]))
-            db.execute("DELETE FROM turn_queue WHERE id=?", (item["id"],))
+        _take_queued(db, sid, tid, group, result)
         return result
 
 
@@ -1303,7 +1373,8 @@ def _state(db, sid, defaults):
                     settling=status == "settling", running=status in ("running", "settling"),
                     status=("running" if status in ("running", "settling") else "queued" if status else "idle"),
                     waiting_on=active.get("waiting_on"))
-    markers = sess["markers"] if sess["markers"] is not None else defaults.get("markers", {})
+    markers = config.merge_defaults(defaults.get("markers", {}), sess["markers"] or {})
+    markers = {name: spec for name, spec in markers.items() if isinstance(spec, dict)}
     last = rows[-1] if rows else {}
     return {"session": session, "seq": last.get("seq", 0), "last_ts": last.get("ts"), "seats": seats,
             "pins": [e for e in rows if e["kind"] == "pin"],

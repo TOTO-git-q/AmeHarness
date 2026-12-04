@@ -431,6 +431,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._sse(sid, q.get('after') or self.headers.get('Last-Event-ID'))
         if rest == '/state' and method == 'GET':
             return J({'ok': True, **B.get_state(sid)})
+        if rest == '/standing' and method == 'GET':
+            return J({'ok': True, **B.standing(sid, q.get('after'))})
         if rest == '/session':
             if method == 'GET':
                 return J({'ok': True, 'session': B.load_session(sid)})
@@ -478,7 +480,7 @@ class Handler(BaseHTTPRequestHandler):
                     t = B.start_turn(sid, seat, text=b.get('text'), model=b.get('model'), effort=b.get('effort'),
                                      fresh=bool(b.get('fresh')), refs=b.get('refs'), detach=True,
                                      timeout=b.get('timeout_sec'), re_=b.get('re'), trigger=trigger,
-                                     allow_prose=bool(b.get('allow_prose')), project_id=b.get('project_id'),
+                                     allow_prose=bool(b.get('allow_prose')), project_id=b.get('project_id', b.get('project')),
                                      attempt_id=b.get('attempt_id'), separate=bool(b.get('separate')),
                                      delivery_id=b.get('delivery_id'))
                     if t.get('queued') or t.get('approval_pending'):
@@ -532,10 +534,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 2 and method == 'GET':
                 return send(project=B.project_action(sid, 'show', parts[1]))
             if parts[2:] == ['gate', 'run'] and method == 'POST':
-                body = self._body()
-                if 'inputs' in body and 'input_paths' not in body:
-                    body['input_paths'] = body.pop('inputs')
-                return send(evidence=B.project_action(sid, 'gate-run', parts[1], body))
+                return send(evidence=B.project_action(sid, 'gate-run', parts[1], self._body()))
             if len(parts) == 3:
                 _, pid, action = parts
                 if action == 'continuations' and method == 'GET':

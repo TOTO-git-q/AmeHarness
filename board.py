@@ -12,7 +12,7 @@ import time
 import uuid
 
 from ameharness import browser, facade, mcp_bridge, runner
-from ameharness.contracts import BoardError, INFLIGHT
+from ameharness.contracts import BoardError, INFLIGHT, entry_seq
 from ameharness.facade import (
     ROOT, add_seat, archive_session, cancel_wake, clear_queue, create_session, delete_seat, delete_session,
     fork_seat, get_log, get_seat, get_state, get_turn, hub, hub_info, inline_baseline, list_sessions,
@@ -58,17 +58,22 @@ def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
     p.add_argument('--roots', nargs='*')
     sub.add_parser('sessions')
     sub.add_parser('state', parents=[common])
+    p = sub.add_parser('standing', parents=[common],
+                       help='where the session stands for the person: who works on what, what was said to them, what waits for their word')
+    p.add_argument('--after', type=int, help='only what was said to the person after this board seq')
+    p.add_argument('--wait', type=float, default=0,
+                   help='wait up to this many seconds until the session is quiet or asks the person something')
     sub.add_parser('recover', parents=[common], help='resume unfinished settlement and reclaim abandoned turns')
     p = sub.add_parser('post', parents=[common])
     p.add_argument('--kind', default='msg')
     p.add_argument('--text', default=argparse.SUPPRESS)
     p.add_argument('--to', nargs='*')
-    p.add_argument('--re', type=int)
+    p.add_argument('--re', type=entry_seq)
     p.add_argument('--refs', help='JSON list or @file')
     p.add_argument('--data', help='JSON object or @file')
     p.add_argument('--from', dest='from_')
     p = sub.add_parser('mark', parents=[common])
-    p.add_argument('--re', type=int, required=True)
+    p.add_argument('--re', type=entry_seq, required=True)
     p.add_argument('--op', required=True)
     p.add_argument('--text', default=argparse.SUPPRESS)
     p.add_argument('--run', action='store_true')
@@ -90,7 +95,7 @@ def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
     p = sub.add_parser('run', parents=[common])
     p.add_argument('--seat', required=True)
     p.add_argument('--text', default=argparse.SUPPRESS)
-    p.add_argument('--re', type=int)
+    p.add_argument('--re', type=entry_seq)
     p.add_argument('--refs', help='JSON list or @file')
     p.add_argument('--model')
     p.add_argument('--effort')
@@ -107,9 +112,11 @@ def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
     timing.add_argument('--in', dest='in_', help='after this long: 90s, 30m, 2h, 1h30m')
     timing.add_argument('--at', help='at this ISO time')
     timing.add_argument('--cancel', type=int, help='cancel the alarm with this id')
+    p.add_argument('--when', help='a command that tells by exit code 0 that what the seat waits for has happened: '
+                                  'the alarm goes off then, and at its time at the latest')
     p.add_argument('--text', default=argparse.SUPPRESS, help='what to pick up when it fires')
     for command in ('run', 'wake'):
-        sub.choices[command].add_argument('--project-id')
+        sub.choices[command].add_argument('--project', '--project-id', dest='project_id')
         sub.choices[command].add_argument('--attempt-id')
     p = sub.add_parser('hub')
     p.add_argument('--set', dest='hub_dir')
@@ -204,6 +211,13 @@ def _execute_cli(a, emit=out, sid=None, cwd=None):
         sid = session_ref(a.session)
     if a.cmd == 'state':
         emit(get_state(sid))
+    elif a.cmd == 'standing':
+        until = time.monotonic() + (a.wait or 0)
+        view = facade.standing(sid, a.after)
+        while not (view['quiet'] or view['asks']) and time.monotonic() < until:
+            time.sleep(2)
+            view = facade.standing(sid, a.after)
+        emit({'ok': True, **view})
     elif a.cmd == 'recover':
         emit({'ok': True, 'recovered': recover(sid)})
     elif a.cmd == 'post':
@@ -215,7 +229,7 @@ def _execute_cli(a, emit=out, sid=None, cwd=None):
     elif a.cmd == 'mark':
         emit({'ok': True, **mark(sid, {'re': a.re, 'op': a.op, 'text': getattr(a, 'text', ''), 'run': a.run})})
     elif a.cmd == 'wake':
-        options = {'seat': a.seat, 'project_id': a.project_id, 'attempt_id': a.attempt_id}
+        options = {'seat': a.seat, 'project_id': a.project_id, 'attempt_id': a.attempt_id, 'when': a.when}
         if a.cancel is not None:
             if hasattr(a, 'text') or any(options.values()):
                 raise BoardError('--cancel cannot be combined with wake scheduling options')
@@ -364,11 +378,9 @@ def _add_v2_commands(sub, common):
     project['gate'].add_argument('--exit-code', type=int)
     project['gate'].add_argument('--cwd')
     project['gate'].add_argument('--attempt-id')
-    project['gate'].add_argument('--inputs', nargs='*')
     project['gate-run'].add_argument('--criterion-id', required=True)
     project['gate-run'].add_argument('--command', required=True, help='local shell command to execute')
     project['gate-run'].add_argument('--cwd', help='defaults to the session workspace')
-    project['gate-run'].add_argument('--inputs', '--input-paths', dest='input_paths', nargs='*')
     project['gate-run'].add_argument('--timeout-sec', type=float)
     project['close'].add_argument('--force', action='store_true', help='override failed closure checks')
     project['continuations'].add_argument('--status')
@@ -457,9 +469,9 @@ def _v2_command(a, sid, cwd):
     body = _json_arg(getattr(a, 'json', None), cwd) or {}
     if not isinstance(body, dict):
         raise BoardError('expected a JSON object')
-    for key in ('goal', 'owner_seat', 'stage', 'criterion_id', 'command', 'exit_code', 'inputs', 'cwd', 'attempt_id',
+    for key in ('goal', 'owner_seat', 'stage', 'criterion_id', 'command', 'exit_code', 'cwd', 'attempt_id',
                 'expected_version', 'task_id', 'attempt', 'parent_turn_id', 'after_hub_seq', 'force', 'status',
-                'input_paths', 'timeout_sec'):
+                'timeout_sec'):
         value = getattr(a, key, None)
         if value is not None:
             body[key] = value

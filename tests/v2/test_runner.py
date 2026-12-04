@@ -16,8 +16,8 @@ from uuid import uuid4
 
 import pytest
 
-from ameharness import (browser, config, contracts, engine, inbox, markers, mcp_bridge, prompt, receipt, runner, store,
-                        workspace)
+from ameharness import (browser, config, contracts, engine, facade, inbox, markers, mcp_bridge, prompt, receipt, runner,
+                        store, workspace)
 
 
 @pytest.fixture
@@ -29,7 +29,7 @@ def board():
     hub.mkdir()
     tree.mkdir()
     fake = str(config.ROOT / "tests" / "fake_harness.py")
-    access = {"read": {"lock": "shared"}, "write": {"args": ["--rw"]}}
+    access = {"read": {"lock": "shared", "look_args": ["--look"]}, "write": {"args": ["--rw"]}}
     common = [["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"]]
     settings = {
         "fake-text": {"exe": [[sys.executable, "-B", fake]], "new": ["--dialect", "text", *common],
@@ -162,6 +162,44 @@ def test_fenced_examples_in_list_continuations_cannot_act():
     assert [act[1][1] for act in scanner.block(text, collect_acts=True)] == ["run --seat visible"]
 
 
+def test_standing_tells_the_person_who_works_what_was_said_and_what_waits(board):
+    hub, _, sid = board
+    store.append_entry(hub, sid, from_seat="lead", to=[store.HUMAN], text="said before the mark")
+    mark = store.append_entry(hub, sid, from_seat="lead", to=[store.HUMAN], text="the answer")["seq"] - 1
+    store.append_entry(hub, sid, kind="ask", from_seat="lead", to=[store.HUMAN], text="may I go on?")
+    store.append_entry(hub, sid, kind="pin", from_seat="worker", text="a rule a seat proposes")
+    working = _admit(board, "lead", text="work on it")["turn"]["id"]
+    assert _admit(board, "lead", text="one more thing")["queued"]
+    with facade.hub_pinned(hub):
+        view = facade.standing(sid, mark)
+    assert [(row["seat"], row["turn"], row["takes_input"]) for row in view["working"]] == [("lead", working, False)]
+    assert [row["text"] for row in view["to_you"]] == ["the answer", "may I go on?"]
+    assert [row["text"] for row in view["asks"]] == ["may I go on?"]
+    assert [row["text"] for row in view["to_decide"]] == ["a rule a seat proposes"]
+    assert [(row["seat"], row["heard"]) for row in view["yours_waiting"]] == [("lead", "after its turn")]
+    assert view["quiet"] is False
+
+
+def test_a_conversation_asked_to_start_fresh_carries_only_the_exchange_it_was_given(board):
+    hub, _, sid = board
+    store.append_entry(hub, sid, kind="pin", text="a rule that always holds")
+    old = store.append_entry(hub, sid, from_seat="lead", to=["worker"], text="the order of an earlier day")
+    store.append_entry(hub, sid, from_seat="worker", to=["lead"], re_seq=old["seq"], text="what the worker delivered then")
+    asked = store.append_entry(hub, sid, from_seat="lead", to=["worker"], text="a question before the new order")
+    store.append_entry(hub, sid, from_seat="worker", to=["lead"], re_seq=asked["seq"], text="the worker's answer to it")
+    order = store.append_entry(hub, sid, from_seat="lead", to=["worker"], re_seq=asked["seq"], text="the new order")
+    seat = {"id": "worker", "harness": "fake-text", "scope": "addressed"}
+
+    def built(asked_fresh):
+        return prompt.build_prompt(hub, sid, seat, "new", trigger_seqs=[order["seq"]], asked_fresh=asked_fresh)[0]
+
+    carried, fresh = built(False), built(True)
+    assert "what the worker delivered then" in carried and "the worker's answer to it" in carried
+    assert "what the worker delivered then" not in fresh and "the order of an earlier day" not in fresh
+    assert "the worker's answer to it" in fresh         # the same exchange as the new order
+    assert "the new order" in fresh and "a rule that always holds" in fresh
+
+
 @pytest.mark.parametrize("mode", ["fresh", "resume"])
 def test_meta_brief_stays_pinned_and_receipts_are_escaped(board, mode):
     hub, _, sid = board
@@ -234,6 +272,26 @@ def test_mcp_pin_wins_and_is_closed_after_settlement(board):
     assert entry["data"]["receipt_source"] == "mcp" and entry["data"]["receipt"]["completed"] == ["pin"]
     with pytest.raises(runner.BoardError):
         receipt.pin_receipt(hub, sid, tid, _receipt())
+
+
+def test_a_receipt_names_few_files_and_counts_the_rest_by_folder():
+    cache = [{"path": f"E:/hub/turns/t-1/out/profile/Cache/data_{n}", "change": "A", "size": 10} for n in range(300)]
+    stills = [{"path": f"E:/hub/turns/t-1/out/stills/{n}.png", "change": "A", "size": 5} for n in range(9)]
+    sources = [{"path": "story/day14/main.scene.js", "change": "M", "size": 1},
+               {"path": "story/lines/day14.json", "change": "M", "size": 1}]
+    record = receipt.brief_record({"status": "done", "files_changed": [*cache, *sources, *stills]}, {"items": 5})
+    assert record["files_changed"] == sources
+    folded = record["folded"]["files_changed"]
+    assert len(folded) + len(sources) <= 5
+    assert sum(row["files"] for row in folded) == 309 and sum(row["bytes"] for row in folded) == 3045
+    assert receipt.brief_record(record, {"items": 5}) == record
+    small = {"status": "done", "files_changed": sources}
+    assert receipt.brief_record(small) == small
+    # a hundred lone files in a hundred folders still end within the limit
+    spread = [{"path": f"a/{n}/{n}/f.txt", "change": "A", "size": 1} for n in range(100)]
+    lone = receipt.brief_record({"files_changed": spread}, {"items": 5})
+    assert len(lone["files_changed"]) + len(lone["folded"]["files_changed"]) <= 5
+    assert sum(row["files"] for row in lone["folded"]["files_changed"]) + len(lone["files_changed"]) == 100
 
 
 def test_receipt_fallback_and_candidate_patch(board):
@@ -443,7 +501,8 @@ def test_stop_during_preflight_prevents_popen(board, monkeypatch):
 def test_stop_after_reply_disables_acts_relay_and_promotion(board, monkeypatch):
     hub, _, sid = board
     first = _admit(board, reply_to=["worker"], text=_directive(reply="[hb] post --text forbidden"))
-    _admit(board, from_seat="worker", text="queue remains")  # another seat's message: held after a stop
+    # another seat's message: held after a stop
+    held = _admit(board, from_seat="worker", text="queue remains", project_id="report")["queued_item"]
     tid = first["turn"]["id"]
     acts = runner._STEPS["acts"]
 
@@ -461,6 +520,10 @@ def test_stop_after_reply_disables_acts_relay_and_promotion(board, monkeypatch):
     assert not any(row["text"] == "forbidden" for row in store.get_log(hub, sid))
     assert len(_db_rows(board, "SELECT * FROM turns")) == 1
     assert len(store.get_queue(hub, sid, "lead")) == 1
+    # the sender's next message on the same order starts one turn that reads both, not one turn each
+    after = _admit(board, from_seat="worker", text="and one more thing", project_id="report")["turn"]
+    assert after["drained"] == [held["seq"]] and not store.get_queue(hub, sid, "lead")
+    assert _db_rows(board, "SELECT state FROM entries WHERE seq=?", held["seq"]) == [{"state": "admitted"}]
 
 
 def test_the_persons_message_goes_first_and_is_what_a_stopped_seat_turns_to(board, monkeypatch):
@@ -498,7 +561,10 @@ def test_a_seat_the_person_waits_on_answers_read_only_while_the_workspace_is_hel
     finally:
         workspace.release_workspace_lock(hub, sid, holder)
     assert turn["status"] == "done" and turn["look_only"] == {"access": "read", "holder": "worker"}
-    assert "--rw" not in turn["argv"]  # it ran at the level that changes nothing
+    # it ran at the level that changes nothing, with the arguments that level keeps for a seat standing in at it
+    assert "--rw" not in turn["argv"] and "--look" in turn["argv"]
+    store.add_seat(hub, sid, "reader", "fake-text", access="read")
+    assert "--look" not in _finish(board, _admit(board, "reader", text=_directive(reply="read")))["argv"]
     events = [event["ev"] for event in _live(board, turn["id"])]
     assert events.index("waiting_workspace") < events.index("look_only") < events.index("start")
     assert "worker" in (_td(board, turn["id"]) / "prompt.md").read_text(encoding="utf-8").splitlines()[-1]
@@ -521,6 +587,132 @@ def test_a_turn_the_hub_itself_cut_short_is_given_once_more(board, monkeypatch):
     assert again["status"] == "done" and len(started) == 1
     # the harness's own failure is not held against the seat's vendor
     assert engine.collect(hub, sid)["consecutive_failures"] == 0
+
+
+def test_a_seats_unnamed_order_creates_a_project_and_its_hand_back_stays_in_it(board, monkeypatch):
+    hub, _, sid = board
+    monkeypatch.setattr(runner, "spawn_runner", lambda *_: None)
+    order = "\nBuild the report.\nKeep the original.\n" + _directive(reply=json.dumps(_receipt()))
+    parent = _finish(board, _admit(board, text=_directive(reply=f"```hb\nrun --seat worker\n{order}\n```")))
+    worker, = _db_rows(board, "SELECT * FROM turns WHERE parent_turn=?", parent["id"])
+    pid = worker["project_id"]
+    project = engine.get_project(hub, pid, session_id=sid)
+    assert parent["project_id"] is None and pid
+    assert (project["goal"], project["owner_seat"]) == ("Build the report.", "lead")
+    handed = _finish(board, {"turn": worker})
+    relay, = _db_rows(board, "SELECT * FROM turns WHERE parent_turn=?", handed["id"])
+    assert (relay["seat_id"], relay["project_id"], relay["trigger_seq"]) == ("lead", pid, handed["reply_seq"])
+
+
+def test_named_orders_reuse_the_project_and_add_new_acceptance_commands(board, monkeypatch):
+    hub, _, sid = board
+    monkeypatch.setattr(runner, "spawn_runner", lambda *_: None)
+    first = _finish(board, _admit(board, text=_directive(
+        reply="```hb\nrun --seat worker --project report\nBuild the report.\n[check] exit 0\n```")))
+    initial = engine.get_project(hub, "report", session_id=sid)["acceptance"]
+    assert [item["command"] for item in initial] == ["exit 0"]
+    second = _finish(board, _admit(board, text=_directive(
+        reply="```hb\nrun --seat worker --project-id report\nAdd a summary.\n[check] exit 0\n[check] echo summary\n```")))
+    worker, = _db_rows(board, "SELECT * FROM turns WHERE parent_turn=?", first["id"])
+    queued, = store.get_queue(hub, sid, "worker")
+    assert worker["project_id"] == queued["project_id"] == "report" and queued["parent_turn"] == second["id"]
+    assert len(_db_rows(board, "SELECT * FROM projects")) == 1
+    project = engine.get_project(hub, "report", session_id=sid)
+    assert project["goal"] == "Build the report." and project["acceptance"][:1] == initial
+    assert [item["command"] for item in project["acceptance"]] == ["exit 0", "echo summary"]
+    assert len({item["id"] for item in project["acceptance"]}) == 2
+
+
+def test_a_work_orders_checks_run_on_the_hand_back_and_failing_work_goes_back_to_the_seat(board, monkeypatch):
+    hub, tree, sid = board
+    started = []
+    monkeypatch.setattr(runner, "spawn_runner", lambda root, session, turn: started.append(turn))
+    check = f'"{sys.executable}" -c "import os, sys; sys.exit(not os.path.exists(\'built.txt\'))"'
+    first = _finish(board, _admit(board, text=f"Build it.\n[check] {check}\n" + _directive(reply="built")))
+    handed = _reply(board, first)["data"]
+    assert [(row["command"], row["passed"]) for row in handed["checks"]] == [(check, False)]
+    assert handed["checks_returned"] and "checks_returned" in first["signals"]
+    pid = first["project_id"]
+    project = engine.get_project(hub, pid, session_id=sid)
+    criterion, = project["acceptance"]
+    gate, = project["gate_evidence"]
+    assert (gate["criterion_id"], gate["turn_id"], gate["verified_execution"], gate["passed"]) == (
+        criterion["id"], first["id"], True, False)
+    assert not engine.close_project(hub, sid, pid)["closed"]
+    # nobody had to notice: the same seat gets the failing check's output and carries on
+    assert len(started) == 1 and _row(board, started[0])["retry_of"] == first["id"]
+    (tree / "built.txt").write_text("now it is", encoding="utf-8")
+    again = runner.execute_turn(hub, sid, started[0])
+    fixed = _reply(board, again)
+    assert [row["passed"] for row in fixed["data"]["checks"]] == [True] and "checks_returned" not in fixed["data"]
+    assert len(started) == 1 and "1 of 1 pass" in prompt.render_entry(fixed)
+    with facade.hub_pinned(hub):
+        assert [(row["passed"], row["total"], row["returned"]) for row in facade.standing(sid)["checked"]] == [
+            (0, 1, True), (1, 1, False)]
+    gate = engine.get_project(hub, pid, session_id=sid)["gate_evidence"][-1]
+    assert (gate["criterion_id"], gate["turn_id"], gate["passed"], gate["stale"]) == (
+        criterion["id"], again["id"], True, False)
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(tree), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    try:
+        git("init")
+        git("add", "built.txt")
+        head = git("-c", "user.name=Runner", "-c", "user.email=runner@example.invalid", "commit-tree",
+                   git("write-tree"), "-m", "Build output")
+        git("update-ref", "HEAD", head)
+        assert git("rev-parse", "HEAD") == head
+        # the accepting turn belongs to the order, writes its own notes and sets an alarm for what comes next
+        accept = _directive(reply=f"[hb] wake --in 10m --text next\n[hb] project close {pid}",
+                            artifact={"name": "review.md", "content": "looked at the whole change"})
+        _finish(board, _admit(board, text=accept, project_id=pid, relay=True))
+        project = engine.get_project(hub, pid, session_id=sid)
+        assert project["status"] == "completed" and not project["gate_evidence"][-1]["stale"]
+        with facade.hub_pinned(hub):
+            woken, = facade.fire_due_wakes(sid, now=time.time() + 3600)
+        assert woken["turn"]["project_id"] is None and len(started) == 2
+    finally:
+        git_dir = tree / ".git"
+        if git_dir.exists():
+            shutil.rmtree(git_dir, onexc=lambda fn, p, _: (os.chmod(p, 0o700), fn(p)))
+    assert engine.close_project(hub, sid, pid)["closed"]
+
+
+def test_a_failing_hand_back_reaches_the_dispatcher_when_the_project_has_no_retries_left(board, monkeypatch):
+    hub, _, sid = board
+    monkeypatch.setattr(runner, "spawn_runner", lambda *_: None)
+    engine.create_project(hub, sid, "Build it.", project_id="report", max_retries=0)
+    body = "Build it.\n[check] exit 1\n" + _directive(reply="built")
+    handed = _finish(board, _admit(board, text=body, project_id="report"))
+    reply = _reply(board, handed)
+    assert reply["to"] == [store.HUMAN] and "checks_failed" in handed["signals"]
+    assert "checks_returned" not in reply["data"] and not _db_rows(board, "SELECT * FROM turns WHERE retry_of IS NOT NULL")
+    assert engine.close_project(hub, sid, "report")["blocking_reasons"] == ["failed_gate"]
+
+
+def test_standing_follows_a_project_through_its_return_hand_back_and_closure(board, monkeypatch):
+    hub, tree, sid = board
+    started = []
+    monkeypatch.setattr(runner, "spawn_runner", lambda root, session, turn: started.append(turn))
+    check = f'"{sys.executable}" -c "import os, sys; sys.exit(not os.path.exists(\'report.txt\'))"'
+    order = _admit(board, text="Build it.\n[check] " + check + "\n" + _directive(reply="built"), project_id="report")
+    with facade.hub_pinned(hub):
+        working, = facade.standing(sid)["work"]
+        assert (working["state"], working["waiting_on"], working["checks"]) == ("working", "lead", None)
+        _finish(board, order)
+        returned, = facade.standing(sid)["work"]
+        assert (returned["state"], returned["returns"], returned["checks"]) == ("returned", 1, [0, 1])
+        (tree / "report.txt").touch()
+        runner.execute_turn(hub, sid, started[0])
+        view = facade.standing(sid)
+        handed, = view["work"]
+        assert (handed["state"], handed["waiting_on"], handed["turns"], handed["checks"]) == (
+            "handed_back", store.HUMAN, 2, [1, 1])
+        accepted = _finish(board, _admit(board, text=_directive(reply="[hb] project close report")))
+        assert accepted["project_id"] is None and facade.standing(sid)["work"] == []
+        closed, = facade.standing(sid, after=view["seq"])["work"]
+        assert closed == {**handed, "state": "closed", "waiting_on": None}
 
 
 def test_what_the_person_sent_does_not_wait_on_an_idle_seat(board, monkeypatch):
@@ -748,6 +940,29 @@ def test_marker_wake_listing_and_run_inherit_bound_attempt(board, monkeypatch):
     assert "continue" in note["text"]
 
 
+def test_an_alarm_that_waits_for_something_goes_off_when_it_happens_or_at_its_time(board, monkeypatch):
+    hub, tree, sid = board
+    monkeypatch.setattr(runner, "spawn_runner", lambda *_: None)
+    told = lambda turn: next(e["text"] for e in store.get_log(hub, sid) if e["seq"] == turn["trigger_seq"])
+    (tree / "look.py").write_text("import os, sys; sys.exit(not os.path.exists(sys.argv[1]))", encoding="utf-8")
+    _finish(board, _admit(board, text=_directive(reply="\n".join(
+        f"""[hb] wake --seat {seat} --when '"{sys.executable}" look.py {name}' --in 1h --text {name}"""
+        for seat, name in (("lead", "done.txt"), ("worker", "never.txt"))))))
+    waits = [json.loads(row["when_json"]) for row in _db_rows(board, "SELECT when_json FROM wakes ORDER BY id")]
+    assert [wait["cwd"] for wait in waits] == [str(tree)] * 2 and waits[0]["command"].endswith("look.py done.txt")
+    now = time.time()
+    with facade.hub_pinned(hub):
+        assert facade.fire_due_wakes(sid, now=now) == []
+        assert [json.loads(row["when_json"])["exit_code"] for row in _db_rows(board, "SELECT when_json FROM wakes")] == [1, 1]
+        (tree / "done.txt").write_text("x", encoding="utf-8")
+        # the board does not look again before its interval has passed
+        assert facade.fire_due_wakes(sid, now=now + 1) == []
+        woken, = facade.fire_due_wakes(sid, now=now + 60)
+        assert "done.txt" in told(woken["turn"]) and "退出码 0" in told(woken["turn"])
+        late, = facade.fire_due_wakes(sid, now=now + 2 * 3600)
+        assert "never.txt" in told(late["turn"]) and "还没有结果" in told(late["turn"])
+
+
 def test_unclosed_fence_reports_protocol_error_without_dispatch(board):
     reply = "\x60\x60\x60hb\nrun --seat worker --text forbidden"
     protocol = ("protocol_error", {"reason": "unclosed", "source": reply})
@@ -859,7 +1074,9 @@ def test_workspace_baseline_race_reconciles_matching_tool_digest(board):
         try:
             _wait(lambda: path.read_text(encoding="utf-8") == "after\n")
             observed = workspace.probe(hub, sid, cause="baseline", own=[tree])
-            assert observed["unknown_files"][0]["path"] == str(path)
+            # seen by someone else's probe while the worker holds the folder: the worker's, not yet confirmed
+            assert [(f["path"], f["observed_turn"]) for f in observed["candidate_files"]] == [
+                (str(path), admission["turn"]["id"])]
         finally:
             _release(board, "race")
         turn = pending.result(timeout=12)

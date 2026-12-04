@@ -714,6 +714,10 @@ class MessageStream(_JsonParser):
         self.tools = {}
         self.file_tools = set((ad or {}).get('file_tools') or [])
         self._streamed = {}   # (stream index, kind) -> text streamed so far for that block of the current message
+        # Background work the CLI still has open: the tasks it started in the background and has not reported over,
+        # and the count its own list last gave. A result that arrives while either is non-zero ends one loop of the
+        # main agent, not the turn: the CLI runs the agent again when that work reports back.
+        self.background, self.listed, self.spoke = set(), 0, False
 
     def _take_streamed(self, kind, text):
         """True when this block of an assistant payload was already shown as deltas. Matched by kind and text, not
@@ -734,6 +738,13 @@ class MessageStream(_JsonParser):
                 out.append(('handle', ev['session_id'], {}))
             elif ev.get('subtype') == 'compact_boundary':
                 out.append(('compact', '', ev.get('compact_metadata') or {}))
+            elif ev.get('subtype') == 'task_started' and ev.get('is_backgrounded'):
+                self.background.add(ev.get('task_id'))
+            elif ev.get('subtype') in ('task_notification', 'task_updated'):
+                if (ev.get('status') or (ev.get('patch') or {}).get('status')) in ('completed', 'failed', 'stopped', 'killed'):
+                    self.background.discard(ev.get('task_id'))
+            elif ev.get('subtype') == 'background_tasks_changed':
+                self.listed = len(ev.get('tasks') or [])
         elif t == 'stream_event':
             body = ev.get('event') or {}
             event = body.get('type')
@@ -754,6 +765,7 @@ class MessageStream(_JsonParser):
                 self._streamed[key] = self._streamed.get(key, '') + block[kind]
         elif t == 'assistant':
             msg = ev.get('message') or {}
+            self.spoke |= not parent
             for b in msg.get('content') or []:
                 bt = b.get('type')
                 if bt in ('text', 'thinking'):
@@ -775,7 +787,8 @@ class MessageStream(_JsonParser):
             self._streamed.clear()
             u = msg.get('usage')
             if isinstance(u, dict):
-                out.append(('usage', '', self._usage(u, 'call')))
+                # side: a call made inside a sub-agent. Its size says nothing about the conversation the lease keeps.
+                out.append(('usage', '', self._usage(u, 'call', side=True if parent else None)))
         elif t == 'user':
             content = (ev.get('message') or {}).get('content')
             for b in content if isinstance(content, list) else []:
@@ -804,7 +817,11 @@ class MessageStream(_JsonParser):
         elif t == 'result':
             self._streamed.clear()
             if ev.get('subtype') == 'success':
-                out.append(('final', ev.get('result') or '', {}))
+                # opening: a resumed CLI's empty result before the agent has said anything, nothing was answered.
+                # background: how much background work is still open, so this is not yet the turn's answer.
+                state = {'opening': not self.spoke and not ev.get('result'),
+                         'background': max(len(self.background), self.listed)}
+                out.append(('final', ev.get('result') or '', {key: value for key, value in state.items() if value}))
             if ev.get('is_error') or ev.get('subtype') != 'success':
                 out.append(('error', str(ev.get('result') or ev.get('subtype') or 'error'), {'terminal': True}))
             if isinstance(ev.get('usage'), dict):

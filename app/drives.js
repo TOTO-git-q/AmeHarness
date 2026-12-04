@@ -333,7 +333,43 @@ async function blackboard(c, act = false) {
   return c.done();
 }
 
-module.exports = { ctx, 'hover-node': hoverNode, 'hover-badge': hoverBadge, 'seat-window': seatWindow, 'seat-shifts': seatShifts, 'seat-actions': seatActions, 'seat-resize': seatResize,
+/** A turn in flight, staged in the page (no kernel turn runs): the strip under its reply has to stay on one line
+ *  at a chat bubble's width, whatever the tool is called and however long its command is. */
+async function liveFoot(c) {
+  const staged = await c.js(`(() => {
+    const { store } = window.__HB;
+    const L = store.liveFor('t-staged', store.root || store.seats[0].id, { trigger_from: 'you', reply_to: ['you'] });
+    let i = 0;
+    const ev = (name, text, data) => store.applyLive(L, { i: ++i, ev: name, text, data: data || {}, ts: new Date().toISOString() });
+    ev('text', '我已经停下手上的施工，取消了第 14 天的验收闹钟。现在在读当初写的二周目和三周目构想，对比一下两边的做法。');
+    for (let k = 0; k < 16; k++) { ev('tool', 'Read docs/week' + k + '.md', { name: 'Read', id: 'r' + k }); ev('tool_end', 'ok', { id: 'r' + k }); }
+    ev('usage', '', { ctx_tokens: 81878, cache_read: 81000 });
+    ev('tool', 'Bash "$HARNESS_BOARD_PY" "$HARNESS_BOARD_SCRIPT" worklog --text a-long-command-line', { name: 'Bash', id: 'b1' });
+    L.status = 'running';
+    store.emit('live', L, null);
+    return { calls: L.tools.length, text: L.text.length };
+  })()`);
+  c.check('the staged turn holds its calls', staged && staged.calls > 0, staged);
+  const foot = await c.waitFor(`(() => {
+    const row = document.querySelector('.jrow.live[data-turn="t-staged"]');
+    const say = row?.querySelector('.ws-wait'), stop = row?.querySelector('.live-stop'), bubble = row?.querySelector('.bubble');
+    if (!say || !stop || !bubble) return null;
+    row.scrollIntoView({ block: 'end' });
+    const a = say.getBoundingClientRect(), s = stop.getBoundingClientRect(), b = bubble.getBoundingClientRect();
+    return { say: say.textContent, lineHeight: parseFloat(getComputedStyle(say).lineHeight) || 20, sayHeight: a.height, stopRight: s.right, bubbleRight: b.right, bubbleWidth: b.width };
+  })()`);
+  const seen = foot || await c.js(`(() => { const s = window.__HB.store; return { rows: [...document.querySelectorAll('.jrow.live')].map((r) => [r.dataset.turn, r.querySelector('.work-strip')?.textContent]), live: [...s.live.values()].map((L) => [L.id, L.seat, L.status, L.tools.length]) }; })()`);
+  c.check('a turn in flight is drawn with its strip', foot, seen);
+  if (foot) {
+    c.check('what it is doing is said on one line', foot.sayHeight <= foot.lineHeight * 1.5, foot);
+    c.check('it is said in words, not as the tool name', foot.say && !/^[A-Za-z]+$/.test(foot.say), foot.say);
+    c.check('the stop key stays inside the bubble', foot.stopRight <= foot.bubbleRight + 1, foot);
+  }
+  await sleep(300);
+  return c.done();
+}
+
+module.exports = { ctx, 'live-foot': liveFoot, 'hover-node': hoverNode, 'hover-badge': hoverBadge, 'seat-window': seatWindow, 'seat-shifts': seatShifts, 'seat-actions': seatActions, 'seat-resize': seatResize,
   relay, inspector, sessions, 'delete-confirm': deleteConfirm, 'anchor-to-chat': anchorToChat, compare, settle, blackboard, 'blackboard-act': (c) => blackboard(c, true),
   workbench, workbenchChecks };
 module.exports.probe = async (c) => {

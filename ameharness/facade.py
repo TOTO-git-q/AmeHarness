@@ -1,4 +1,5 @@
 """Board operations shared by the CLI and loopback server."""
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -704,6 +705,142 @@ def get_log(sid, after=0, limit=None):
     return store.get_log(hub(), sid, int(after), int(limit) if limit not in (None, "") else None)
 
 
+def _standing_work(sid, after, seats):
+    with store._read_snapshot(hub()) as db:
+        since = db.execute("SELECT MAX(ts) FROM entries WHERE session_id=? AND seq<=?", (sid, after)).fetchone()[0]
+        projects = store._select_all(db, "SELECT * FROM projects WHERE session_id=? AND (status!='completed' "
+                                     "OR (? IS NOT NULL AND json_extract(closure_json, '$.closed_at')>?)) "
+                                     "ORDER BY created_at,id", sid, after, since or "")
+        turns = store._select_all(db, "SELECT t.id,t.seat_id,t.project_id,t.status,t.retry_of,t.error_text,t.relay, "
+                                  "json_extract(t.usage_json, '$.cost_usd') AS cost_usd, "
+                                  "json_extract(e.data_json, '$.checks_returned') AS returned "
+                                  "FROM turns t LEFT JOIN entries e ON t.session_id=e.session_id AND t.reply_seq=e.seq "
+                                  "WHERE t.session_id=? AND t.project_id IS NOT NULL ORDER BY t.turn_num DESC", sid)
+        gates = store._select_all(db, "SELECT project_id,turn_id,criterion_id,passed FROM gate_evidence "
+                                  "WHERE session_id=? ORDER BY created_at DESC,rowid DESC", sid)
+    by_project, by_gate = defaultdict(list), defaultdict(list)
+    for turn in turns:
+        by_project[turn["project_id"]].append(turn)
+    for gate in gates:
+        by_gate[gate["project_id"]].append(gate)
+    waiting = {(item["project_id"], seat["id"]) for seat in seats for item in seat.get("queue") or []}
+    work = []
+    for project in projects:
+        pid, owner = project["id"], project["owner_seat"]
+        turns, gates = by_project[pid], by_gate[pid]
+        latest = turns[0] if turns else {}
+        finished = next((turn for turn in turns if turn["status"] not in INFLIGHT), {})
+        # A returned turn remains visible while its retry is queued. The retry takes over once it starts.
+        active = next((turn for turn in turns if turn["status"] in INFLIGHT
+                       and not (turn["status"] == "queued" and turn["retry_of"] == finished.get("id")
+                                and finished.get("returned"))), None)
+        checks = {}
+        for gate in gates:
+            if gate["turn_id"] == gates[0]["turn_id"]:
+                checks.setdefault(gate["criterion_id"], gate["passed"])
+        reason = waiting_on = None
+        if project["status"] == "completed":
+            status = "closed"
+        elif project["paused"]:
+            status = "paused"
+        elif active:
+            status, waiting_on = "working", active["seat_id"]
+        elif finished.get("returned"):
+            status, waiting_on = "returned", finished["seat_id"]
+        elif finished.get("status") in ("failed", "timeout", "stopped"):
+            status, reason = "stuck", finished["error_text"] or finished["status"]
+        elif checks and not all(checks.values()) and project["retries_used"] >= project["max_retries"]:
+            status, reason = "stuck", "retry_budget_exhausted"
+        elif checks and not all(checks.values()) and project["auto_turns_used"] >= project["max_auto_turns"]:
+            status, reason = "stuck", "automatic_turn_budget_exhausted"
+        elif project["blocked_reason"]:
+            status, reason = "stuck", project["blocked_reason"]
+        elif finished.get("status") == "done":
+            status, waiting_on = "handed_back", owner if (pid, owner) in waiting else HUMAN
+        else:
+            status, reason = "stuck", "queued_turn" if any(key == pid for key, _ in waiting) else "missing_turn"
+        # A return is the same seat getting the order again, whether the board or the dispatcher sent it back.
+        orders = Counter(turn["seat_id"] for turn in turns if not turn["relay"])
+        work.append({"id": pid, "name": store.project_name(pid), "goal": project["goal"], "state": status,
+                     "seat": latest.get("seat_id"), "owner": owner,
+                     "since": project["created_at"], "turns": len(turns),
+                     "returns": sum(count - 1 for count in orders.values()),
+                     "checks": [sum(checks.values()), len(checks)] if checks else None,
+                     "cost_usd": sum(turn["cost_usd"] or 0 for turn in turns), "waiting_on": waiting_on,
+                     **({"reason": reason} if reason else {})})
+    return work
+
+
+def standing(sid, after=None):
+    """Where a session stands for the person, in one answer: who is working on what, what was said to them since
+    `after` (a board seq), what waits for their word, which of their own messages are not taken yet and when they
+    will be, what was spent. `quiet` is true when nothing is working and nothing of theirs is waiting."""
+    state = get_state(sid)
+    after = int(after) if after not in (None, "") else None
+    labels = {seat["id"]: seat.get("label") or seat["id"] for seat in state["seats"]}
+    live_ads = {seat["id"]: bool(adapters.get_adapter(seat["harness"], hub()).get("live_input")) for seat in state["seats"]}
+    working, taking = [], {}
+    for turn in state["turns"]:
+        if turn["status"] not in INFLIGHT:
+            continue
+        last = _rows("SELECT ev, ts, data_json FROM turn_live_events WHERE session_id=? AND turn_id=? ORDER BY i DESC LIMIT 1",
+                     sid, turn["id"])
+        closed = _rows("SELECT text FROM turn_live_events WHERE session_id=? AND turn_id=? AND ev='input_closed' LIMIT 1",
+                       sid, turn["id"])
+        # A running turn takes what the person says at once only while its CLI still reads input.
+        taking[turn["seat_id"]] = turn["status"] == "running" and live_ads.get(turn["seat_id"], False) and not closed
+        holder = (turn.get("waiting_on") or {}).get("seat_id")
+        working.append({"seat": turn["seat_id"], "label": labels.get(turn["seat_id"]), "turn": turn["id"],
+                        "status": turn["status"], "started": turn.get("started_at"), "from": turn.get("trigger_from"),
+                        "doing": (last[0].get("data") or {}).get("current_action") if last else None,
+                        "last_event": last[0]["ts"] if last else None,
+                        "waiting_on": holder, "look_only": bool(turn.get("look_only")), "takes_input": taking[turn["seat_id"]]})
+    rows = get_log(sid, after or 0) if after is not None else get_log(sid)
+    by_reply = {turn["reply_seq"]: turn for turn in state["turns"] if turn.get("reply_seq")}
+
+    def said(row):
+        turn = by_reply.get(row["seq"]) or {}
+        shown = [ref.get("path") or ref.get("url") for ref in row.get("refs") or [] if isinstance(ref, dict)]
+        shown += ((row.get("data") or {}).get("receipt") or {}).get("artifact_paths") or []
+        return {"seq": row["seq"], "ts": row["ts"], "from": row["from"], "kind": row["kind"], "text": row["text"],
+                "shows": [path for path in dict.fromkeys(shown) if path], "turn": turn.get("id"),
+                "evidence": (row.get("data") or {}).get("evidence"),
+                "cost_usd": (turn.get("usage") or {}).get("cost_usd"), "signals": turn.get("signals") or []}
+
+    to_you = [said(row) for row in rows if HUMAN in (row.get("to") or []) and row["kind"] in ("msg", "ask", "note")
+              and row["from"] != HUMAN and (after is not None or row.get("state") == "open")]
+    waiting = [{"seq": item.get("seq"), "seat": seat["id"], "text": (item.get("text") or "")[:200],
+                "heard": "now" if taking.get(seat["id"]) else "after its turn" if seat.get("running_turn") else "next sweep"}
+               for seat in state["seats"] for item in seat.get("queue") or [] if item.get("from_seat") == HUMAN]
+    spent = {}
+    for turn in state["turns"]:
+        if after is None or (turn.get("trigger_seq") or 0) > after:
+            spent[turn["seat_id"]] = round(spent.get(turn["seat_id"], 0) + ((turn.get("usage") or {}).get("cost_usd") or 0), 2)
+    return {
+        "session": {key: state["session"].get(key) for key in ("id", "title", "status")}, "seq": state["seq"],
+        "working": working, "work": _standing_work(sid, after, state["seats"]), "to_you": to_you,
+        "asks": [said(row) for row in state["asks"] if row.get("state") == "open" and HUMAN in (row.get("to") or [])],
+        # only what is held for the person's word; what the seats settled themselves is listed apart, to glance at
+        "to_decide": [{"seq": row["seq"], "from": row["from"], "kind": row["kind"], "text": row["text"]}
+                      for row in state["pins"] if row.get("state") == "proposed"]
+                     + [{"approval": row["id"], "kind": "approval", "text": str(row.get("summary") or row.get("payload_json") or "")[:400]}
+                        for row in list_approvals(sid, "pending")],
+        "decided_for_you": [{"seq": row["seq"], "from": row["from"], "text": row["text"]}
+                            for row in state["worklog"] if row.get("state") == "open"
+                            and (after is None or row["seq"] > after)],
+        # the work order checks the board ran itself on what a seat handed back
+        "checked": [{"seq": row["seq"], "from": row["from"], "turn": (row.get("data") or {}).get("turn"),
+                     "passed": sum(check["passed"] for check in row["data"]["checks"]), "total": len(row["data"]["checks"]),
+                     "returned": bool(row["data"].get("checks_returned")),
+                     "failed": [check["command"] for check in row["data"]["checks"] if not check["passed"]]}
+                    for row in rows if (row.get("data") or {}).get("checks")],
+        "yours_waiting": waiting, "alarms": state["session"].get("wakes") or [],
+        "spent_usd": spent,
+        "quota": [{"vendor": q["vendor"], "used": q.get("used_ratio"), "state": q.get("status_state")} for q in quotas()],
+        "quiet": not working and not waiting,
+    }
+
+
 def list_turns(sid):
     return [store._turn_view(row) for row in _rows("SELECT * FROM turns WHERE session_id=? ORDER BY turn_num", sid)]
 
@@ -812,6 +949,7 @@ def start_turn(sid, seat, *, text=None, model=None, effort=None, fresh=False, re
                                          timeout_sec=timeout, re_seq=trigger if trigger is not None else re_,
                                          from_seat=row["from_seat"] if trigger is not None else _caller(sid),
                                          parent_turn=caller.get("id"), hop=hop, allow_prose=allow_prose,
+                                         order_text=row["text"] if trigger is not None else None,
                                          delivery_id=delivery_id, conn=db, **options)
     if admission.get("turn"):
         tid = admission["turn"]["id"]
@@ -869,7 +1007,8 @@ def preview(sid, seat_id, text=None, fresh=False):
         rows.append({"seq": seq, "ts": now_iso(), "kind": "msg", "from": HUMAN, "to": [seat_id],
                      "text": text, "refs": [], "data": {}})
     rendered, _, _, images = prompt.build_prompt(hub(), sid, seat, mode, rows=rows, seats=state["seats"],
-        trigger_seqs=seqs, receipt=receipt.receipt_mode(session, seat, False, hub_dir=hub()), session=session, adapter=ad)
+        trigger_seqs=seqs, receipt=receipt.receipt_mode(session, seat, False, hub_dir=hub()), session=session, adapter=ad,
+        asked_fresh=bool(fresh))
     view = _seat_view(seat, {seat["harness"]: ad})
     return {"mode": mode, "reason": "fresh" if fresh else mode, "prompt_chars": len(rendered),
             "est_tokens": (len(rendered) + 3) // 4, "lease_ctx_tokens": (seat.get("metrics") or {}).get("ctx_tokens", 0)
@@ -918,29 +1057,20 @@ def schedule_wake(sid, body, now=None):
     text = str(body.get("text") or "").strip()
     if not text:
         raise BoardError("wake needs --text")
-    if body.get("at"):
-        fire = datetime.fromisoformat(body["at"]).timestamp()
-    else:
-        delay = str(body.get("in") or "").strip().lower()
-        units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-        pattern = r"(\d+(?:\.\d+)?)\s*([smhd])"
-        tokens = re.findall(pattern, delay)
-        if not tokens or re.sub(pattern, "", delay).strip():
-            raise BoardError("wake --in wants a duration like 90s, 30m, 2h or 1h30m")
-        fire = now + sum(float(value) * units[key] for value, key in tokens)
-    fire = max(fire, now + float(policy.get("min_sec", 60)))
+    fire = runner.wake_time(str(body.get("in") or ""), body.get("at"), now, now + float(policy.get("min_sec", 60)))
     caller = _caller(sid)
     with store.write_transaction(hub()) as db:
         session = _session(db, sid, active=True)
         seat = body.get("seat") or (caller if caller != HUMAN else session["lead_seat"])
-        _seat(db, sid, seat)
+        cwd = _seat(db, sid, seat).get("cwd") or session["cwd"]
         if sum(row["seat"] == seat for row in list_wakes(sid, conn=db)) >= int(policy.get("max_pending", 3)):
             raise BoardError("wake pending limit reached", 409)
         wake = {"session_id": sid, "seat_id": seat, "fire_at": fire, "text": text, "created_by": caller,
                 "project_id": body.get("project_id"), "attempt_id": body.get("attempt_id"),
-                "delivery_id": f"wake:{uuid4().hex}", "created_at": now_iso()}
+                "delivery_id": f"wake:{uuid4().hex}", "created_at": now_iso(),
+                "when_json": store.dumps({"command": body["when"], "cwd": cwd}) if body.get("when") else None}
         wake["id"] = store._insert(db, "wakes", wake).lastrowid
-        view = _wake_view(wake)
+        view = _wake_view(store.row_dict(wake))
         entry = store.append_entry(hub(), sid, kind="wake", from_seat=caller, text=text,
                                    data={"seat": seat, "at": view["at"], "wake_id": wake["id"]}, conn=db)
     return {"wake": view, "entry": entry}
@@ -962,23 +1092,45 @@ def cancel_wake(sid, wid):
     return {"cancelled": _wake_view(row)}
 
 
+def _wake_happened(wake, looks, now):
+    """Look at what an alarm waits for: its command, run where the seat works, tells by exit code 0 that it happened."""
+    when = wake["when"]
+    if now - when.get("looked_at", 0) < looks["every_sec"]:
+        return False
+    run = engine._run_gate(when["command"], when["cwd"], looks["timeout_sec"])
+    when.update(looked_at=now, exit_code=run["exit_code"], output=run["output"].strip()[-looks["tail_chars"]:])
+    with store.write_transaction(hub()) as db:
+        db.execute("UPDATE wakes SET when_json=? WHERE id=? AND status='pending'", (store.dumps(when), wake["id"]))
+    return run["passed"]
+
+
 def fire_due_wakes(sid, now=None):
     now = time.time() if now is None else now
-    words = wake_policy().get("words") or {}
+    policy = wake_policy()
+    words = policy.get("words") or {}
     voice = config.dflt("act", "sender", HUMAN, hub_dir=hub()) or HUMAN
     results = []
     for wake in list_wakes(sid):
-        if wake["fire_at"] > now:
+        # An alarm that waits for something goes off when it happens, and at its time whether or not it has.
+        happened = bool(wake["when"]) and _wake_happened(wake, policy["when"], now)
+        if not happened and wake["fire_at"] > now:
             continue
+        said = "fire_happened" if happened else "fire_not_yet" if wake["when"] else "fire"
         with store.write_transaction(hub()) as db:
             row = store._select_one(db, "SELECT * FROM wakes WHERE id=? AND status='pending'", wake["id"])
             if not row:
                 continue
+            # A closed work order no longer holds an alarm set during it: the alarm fires as the seat's own.
+            project = row["project_id"] and store._select_one(
+                db, "SELECT status FROM projects WHERE id=?", row["project_id"])
+            bound = bool(project and project["status"] == "active")
             try:
                 admitted = store.admit_turn(hub(), sid, row["seat_id"], from_seat=voice,
-                    text=(words.get("fire") or "{text}").format(
-                        text=row["text"], at=wake["at"][11:16], by=row["created_by"]),
-                    project_id=row["project_id"], attempt_id=row["attempt_id"],
+                    text=(words.get(said) or "{text}").format(
+                        text=row["text"], at=wake["at"][11:16], by=row["created_by"],
+                        **{key: (wake["when"] or {}).get(key) for key in ("command", "exit_code", "output")}),
+                    project_id=row["project_id"] if bound else None,
+                    attempt_id=row["attempt_id"] if bound else None,
                     delivery_id=row["delivery_id"] or f"wake:{row['id']}", separate=True, conn=db)
             except BoardError as error:
                 if error.status == 409:

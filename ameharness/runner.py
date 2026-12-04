@@ -2,7 +2,7 @@
 
 import argparse
 from contextlib import closing, nullcontext, suppress
-from datetime import datetime, timezone
+from datetime import datetime
 import itertools
 import json
 import math
@@ -18,9 +18,10 @@ import threading
 import time
 from uuid import uuid4
 
-from . import adapters, browser, config, engine, inbox, markers, mcp_bridge, prompt, receipt, store, workspace, worktrees
+from . import (adapters, browser, config, engine, evidence, inbox, markers, mcp_bridge, prompt, receipt, store, workspace,
+               worktrees)
 from .contracts import (BoardError, HUB_RETRY, HUMAN, INFLIGHT, INFLIGHT_SQL, STEP_OUTSIDE, STEP_TURN, coalescible_prefix,
-                        now_iso)
+                        entry_seq, now_iso)
 
 SETTLE_STEPS = ("reply", "markers", "acts", "requeue", "turn_end", "relay", "next")
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -290,8 +291,9 @@ def _stream(argv, cwd, env, stdin_bytes, td, timeout, on_line, on_start, live_in
                 process.stdin.flush()
                 if live_in is not None:
                     live_in.run(process)
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as error:
+            if live_in is not None:
+                live_in.end(f"{type(error).__name__}: {error}")
 
     def pump(source, path, name, callback=None):
         def emit(raw):
@@ -445,30 +447,45 @@ class _LiveInput:
         self.root, self.sid, self.turn, self.adapter = root, sid, turn, adapter
         self.tid = turn["id"]
         self.closed = threading.Event()
+        self.why = None
         self.finals = 0
         self.template = prompt.kit_text(root, "prompt.inject.md")
         self.formats = prompt.formats_of(session, root)
 
+    def _claimable(self, db):
+        """(queue item, its board entry, what the turn has taken so far) for the next message this running turn
+        can take, or None."""
+        turn = store.get_turn(self.root, self.sid, self.tid, conn=db)
+        if turn["stop_requested"] or turn["status"] != "running" or self.closed.is_set():
+            self.why = "asked to stop" if turn["stop_requested"] else f"turn status {turn['status']}"
+            return None
+        injected = turn["injected"] or []
+        seen = {item["id"] for item in injected}
+        item = next((item for item in store.get_queue(self.root, self.sid, turn["seat_id"], conn=db)
+                     if item["id"] not in seen), None)
+        if item is None or any(row["seq"] == item["seq"] for row in injected):
+            return None
+        if (item["seq"] is None or any(item.get(key) for key in ("relay", "fresh", "allow_prose", "separate",
+                                                                "retry_of", "parent_turn", "reply_to"))
+                or any(item.get(key) is not None for key in ("timeout_sec", "model", "effort", "eta_min"))
+                or any(item.get(key) != turn.get(key) for key in ("project_id", "attempt_id"))):
+            return None
+        entry = _queue_entry(db, self.sid, item["seq"])
+        if not entry or entry.get("refs"):
+            return None
+        return item, entry, injected
+
     def _claim(self):
+        # Asked many times a second for as long as the turn runs. It looks with a read, and writes only when there
+        # is a message to take: a writer keeps every other writer of the hub out.
+        with store._read_snapshot(self.root) as db:
+            if not self._claimable(db):
+                return None
         with store.write_transaction(self.root) as db:
-            turn = store.get_turn(self.root, self.sid, self.tid, conn=db)
-            if turn["stop_requested"] or turn["status"] != "running" or self.closed.is_set():
-                self.closed.set()
+            found = self._claimable(db)     # again, now that nothing can change under it
+            if not found:
                 return None
-            injected = turn["injected"] or []
-            seen = {item["id"] for item in injected}
-            item = next((item for item in store.get_queue(self.root, self.sid, turn["seat_id"], conn=db)
-                         if item["id"] not in seen), None)
-            if item is None or any(row["seq"] == item["seq"] for row in injected):
-                return None
-            if (item["seq"] is None or any(item.get(key) for key in ("relay", "fresh", "allow_prose", "separate",
-                                                                    "retry_of", "parent_turn", "reply_to"))
-                    or any(item.get(key) is not None for key in ("timeout_sec", "model", "effort", "eta_min"))
-                    or any(item.get(key) != turn.get(key) for key in ("project_id", "attempt_id"))):
-                return None
-            entry = _queue_entry(db, self.sid, item["seq"])
-            if not entry or entry.get("refs"):
-                return None
+            item, entry, injected = found
             injected.append({"id": item["id"], "seq": item["seq"], "state": "writing",
                              "written": False, "consumed": False})
             _turn_fields(db, self.sid, self.tid, injected_json=store.dumps(injected))
@@ -506,15 +523,31 @@ class _LiveInput:
 
     def run(self, process):
         while not self.closed.is_set() and process.poll() is None:
-            if claimed := self._claim():
+            try:
+                claimed = self._claim()
+            except BoardError as error:
+                if not error.extra.get("retryable"):
+                    raise
+                claimed = None      # the hub was busy for this one look: the turn goes on, the next look asks again
+            if claimed:
                 queue_id, entry = claimed
                 text = prompt.render_template(self.template, {"new": prompt.render_entry(
                     entry, self.turn["cwd"], self.formats)}, ("new",))
                 process.stdin.write(adapters.stdin_payload(self.adapter, text))
                 process.stdin.flush()
                 self._record("written", queue_id=queue_id)
+            elif self.why:
+                self.end(self.why)
             else:
                 self.closed.wait(0.08)
+
+    def end(self, why):
+        """This turn takes no more of what the person says. The live log says so once, with the reason: a word
+        sent after this waits for the next turn, and whoever sent it can see that it will."""
+        if not self.closed.is_set():
+            self.closed.set()
+            with suppress(Exception):
+                _live(self.root, self.sid, self.turn, "input_closed", str(why)[:200], {})
 
     def acknowledge(self, data):
         if not isinstance(data, dict):
@@ -527,7 +560,7 @@ class _LiveInput:
                 self._record("consumed", seq)
 
     def final(self, data):
-        self.closed.set()
+        self.end("the CLI gave its answer")
         self.finals += 1
         if data.get("consumed_seqs"):
             self.acknowledge(data)
@@ -652,7 +685,7 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
     text, cursor, notes, images = prompt.build_prompt(root, sid, prompt_seat, mode, rows=rows, seats=seats, receipt=rmode,
                                                      trigger_seqs=triggers, session=session, adapter=ad,
                                                      meta_brief=turn.get("meta_brief"), handoff=handoff,
-                                                     metadata=prompt_metadata)
+                                                     metadata=prompt_metadata, asked_fresh=bool(turn.get("fresh")))
     env = _extra_environment(root, sid, tid, seat, ad, td)
     mcp_args = _turn_mcp(root, sid, turn, seat, ad, td, env)
     if env.get("HARNESS_MCP_URL"):
@@ -681,8 +714,8 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
                      **prompt_metadata)
     parser = adapters.make_parser(ad)
     live_input = _LiveInput(root, sid, turn, session, ad) if ad.get("live_input") and ad.get("stdin_json") else None
-    finals, chunks, errors, evidence = [], [], [], {}
-    usage = reported_handle = native = None
+    finals, interim, chunks, errors, evidence = [], [], [], [], {}
+    usage = reported_handle = native = held = None
     wrote = terminal_error = lost = acted = compacted = False
     activity = _TurnActivity(lambda ev, value, data: _live(root, sid, turn, ev, value, data))
     live_limit = int(config.dflt("turn", "live_tool_chars", 200, hub_dir=root) or 200)
@@ -705,7 +738,7 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
         activity.observe_output(source, line, private=rmode == "json", limit=live_limit)
 
     def consume(events):
-        nonlocal usage, reported_handle, native, wrote, terminal_error, lost, acted, compacted, pending_call
+        nonlocal usage, reported_handle, native, wrote, terminal_error, lost, acted, compacted, pending_call, held
         for ev, value, data in events:
             data = data or {}
             telemetry = activity.observe(ev, value, data, private=rmode == "json")
@@ -717,9 +750,17 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
                     lost = True
                     return "abort"
             elif ev == "final":
-                finals.append(value)
-                if live_input:
-                    live_input.final(data)
+                if data.get("opening"):
+                    continue
+                if data.get("background"):
+                    # Said while its background work still runs: one loop of the agent ended, the turn has not.
+                    # Input stays open (the CLI runs the agent again when that work reports back, and takes what
+                    # the person says meanwhile); the text is the answer only if nothing better follows.
+                    interim.append(value)
+                else:
+                    finals.append(value)
+                    if live_input:
+                        live_input.final(data)
             elif ev == "native_receipt":
                 native = data.get("receipt", value)
             elif ev == "input_consumed":
@@ -731,7 +772,7 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
                 if data.get("signal"):
                     notes.append(data["signal"])
                 if live_input and data.get("terminal"):
-                    live_input.closed.set()
+                    live_input.end("the CLI reported a fatal error")
             elif ev == "text" and not data.get("raw") and not data.get("kernel"):
                 kind = "delta" if data.get("delta") else "line" if data.get("line") else "block"
                 if chunks:
@@ -746,6 +787,9 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
                 if usage is None or usage.get("scope") != "turn" or data.get("scope") == "turn":
                     usage = data
                 if data.get("scope") == "call":
+                    if not data.get("side"):
+                        # What the conversation itself holds after this call: everything the call was sent.
+                        held = sum(int(data.get(key) or 0) for key in ("input", "cache_read", "cache_write")) or held
                     if record_call:
                         with suppress(BoardError, OSError, sqlite3.Error, ValueError, TypeError):
                             record_call(root, sid, tid, seat_id, {"harness": turn["harness"], "model": turn["model"], **data})
@@ -813,6 +857,10 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
                                          on_output=on_output)
     consume(parser.finish())
     flush_call(force=True)
+    if interim and not finals:
+        # The CLI left without answering after its background work: what it said before is all there is.
+        finals.append(interim[-1])
+        notes.append("interim_only")
     raw = "\n\n".join(store.dumps(part) if isinstance(part, dict) else part
                       for part in finals if isinstance(part, dict) or isinstance(part, str) and part.strip())
     if not finals:
@@ -841,7 +889,9 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
         final_handle = reported_handle or new_handle or handle
         observed = _read_lease_log(ad, final_handle)
         previous = old if mode == "resume" and final_handle == handle else {}
-        ctx = observed.get("ctx") if observed.get("ctx") is not None else previous.get("ctx_tokens")
+        # How much the conversation holds: the CLI's own log when it keeps one, else the last call of the main
+        # agent as the stream reported it, else what the lease already knew.
+        ctx = observed.get("ctx") if observed.get("ctx") is not None else held or previous.get("ctx_tokens")
         win = _ctx_window(ad, turn["model"], observed.get("window") or previous.get("ctx_window"))
         context = {"ctx_tokens": ctx, "ctx_window": win,
                    "compacted": bool(compacted or observed.get("compacted") or previous.get("compacted"))}
@@ -883,10 +933,14 @@ def _look_only_level(root, sid, turn, seat, adapter):
                  if not adapters.needs_ws_lock(adapter, {**seat, "access": level})), None)
 
 
-def _run_look_only(root, sid, turn, seat, level, waiting_on):
+def _run_look_only(root, sid, turn, seat, adapter, level, waiting_on):
     """Stop waiting for the workspace and run the turn at `level` instead (see _look_only_level): it can read and
-    answer, not change or run anything. Returns the seat as this one turn runs it."""
+    answer, not change or run anything. Returns the seat and the adapter as this one turn runs them: the level's
+    `look_args`, where the adapter gives them, stand in for its `args`."""
     tid = turn["id"]
+    spec = adapter["access"][level]
+    if spec.get("look_args"):
+        adapter = {**adapter, "access": {**adapter["access"], level: {**spec, "args": spec["look_args"]}}}
     workspace.release_workspace_lock(root, sid, tid)
     turn["look_only"] = {"access": level, "holder": waiting_on.get("seat_id")}
     with store.write_transaction(root) as db:
@@ -895,7 +949,7 @@ def _run_look_only(root, sid, turn, seat, level, waiting_on):
         _add_live(db, sid, tid, seat["id"], "look_only", data=turn["look_only"])
         store._defer_projection(db, root, sid)
     _sync_live(root, sid, tid)
-    return {**seat, "access": level}
+    return {**seat, "access": level}, adapter
 
 
 def _outcome(status, error):
@@ -964,7 +1018,8 @@ def execute_turn(hub_dir, session_id, turn_id, *, synchronous=True):
                         break
                     look = _look_only_level(root, sid, turn, seat, adapter) if waiting_on is not None else None
                     if look:
-                        seat, exclusive = _run_look_only(root, sid, turn, seat, look, waiting_on), False
+                        seat, adapter = _run_look_only(root, sid, turn, seat, adapter, look, waiting_on)
+                        exclusive = False
                         break
                     if lock["waiting_on"] != waiting_on:
                         first_wait = waiting_on is None
@@ -978,7 +1033,8 @@ def execute_turn(hub_dir, session_id, turn_id, *, synchronous=True):
                             store._defer_projection(db, root, sid)
                         if first_wait:
                             _sync_live(root, sid, tid)
-                    activity.check_silence()
+                    # Waiting for another seat to let go of the workspace is not a stall: the turn says whom it
+                    # waits on. Silence counts from the moment it has the workspace.
                     time.sleep(min(0.15, max(0, deadline - time.monotonic())))
             if stopped():
                 result = _outcome("stopped", "stopped")
@@ -999,6 +1055,7 @@ def execute_turn(hub_dir, session_id, turn_id, *, synchronous=True):
                 if result["lost"] and cli_mode != "new" and not stopped() and time.monotonic() < deadline:
                     result = _run_attempt(root, sid, turn, session, seat, adapter, scope, "new", None, stopped, deadline)
                     result["signals"].append("resume_lost")
+                _run_checks(root, sid, turn, result, stopped)
                 steps = _probe(root, sid, turn, scope, exclusive, result, since_step=baseline)
                 result["steps"] = steps
     except Exception as error:
@@ -1019,6 +1076,32 @@ def execute_turn(hub_dir, session_id, turn_id, *, synchronous=True):
     if deadlock is not None:
         raise deadlock
     return settled
+
+
+def _run_checks(root, sid, turn, result, stopped):
+    """Check the work while the delivering seat still holds the workspace."""
+    if not turn["project_id"] or turn["relay"] or result["status"] != "done" or stopped():
+        return
+    with store._read_snapshot(root) as db:
+        project = engine._project(db, turn["project_id"], sid)
+    criteria = [engine._criterion(item) for item in project["acceptance"] or []]
+    cfg = config.dflt("checks", hub_dir=root)
+    env = {**os.environ, "HARNESS_BOARD_OUT": str(config.native_path(config.turn_dir(root, sid, turn["id"]) / "out"))}
+    rows, runs = [], []
+    for criterion in criteria:
+        if not (command := criterion.get("command")):
+            continue
+        _live(root, sid, turn, "check", command, {"state": "running"})
+        cwd = str(Path(turn["cwd"], criterion.get("cwd") or ".").resolve())
+        run = engine._run_gate(command, cwd, cfg["timeout_sec"], env=env)
+        runs.append({**run, "criterion_id": criterion["id"], "command": command})
+        rows.append({"command": command, "passed": run["passed"], "exit_code": run["exit_code"],
+                     "seconds": run["seconds"], "tail": run["output"].strip()[-cfg["tail_chars"]:],
+                     **({"timed_out": True} if run["timed_out"] else {})})
+        _live(root, sid, turn, "check", command, {"state": "passed" if run["passed"] else "failed"})
+    if runs:
+        result["checks"] = rows
+        result["gate_run"] = {"runs": runs}
 
 
 def _freeze(root, sid, tid, outcome, roots):
@@ -1084,16 +1167,47 @@ def _freeze(root, sid, tid, outcome, roots):
                 marks.append(markers.marker_entry(name, body, turn["seat_id"], to, None, specs))
         problems = scanner.problems(text, set(policy.get("commands") or []))
 
+    if not outcome.get("orphan"):
+        # What the reply cites, checked here once so that nobody who reads it has to check it again.
+        cited = [ref["path"] for ref in shown if ref.get("path")] + list((data.get("receipt") or {}).get("artifact_paths") or [])
+        with suppress(OSError, ValueError, TypeError):
+            proof = evidence.check(text, cited, [turn.get("cwd"), session.get("cwd")], config.dflt("evidence", fallback={}, hub_dir=root))
+            if proof:
+                data["evidence"] = proof
+    checks = outcome.get("checks") or []
+    if checks and not outcome.get("orphan"):
+        # a check the seat itself edited this turn says less: name the files, so whoever reads the result knows
+        with suppress(OSError, ValueError):
+            changed = {f["path"].replace("\\", "/") for group in receipt.turn_files(root, sid, tid, turn.get("cwd"))
+                       for f in group}
+            for row in checks:
+                if touched := sorted(path for path in changed if path in row["command"].replace("\\", "/")):
+                    row["touched"] = touched
+        data["checks"] = checks
     signals = list(dict.fromkeys(outcome["signals"]))
     if data.get("receipt_source") in ("mcp", "native"):
         signals = [name for name in signals if name != "no_reply"]
     status = outcome["status"]
     auto = session.get("auto_cfg") or {}
     nudge = None
+    check_nudge = None
+    failed_checks = [row for row in data.get("checks") or [] if not row["passed"]]
     if status == "failed" and "denied" in signals and not turn["retry_of"]:
         nudge = (adapters.load_adapters(root).get(turn["harness"]) or {}).get("denied_retry")
     elif status == "failed" and HUB_RETRY in signals and not turn["retry_of"]:
         nudge = config.dflt("turn", hub_dir=root)["words"]["hub_retry"]
+    elif status == "done" and failed_checks:
+        # The seat says it is done and the work order's own checks say otherwise: it goes back to the seat, in the
+        # same conversation, and whoever handed the work out is told only once it passes or the returns run out.
+        # A seat that reports itself blocked, or asks for a decision, is not sent round again: that is for them.
+        cfg = config.dflt("checks", hub_dir=root)
+        waits = ((data.get("receipt") or {}).get("status") not in (None, "done")
+                 or any(mark.get("kind") == "ask" for mark in marks))
+        if not waits:
+            check_nudge = cfg["words"]["returned"].format(
+                failed="\n\n".join(cfg["words"]["failed_row"].format(**row) for row in failed_checks))
+        else:
+            signals.append("checks_failed")
     relay = [dest for dest in to if dest != turn["seat_id"] and dest in seats
              and not (seats[dest].get("auto_policy") or {}).get("no_relay")]
     if (not relay or nudge or outcome.get("orphan") or status not in ("done", "failed", "timeout")
@@ -1108,6 +1222,10 @@ def _freeze(root, sid, tid, outcome, roots):
             "error": outcome["error"], "usage": usage, "signals": signals, "marks": marks, "refs": shown,
             "acts": acts, "problems": problems, "policy": policy, "actors": actors, "lease": outcome.get("lease"),
             "steps": outcome.get("steps", []), "orphan": bool(outcome.get("orphan")), "relay": relay, "nudge": nudge}
+    if check_nudge:
+        plan["check_nudge"] = check_nudge
+    if outcome.get("gate_run"):
+        plan["gate_run"] = outcome["gate_run"]
     with store.write_transaction(root) as db:
         current = store.get_turn(root, sid, tid, conn=db)
         if current["frozen_outcome"] is None and current["status"] in INFLIGHT:
@@ -1170,12 +1288,13 @@ def _act_arguments(command, body, policy, sid):
     if action in ("run", "post", "mark", "wake"):
         parser.add_argument("--text")
     if action in ("run", "post", "mark"):
-        parser.add_argument("--re", type=int)
+        parser.add_argument("--re", type=entry_seq)
     if action in ("run", "stop", "wake"):
         parser.add_argument("--seat", required=action == "run")
     if action == "run":
         parser.add_argument("--model")
         parser.add_argument("--effort")
+        parser.add_argument("--project", "--project-id", dest="project_id")
         parser.add_argument("--timeout", dest="timeout_sec", type=float)
         for flag in ("fresh", "detach", "wait", "allow-prose", "separate"):
             parser.add_argument("--" + flag, action="store_true")
@@ -1190,6 +1309,9 @@ def _act_arguments(command, body, policy, sid):
         parser.add_argument("--run", action="store_true")
     if action == "stop":
         parser.add_argument("--turn")
+    if action == "project":
+        parser.add_argument("action", choices=["close"])
+        parser.add_argument("project_id")
     if action in ("seat", "fork"):
         if action == "seat":
             parser.add_argument("seat_id", nargs="?")
@@ -1203,6 +1325,7 @@ def _act_arguments(command, body, policy, sid):
     if action == "wake":
         parser.add_argument("--in", dest="delay")
         parser.add_argument("--at")
+        parser.add_argument("--when")
         parser.add_argument("--cancel", type=int)
     fields = vars(parser.parse_args(args[1:]))
     if fields.pop("session") not in (None, sid):
@@ -1282,6 +1405,23 @@ def _act_seat(root, sid, action, fields, db, turn):
     return {"seat": seat_id}
 
 
+_WAKE_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def wake_time(delay, at, now, earliest):
+    """When an alarm goes off: `delay` from now (90s, 30m, 1h30m) or at the ISO time `at` (local when it names no
+    zone), and not before `earliest`."""
+    if bool(delay) == bool(at):
+        raise BoardError("wake needs either --in or --at")
+    if at:
+        return max(datetime.fromisoformat(at).timestamp(), earliest)
+    pattern, delay = r"(\d+(?:\.\d+)?)\s*([smhd])", delay.strip().lower()
+    tokens = re.findall(pattern, delay)
+    if not tokens or re.sub(pattern, "", delay).strip():
+        raise BoardError("wake --in wants a duration like 90s, 30m, 2h or 1h30m")
+    return max(now + sum(float(number) * _WAKE_UNITS[unit] for number, unit in tokens), earliest)
+
+
 def _act_wake(root, sid, fields, db, turn, key):
     seat = fields.get("seat") or turn["seat_id"]
     if not _seat(db, sid, seat):
@@ -1290,39 +1430,40 @@ def _act_wake(root, sid, fields, db, turn, key):
         return {"cancelled": db.execute("UPDATE wakes SET status='cancelled' WHERE session_id=? AND id=? AND status='pending'",
                                          (sid, fields["cancel"])).rowcount}
     now = time.time()
-    delay, at = fields["delay"], fields["at"]
-    if not delay and not at:
+    delay, at, when = fields["delay"], fields["at"], fields["when"]
+    if not delay and not at and not when:
         from .facade import _wake_view
 
         wakes = [_wake_view(row) for row in store._select_all(db, "SELECT * FROM wakes WHERE session_id=? "
                  "AND status='pending' AND (? IS NULL OR seat_id=?) ORDER BY id", sid, fields["seat"], fields["seat"])]
-        text = "\n".join(f"#{wake['id']} {wake['seat']} at {wake['at']} — {wake['text'] or ''}" for wake in wakes)
+        text = "\n".join(f"#{wake['id']} {wake['seat']} at {wake['at']}"
+                         f"{' or when `' + wake['when']['command'] + '`' if wake['when'] else ''} — {wake['text'] or ''}"
+                         for wake in wakes)
         sender = markers.act_policy(_session(db, sid), root).get("sender") or HUMAN
         note = store.append_entry(root, sid, kind="note", from_seat=sender, to=[turn["seat_id"], HUMAN],
                                   re=turn["reply_seq"], text=text or "No pending wakes.",
                                   data={"turn": turn["id"], "wakes": wakes}, conn=db)
         return {"wakes": wakes, "note": note["seq"]}
-    if bool(delay) == bool(at):
-        raise BoardError("wake needs either --in or --at")
-    if delay:
-        tokens = re.findall(r"(\d+(?:\.\d+)?)([smhd])", delay)
-        if "".join(number + unit for number, unit in tokens) != delay:
-            raise BoardError("invalid wake interval")
-        units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-        fire = now + sum(float(number) * units[unit] for number, unit in tokens)
-    else:
-        moment = datetime.fromisoformat(at)
-        fire = (moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)).timestamp()
     options = config.dflt("wake", fallback={}, hub_dir=root)
+    fire = wake_time(delay, at, now, now + options.get("min_sec", 60))
+    # A seat's alarm is its note of what to do if nothing else wakes it. One set in a later turn says what that is
+    # now, so those it set for itself in earlier turns end here; alarms set in the same turn stand side by side.
+    replaced = []
+    if seat == turn["seat_id"]:
+        replaced = [row[0] for row in db.execute(
+            "SELECT id FROM wakes WHERE session_id=? AND seat_id=? AND created_by=? AND status='pending' "
+            "AND delivery_id NOT LIKE ?", (sid, seat, seat, f"act:{turn['id']}:%"))]
+        db.executemany("UPDATE wakes SET status='cancelled' WHERE id=?", [(wid,) for wid in replaced])
     pending = db.execute("SELECT COUNT(*) FROM wakes WHERE session_id=? AND seat_id=? AND status='pending'",
                          (sid, seat)).fetchone()[0]
-    if fire < now + options.get("min_sec", 60) or pending >= options.get("max_pending", 3):
-        raise BoardError("wake interval or pending limit is out of bounds")
+    if pending >= options.get("max_pending", 3):
+        raise BoardError("wake pending limit reached")
     wake = db.execute("""INSERT INTO wakes (session_id,seat_id,project_id,attempt_id,fire_at,text,created_by,
-                                            status,delivery_id,created_at) VALUES (?,?,?,?,?,?,?,'pending',?,?)""",
+                                            status,delivery_id,created_at,when_json)
+                         VALUES (?,?,?,?,?,?,?,'pending',?,?,?)""",
                       (sid, seat, turn["project_id"], turn["attempt_id"], fire, fields.get("text"), turn["seat_id"],
-                       key, now_iso())).lastrowid
-    return {"wake": wake}
+                       key, now_iso(), store.dumps({"command": when, "cwd": turn["cwd"]}) if when else None)).lastrowid
+    return {"wake": wake, **({"replaced": replaced} if replaced else {})}
 
 
 def _guard_seat_wait(root, sid, db, caller, target):
@@ -1342,8 +1483,7 @@ def _guard_seat_wait(root, sid, db, caller, target):
 def _act_run(root, sid, fields, db, turn, key):
     if fields.get("wait"):
         _guard_seat_wait(root, sid, db, turn["id"], fields["seat"])
-    return inbox.do_action(root, sid, "run", {**fields, "parent_turn": turn["id"], "hop": turn["hop"] + 1,
-                           "project_id": turn["project_id"], "attempt_id": turn["attempt_id"]},
+    return inbox.do_action(root, sid, "run", {**fields, "parent_turn": turn["id"], "hop": turn["hop"] + 1},
                            conn=db, delivery_id=key, sender=turn["seat_id"])
 
 
@@ -1355,6 +1495,13 @@ def _apply_act(root, sid, turn, plan, command, body, db, key):
         return _act_wake(root, sid, fields, db, turn, key)
     if action == "run":
         return _act_run(root, sid, fields, db, turn, key)
+    if action == "project":
+        result = engine.close_project(root, sid, fields["project_id"], conn=db)
+        if not result["closed"]:
+            words = config.dflt("project", "close_refused", {}, hub_dir=root)
+            raise BoardError(words.get("join", ", ").join(words.get(code, code) for code in result["blocking_reasons"]),
+                             409, blocking_reasons=result["blocking_reasons"])
+        return result
     return inbox.do_action(root, sid, "entry" if action == "post" else action, fields,
                            conn=db, delivery_id=key, sender=turn["seat_id"])
 
@@ -1401,7 +1548,7 @@ def _marker_step(root, sid, turn, plan, db):
         _effect(db, sid, turn["id"], f"marker:{index}", "markers", lambda: post(entry))
 
 
-def _acts_step(root, sid, turn, plan, db):
+def _acts_step(root, sid, turn, plan, db, *, closing_projects=False):
     policy = plan["policy"]
     actor = turn["seat_id"] in plan["actors"]
 
@@ -1435,12 +1582,24 @@ def _acts_step(root, sid, turn, plan, db):
                 return note(reason, source)
             _effect(db, sid, turn["id"], f"problem:{index}", "acts", report)
     for index, (source, command, body) in enumerate(plan["acts"]):
-        _effect(db, sid, turn["id"], f"act:{index}", "acts", lambda: apply(index, source, command, body))
+        if (command.split(maxsplit=1)[0].strip("\"'") == "project") == closing_projects:
+            _effect(db, sid, turn["id"], f"act:{index}", "acts", lambda: apply(index, source, command, body))
+
+
+def _taken(root, turn, status):
+    """The states of an injected message that mean the turn has had it. `consumed`: the CLI said so. `written`
+    counts too when the turn ended well on a CLI that reads everything written to it before it leaves (adapter:
+    reads_all_input); such a CLI gives no receipt, and running the message again would answer it twice."""
+    read_all = status == "done" and not turn["stop_requested"] and adapters.get_adapter(turn["harness"], root).get("reads_all_input")
+    return ("consumed", "written") if read_all else ("consumed",)
 
 
 def _requeue_step(root, sid, turn, plan, db):
+    taken = _taken(root, turn, plan["status"])
     for item in turn["injected"] or []:
-        if item["state"] == "consumed":
+        if item["state"] in taken:
+            if item["state"] != "consumed":
+                _update_entry_delivery(db, sid, item["seq"], "injected")
             db.execute("DELETE FROM turn_queue WHERE session_id=? AND id=?", (sid, item["id"]))
             db.execute("UPDATE deliveries SET status='consumed',target_queue_id=NULL,target_turn_id=? "
                        "WHERE session_id=? AND target_queue_id=?", (turn["id"], sid, item["id"]))
@@ -1457,8 +1616,9 @@ def _turn_end_step(root, sid, turn, plan, db):
     if lease and seat:
         if not lease.get("touched"):
             lease["touched"] = now_iso()
+        taken = _taken(root, turn, plan["status"])
         lease["seen"] = list(dict.fromkeys([*lease.get("seen", []), *(
-            item["seq"] for item in turn["injected"] or [] if item["state"] == "consumed")]))
+            item["seq"] for item in turn["injected"] or [] if item["state"] in taken)]))
         history = seat["past_leases"] or []
         if before and lease["mode"] != "resume":
             reason = turn.get("rotation_reason") or before.get("rotation_reason") or "fresh"
@@ -1480,6 +1640,8 @@ def _turn_end_step(root, sid, turn, plan, db):
 
 def _relay_step(root, sid, turn, plan, db):
     signals = turn["signals"] or []
+    if "checks_returned" in signals:
+        return
     parent = db.execute("SELECT reply_to_json FROM turns WHERE session_id=? AND id=?",
                         (sid, turn["parent_turn"])).fetchone() if turn["parent_turn"] else None
     to = json.loads(parent[0]) if parent and parent[0] else [HUMAN]
@@ -1598,20 +1760,24 @@ def _next_step(root, sid, turn, plan, db):
                           (sid, seat_id, tid)).rowcount
     child = None
     extra_turns = []
+    check_nudge = plan.get("check_nudge")
+    returned = False
     # A turn the person stopped does not carry on with what other seats queued for this seat: stopping means
     # "hold on". What the person themself has queued is the opposite: it is what they stopped the turn for.
     waiting = store.get_queue(root, sid, seat_id, conn=db)
     carry_on = status != "stopped" or bool(waiting and waiting[0]["from_seat"] == HUMAN)
     only_from = HUMAN if status == "stopped" else None
     if released and carry_on and _session(db, sid)["status"] == "active":
-        if plan["nudge"]:
+        if nudge := check_nudge or plan["nudge"]:
             try:
                 with inbox._action_unit(db):
-                    result = store.admit_turn(root, sid, seat_id, text=plan["nudge"], from_seat=plan["policy"].get("sender"),
+                    result = store.admit_turn(root, sid, seat_id, text=nudge, from_seat=plan["policy"].get("sender"),
                                               re_seq=turn["reply_seq"], project_id=turn["project_id"],
                                               attempt_id=turn["attempt_id"], retry_of=tid, reply_to=plan["to"],
-                                              parent_turn=turn["parent_turn"], hop=turn["hop"], conn=db)
+                                              parent_turn=turn["parent_turn"], hop=turn["hop"],
+                                              allow_approval_bypass=bool(check_nudge), conn=db)
                     child = (result.get("turn") or {}).get("id")
+                    returned = bool(check_nudge and result.get("ok"))
             except BoardError as error:
                 if error.status >= 500:
                     raise
@@ -1620,6 +1786,19 @@ def _next_step(root, sid, turn, plan, db):
         extra_turns = _promote_concurrency(root, sid, db)
         if extra_turns:
             _extend_turn(db, sid, tid, concurrency_turns=extra_turns)
+    if check_nudge and status == "done":
+        signal = "checks_returned" if returned else "checks_failed"
+        turn["signals"] = [*(turn["signals"] or []), signal]
+        plan["signals"].append(signal)
+        if returned:
+            plan["data"]["checks_returned"] = True
+        _turn_fields(db, sid, tid, signals_json=store.dumps(turn["signals"]), frozen_outcome_json=store.dumps(plan))
+        if turn["reply_seq"] is not None:
+            reply = _queue_entry(db, sid, turn["reply_seq"])
+            data = {**reply["data"], **plan["data"], "signals": turn["signals"]}
+            db.execute("UPDATE entries SET data_json=?, updated_at=? WHERE session_id=? AND seq=?",
+                       (store.dumps(data), now_iso(), sid, turn["reply_seq"]))
+            _extend_turn(db, sid, tid, reproject_reply=True)
     _add_live(db, sid, tid, seat_id, "end", status, {"status": status, "exit_code": plan["rc"],
               "reply_seq": turn["reply_seq"], "delivery_status": turn["delivery_status"], "signals": turn["signals"],
               **{key: plan[key] for key in ("claimed_receipt_status", "process_exit_code", "effective_delivery_status")},
@@ -1648,6 +1827,9 @@ def _notify_engine(root, sid, tid, db):
     result = engine.on_turn_finished(root, sid, tid, conn=db)
     children = [admission["turn"]["id"] for admission in (result or {}).get("fired", []) if admission.get("turn")]
     _extend_turn(db, sid, tid, engine_notified=True, **({"engine_turns": children} if children else {}))
+    plan = store.get_turn(root, sid, tid, conn=db)["frozen_outcome"]
+    if plan and plan.pop("gate_run", None):
+        _turn_fields(db, sid, tid, frozen_outcome_json=store.dumps(plan))
 
 
 def settle(hub_dir, session_id, turn_id, outcome=None, *, roots=()):
@@ -1678,7 +1860,10 @@ def settle(hub_dir, session_id, turn_id, outcome=None, *, roots=()):
             turn = store.get_turn(root, sid, tid, conn=db)
             _finish_turn(sid, turn, turn["frozen_outcome"], db)
             _notify_engine(root, sid, tid, db)
-            for name in ("relay", "next"):
+            turn = store.get_turn(root, sid, tid, conn=db)
+            _acts_step(root, sid, turn, turn["frozen_outcome"], db, closing_projects=True)
+            # Settle the retry before relaying a failed check so a refused retry still wakes the dispatcher.
+            for name in (("next", "relay") if turn["frozen_outcome"].get("check_nudge") else ("relay", "next")):
                 apply(name, db)
         elif turn["frozen_outcome"] is not None and turn["status"] not in INFLIGHT and not turn.get("engine_notified"):
             _notify_engine(root, sid, tid, db)
@@ -1918,5 +2103,11 @@ def _guard_pending_cli_wait(root, sid):
 
 
 if __name__ == "__main__":
+    # A turn's owner loads the whole kernel before it starts, so the code it ends on is the code it began with even
+    # when the kernel's files are replaced while the turn runs (some modules are otherwise loaded at first use).
+    import importlib
+    import pkgutil
+    for module in pkgutil.iter_modules(sys.modules[__package__].__path__):
+        importlib.import_module(f"{__package__}.{module.name}")
     execute_turn(*sys.argv[1:], synchronous=False)
 

@@ -79,7 +79,8 @@ def _admit(hub_dir, sid, seat, body, sender, db, delivery_id):
                             timeout_sec=body.get("timeout_sec"), allow_prose=bool(body.get("allow_prose")),
                             project_id=body.get("project_id"), attempt_id=body.get("attempt_id"),
                             parent_turn=body.get("parent_turn"), hop=body.get("hop", 0),
-                            delivery_id=delivery_id, separate=bool(body.get("separate")), conn=db)
+                            delivery_id=delivery_id, separate=bool(body.get("separate")),
+                            order_text=body.get("order_text"), conn=db)
 
 
 def do_action(hub_dir, session_id, action, body, *, conn=None, delivery_id=None, sender=None):
@@ -115,7 +116,8 @@ def do_action(hub_dir, session_id, action, body, *, conn=None, delivery_id=None,
                         try:
                             with _action_unit(db):
                                 launches.append(_admit(hub_dir, sid, target,
-                                                       {**body, "text": None, "refs": None, "re": entry["seq"]},
+                                                       {**body, "text": None, "refs": None, "re": entry["seq"],
+                                                        "order_text": entry["text"]},
                                                        sender, db, f"{delivery_id}:{target}" if delivery_id else None))
                         except BoardError as error:
                             launches.append({"seat": target, "error": str(error)})

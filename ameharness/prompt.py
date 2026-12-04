@@ -10,7 +10,7 @@ import re
 
 from . import adapters, config, store, workspace
 from .markers import act_policy, acting_seats
-from .receipt import receipt_policy
+from .receipt import brief_record, receipt_policy
 
 _SLOT = re.compile(r"\{\{(\w+)\}\}")
 _SECTION = re.compile(r"\{\{#(\w+)\}\}(.*?)\{\{/\1\}\}", re.S)
@@ -20,6 +20,11 @@ _FORMATS = {
     "step": " #{step}", "excerpt": ' "{excerpt}"', "note": " - {note}", "image": " ({image})",
     "pin_added": "+ {entry}", "pin_removed": "- {entry}", "seat": "- {fields}", "seat_sep": " / ",
     "clipped": "{text}…",
+    "proof": "  [board] citations looked up in the files: {held} of {cited} hold{missing}", "proof_missing": "; not found: {items}",
+    "checks": "  [board] ran the work order's checks: {passed} of {total} pass{returned}{rows}",
+    "checks_returned": "; handed back to the seat to fix, nothing for you to do yet",
+    "check_row": "\n    {mark} {command} (exit {exit_code}, {seconds}s){touched}{tail}",
+    "check_touched": " [this turn changed {files}]", "check_tail": "\n{tail}",
 }
 _FRESH = ("convention", "mounts", "access_note", "pins", "handoff", "seats", "discussion", "meta_brief",
           "open_items", "pending", "receipt")
@@ -118,13 +123,14 @@ def render_ref(ref, cwd, formats):
                                for image in dict.fromkeys(ref_images({"refs": [ref]}))))
 
 
-def render_entry(entry, cwd=None, formats=None):
+def render_entry(entry, cwd=None, formats=None, limits=None):
     formats = formats or _FORMATS
     kind, data = entry.get("kind") or "msg", entry.get("data") or {}
     tag = data.get("op", "mark") if kind == "mark" else kind
     text = entry.get("text") or ""
     if data.get("receipt") is not None or data.get("untrusted"):
-        body = json.dumps(data["receipt"], ensure_ascii=False, separators=(",", ":")) if "receipt" in data else text
+        shown = brief_record(data["receipt"], limits) if isinstance(data.get("receipt"), dict) else data.get("receipt")
+        body = json.dumps(shown, ensure_ascii=False, separators=(",", ":")) if "receipt" in data else text
         # Escape angle brackets without changing the JSON data types or numeric values.
         body = (body.replace("<", r"\u003c").replace(">", r"\u003e") if "receipt" in data
                 else escape(body, quote=False))
@@ -135,7 +141,27 @@ def render_entry(entry, cwd=None, formats=None):
                 re=_fmt(formats, "re", re=entry["re"]) if entry.get("re") else "",
                 tag=_fmt(formats, "tag", kind=tag) if kind != "msg" else "",
                 meta=_fmt(formats, "meta", turn=data.get("turn"), signals=signals) if signals else "")
-    return "\n".join([head, *(render_ref(ref, cwd, formats) for ref in entry.get("refs") or [])])
+    return "\n".join([head, *_board_checked(data, formats), *(render_ref(ref, cwd, formats) for ref in entry.get("refs") or [])])
+
+
+def _board_checked(data, formats):
+    """What the board itself checked on a reply, said to whoever reads it: the citations it looked up in the files and
+    the work order's checks it ran. The reader need not do either again."""
+    lines = []
+    if proof := data.get("evidence"):
+        missing = proof.get("missing") or []
+        lines.append(_fmt(formats, "proof", cited=proof.get("cited"), held=proof.get("held"),
+                          missing=_fmt(formats, "proof_missing", items="; ".join(
+                              f"{row.get('at')} ({row.get('why')})" for row in missing)) if missing else ""))
+    if checks := data.get("checks"):
+        rows = "".join(_fmt(formats, "check_row", mark="✓" if row["passed"] else "✗", command=row["command"],
+                            exit_code=row["exit_code"], seconds=row["seconds"],
+                            touched=_fmt(formats, "check_touched", files=", ".join(row["touched"])) if row.get("touched") else "",
+                            tail="" if row["passed"] else _fmt(formats, "check_tail", tail=row.get("tail") or ""))
+                       for row in checks)
+        lines.append(_fmt(formats, "checks", passed=sum(row["passed"] for row in checks), total=len(checks), rows=rows,
+                          returned=_fmt(formats, "checks_returned") if data.get("checks_returned") else ""))
+    return lines
 
 
 def _relevant(rows, seat, scope):
@@ -203,8 +229,10 @@ def project_handoff(db, session_id, project_id):
 
 
 def build_prompt(hub_dir, session_id, seat, mode, rows=None, seats=None, receipt=None, trigger_seqs=None,
-                 drained=(), *, meta_brief=None, session=None, adapter=None, handoff=None, metadata=None):
-    """Return (prompt, last visible sequence, notes, images), optionally filling metadata."""
+                 drained=(), *, meta_brief=None, session=None, adapter=None, handoff=None, metadata=None,
+                 asked_fresh=False):
+    """Return (prompt, last visible sequence, notes, images), optionally filling metadata.
+    asked_fresh: the sender asked for a new conversation (as opposed to the kernel opening one by its own rule)."""
     if session is None or seats is None:
         state = store.get_state(hub_dir, session_id)
         session = state["session"] if session is None else session
@@ -223,11 +251,12 @@ def build_prompt(hub_dir, session_id, seat, mode, rows=None, seats=None, receipt
     meta_brief = meta_brief if meta_brief is not None else seat.get("meta_brief") or session.get("meta_brief")
     if isinstance(meta_brief, (dict, list)):
         meta_brief = json.dumps(meta_brief, ensure_ascii=False, indent=2)
-    brief = "\n\n".join([*(render_entry(row, cwd, formats) for row in pinned_meta),
+    limits = receipt_policy(hub_dir).get("limits")
+    brief = "\n\n".join([*(render_entry(row, cwd, formats, limits) for row in pinned_meta),
                          *([str(meta_brief)] if meta_brief else [])])
 
     def render(entries):
-        return "\n\n".join(render_entry(row, cwd, formats) for row in entries)
+        return "\n\n".join(render_entry(row, cwd, formats, limits) for row in entries)
 
     roster = "\n".join(_fmt(formats, "seat", fields=formats["seat_sep"].join(
         str(s[key]) for key in ("id", "harness", "model", "effort", "access") if s.get(key))) for s in seats)
@@ -255,6 +284,14 @@ def build_prompt(hub_dir, session_id, seat, mode, rows=None, seats=None, receipt
             and (row["seq"] > last_own or row["kind"] == "ask" and row.get("state") == "open"))]
         pending = {row["seq"] for row in feed}
         discussion = [row for row in rel if row["seq"] not in pending and row["kind"] != "pin"]
+        if asked_fresh:
+            # Whoever asked for a new conversation put what it needs into the message. Of the past it carries the
+            # exchange that message belongs to, not everything the seat did in earlier conversations.
+            root = {}
+            for row in rows:
+                root[row["seq"]] = root.get(row.get("re"), row["seq"])
+            threads = {root[seq] for seq in pending if seq in root}
+            discussion = [row for row in discussion if root.get(row["seq"]) in threads]
         recent = int(cfg.get("recent", 40))
         adapter = adapter if adapter is not None else adapters.load_adapters(hub_dir).get(seat.get("harness"), {})
         access = (adapter.get("access_meta") or {}).get(seat.get("access")) or {}
@@ -271,7 +308,7 @@ def build_prompt(hub_dir, session_id, seat, mode, rows=None, seats=None, receipt
         feed = [row for row in rows if row["seq"] in required or (
             row["seq"] in visible and row["seq"] > since and row["seq"] not in seen
             and row.get("from") != me and row["kind"] != "pin")]
-        changes = "\n".join(_fmt(formats, key, entry=render_entry(row, cwd, formats))
+        changes = "\n".join(_fmt(formats, key, entry=render_entry(row, cwd, formats, limits))
                             for key, row in _pin_changes(rows, since, session) if row["seq"] not in meta_seqs)
         values.update(new=render(feed), pin_changes=changes, dispatch=roster if me == session.get("lead_seat") else "")
         template, order = "prompt.resume.md", _RESUME

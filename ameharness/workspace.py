@@ -11,7 +11,7 @@ import subprocess
 import time
 
 from . import config, store
-from .contracts import BoardError, STEP_INVENTORY, now_iso
+from .contracts import BoardError, STEP_INVENTORY, STEP_TURN, now_iso
 
 
 def ws_key(path) -> str:
@@ -174,6 +174,14 @@ def guard_ancestor_locks(db, session_id, caller_id, paths):
                              409, waiting_on=lock)
 
 
+def _harness_alive(db, lock):
+    """Whether the CLI the lock's turn started still runs. Its runner can die first, and until the sweep reaps
+    that CLI it is still writing in the folders the lock covers."""
+    row = db.execute("SELECT harness_pid, harness_ctime FROM turns WHERE session_id=? AND id=?",
+                     (lock["session_id"], lock["turn_id"])).fetchone()
+    return bool(row and row[0]) and pid_alive(row[0], row[1])
+
+
 def acquire_workspace_lock(hub_dir, session_id, turn_id, seat_id, cwd, dirs=(), pid=None, pid_ctime=None,
                            *, conn=None, waiting_caller=None):
     """Acquire every requested path together. A conflict returns the holder and records a waiter."""
@@ -193,7 +201,7 @@ def acquire_workspace_lock(hub_dir, session_id, turn_id, seat_id, cwd, dirs=(), 
             owner = (row["pid"], row["pid_ctime"])
             if owner not in owners:
                 owners[owner] = row["pid"] is None or pid_alive(*owner)
-            if not owners[owner]:
+            if not owners[owner] and not _harness_alive(db, row):
                 stale.append((row["ws_key"],))
             elif (row["session_id"], row["turn_id"], row["seat_id"]) != identity and blocker is None:
                 key = row["ws_key"]
@@ -383,6 +391,10 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
             raise BoardError("session not found", 404)
         old, head = _manifest(db, session_id)
         turns = dict(db.execute("SELECT id, seat_id FROM turns WHERE session_id=?", (session_id,)))
+        # folders another turn holds for writing right now: what changes there while it holds them is its work,
+        # whichever probe happens to see it first
+        held = db.execute("SELECT ws_key, turn_id FROM workspace_locks WHERE session_id=? AND turn_id IS NOT ?",
+                          (session_id, turn_id)).fetchall()
         worktrees = [row[0] for row in db.execute(
             "SELECT worktree_dir FROM seats WHERE session_id=? AND worktree_dir IS NOT NULL", (session_id,))]
     if turn_id:
@@ -468,6 +480,7 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
     groups = defaultdict(list)
     for key, path, change, size, sha, digest in sorted(changes):
         owner = next(((tid, seat) for base, (_, tid, seat) in private.items() if _under_key(key, base)), None)
+        holder = next((tid for base, tid in held if _under_key(key, base)), None)
         why = cause
         if change == "A" and any(_under_key(key, base) for base in listed_keys):
             source, why = ("unknown", None, None, None), STEP_INVENTORY
@@ -475,6 +488,8 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
             source = ("private_out", *owner, None)
         elif turn_id and seat_id and key in evidence and (digest is not None or change == "D") and evidence[key] == digest:
             source = ("tool_verified", turn_id, seat_id, None)
+        elif holder:
+            source, why = ("observed_candidate", None, None, holder), STEP_TURN
         elif turn_id and exclusive_scope and adapter_wrote and any(_under_key(key, base) for base in owned_keys):
             source = ("observed_candidate", None, None, turn_id)
         else:
@@ -505,7 +520,9 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
                     SELECT f.* FROM step_files f WHERE f.session_id=? AND f.path=? {collation}
                     AND f.step_n>? ORDER BY f.step_n DESC, f.id DESC LIMIT 1
                     """, session_id, path, since_step if since_step is not None else 0)
-                if previous and previous["provenance"] == "unknown" and previous["sha"] == digest:
+                # another probe saw this version first (as nobody's, or as this turn's while it held the folder):
+                # the tool's own report of the same bytes settles whose it is
+                if previous and previous["provenance"] in ("unknown", "observed_candidate") and previous["sha"] == digest:
                     groups["tool_verified", turn_id, seat_id, None, cause].append({
                         **{field: previous[field] for field in ("path", "change", "size", "sha", "stored")},
                         "provenance": "tool_verified", "turn_id": turn_id, "seat_id": seat_id, "observed_turn": None,
@@ -534,7 +551,9 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
             store._defer_projection(db, hub_dir, session_id)
 
     candidates = [f for step in steps if step["provenance"] == "observed_candidate" for f in step["files"]]
-    patch = project_candidate_patch(hub_dir, session_id, turn_id) if candidates else None
+    patches = {tid: project_candidate_patch(hub_dir, session_id, tid) for tid in dict.fromkeys(
+        step["observed_turn"] for step in steps if step["provenance"] == "observed_candidate")}
+    patch = patches.get(turn_id)
     verified = [f for step in steps if step["turn_id"] == turn_id
                 and step["provenance"] in ("private_out", "tool_verified") for f in step["files"]]
     unknown = [f for step in steps if step["provenance"] == "unknown" for f in step["files"]]

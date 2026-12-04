@@ -29,6 +29,11 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
+def entry_seq(text) -> int:
+    """A board entry's number the way it is shown and so the way seats write it back: `12` or `#12`."""
+    return int(str(text).strip().removeprefix("#"))
+
+
 def can_coalesce(first, second) -> bool:
     """Check two adjacent queue items before draining them into one turn."""
     a, b = dict(first), dict(second)

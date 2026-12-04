@@ -28,8 +28,8 @@
 - project continuations: --help --project-id --session --status project_id
 - project create: --acceptance --goal --help --json --owner-seat --project-id --session --stage
 - project event: --data --event --event-id --help --project-id --session project_id
-- project gate-run: --command --criterion-id --cwd --help --input-paths --project-id --session --timeout-sec project_id
-- project gate: --attempt-id --command --criterion-id --cwd --exit-code --help --inputs --json --project-id --session project_id
+- project gate-run: --command --criterion-id --cwd --help --project-id --session --timeout-sec project_id
+- project gate: --attempt-id --command --criterion-id --cwd --exit-code --help --json --project-id --session project_id
 - project pause: --help --project-id --session project_id
 - project resume: --help --project-id --session project_id
 - project show: --help --project-id --session project_id
@@ -43,6 +43,7 @@
 - serve: --help --port
 - session: --help --lead-seat --no-confirm-dispatch --session
 - sessions: --help
+- standing: --after --help --session --wait
 - state: --help --session
 - step: --help --label --session
 - stop: --help --seat --session --turn
@@ -56,7 +57,7 @@
 - topology: --help --session
 - unarchive: --help --session
 - upload: --help --name --session file
-- wake: --at --attempt-id --cancel --help --in --project-id --seat --session --text --text-file
+- wake: --at --attempt-id --cancel --help --in --project-id --seat --session --text --text-file --when
 - watch: --after --help --session
 
 ## HTTP
@@ -138,10 +139,10 @@
 - adapters: aistudio-web.dispatch
 - adapters: aistudio-web.efforts
 - adapters: aistudio-web.exe
-- adapters: aistudio-web.file_tools
 - adapters: aistudio-web.handle
 - adapters: aistudio-web.label
 - adapters: aistudio-web.model_catalog
+- adapters: aistudio-web.model_discovery
 - adapters: aistudio-web.models
 - adapters: aistudio-web.new
 - adapters: aistudio-web.parser
@@ -197,6 +198,7 @@
 - adapters: claude.model_discovery
 - adapters: claude.new
 - adapters: claude.parser
+- adapters: claude.reads_all_input
 - adapters: claude.result_cost_cumulative
 - adapters: claude.resume
 - adapters: claude.resume_fail
@@ -259,6 +261,7 @@
 - adapters: gemini-api.vendor
 - adapters: gemini-web
 - adapters: gemini-web.access
+- adapters: gemini-web.access_meta
 - adapters: gemini-web.capabilities
 - adapters: gemini-web.clear_env
 - adapters: gemini-web.default_access
@@ -355,11 +358,21 @@
 - defaults: auto.confirm_dispatch
 - defaults: auto.max_hops
 - defaults: auto.relay
+- defaults: checks
+- defaults: checks.marker
+- defaults: checks.tail_chars
+- defaults: checks.timeout_sec
+- defaults: checks.words
+- defaults: checks.words.failed_row
+- defaults: checks.words.returned
 - defaults: dispatch
 - defaults: dispatch.max_concurrent_workers
+- defaults: evidence
+- defaults: evidence.list
+- defaults: evidence.max_file_bytes
+- defaults: evidence.read
 - defaults: heartbeat
 - defaults: heartbeat.auto_wake
-- defaults: heartbeat.digest_hour
 - defaults: heartbeat.enabled
 - defaults: heartbeat.interval_sec
 - defaults: heartbeat.notice_cooldown_sec
@@ -411,13 +424,38 @@
 - defaults: picker.channels
 - defaults: probe
 - defaults: probe.ignore
-- defaults: probe.inline_budget_bytes
 - defaults: probe.inline_bytes
 - defaults: probe.max_file_bytes
 - defaults: probe.stat_settle_sec
+- defaults: project
+- defaults: project.close_refused
+- defaults: project.close_refused.attempt_mismatch
+- defaults: project.close_refused.blocked
+- defaults: project.close_refused.failed
+- defaults: project.close_refused.failed_gate
+- defaults: project.close_refused.failed_turn
+- defaults: project.close_refused.gate_mismatch
+- defaults: project.close_refused.incomplete_receipt
+- defaults: project.close_refused.inflight_turn
+- defaults: project.close_refused.invalid_receipt
+- defaults: project.close_refused.join
+- defaults: project.close_refused.missing_final_turn
+- defaults: project.close_refused.missing_gate
+- defaults: project.close_refused.pending_continuations
+- defaults: project.close_refused.project_inactive
+- defaults: project.close_refused.project_paused
+- defaults: project.close_refused.queued_turn
+- defaults: project.close_refused.stale_inputs
+- defaults: project.close_refused.unverified_gate
+- defaults: project.goal_chars
 - defaults: prompt
 - defaults: prompt.excerpt_chars
 - defaults: prompt.formats
+- defaults: prompt.formats.check_row
+- defaults: prompt.formats.check_tail
+- defaults: prompt.formats.check_touched
+- defaults: prompt.formats.checks
+- defaults: prompt.formats.checks_returned
 - defaults: prompt.formats.clipped
 - defaults: prompt.formats.entry
 - defaults: prompt.formats.excerpt
@@ -427,6 +465,8 @@
 - defaults: prompt.formats.note
 - defaults: prompt.formats.pin_added
 - defaults: prompt.formats.pin_removed
+- defaults: prompt.formats.proof
+- defaults: prompt.formats.proof_missing
 - defaults: prompt.formats.re
 - defaults: prompt.formats.receipt
 - defaults: prompt.formats.ref
@@ -518,29 +558,36 @@
 - defaults: seat_presets.worker.mcp_tools
 - defaults: seat_presets.worker.receipt
 - defaults: server
+- defaults: server.hub_wait_sec
 - defaults: server.lens_scan_sec
 - defaults: targets
 - defaults: targets.page
 - defaults: trust
 - defaults: turn
-- defaults: turn.live_text_chars
 - defaults: turn.live_tool_chars
-- defaults: turn.lock_poll_sec
-- defaults: turn.probe_debounce_sec
-- defaults: turn.step_label_chars
 - defaults: turn.timeout_sec
 - defaults: turn.words
+- defaults: turn.words.hub_retry
 - defaults: turn.words.look_only
 - defaults: wake
 - defaults: wake.max_pending
 - defaults: wake.min_sec
 - defaults: wake.sweep_sec
+- defaults: wake.when
+- defaults: wake.when.every_sec
+- defaults: wake.when.tail_chars
+- defaults: wake.when.timeout_sec
 - defaults: wake.words
 - defaults: wake.words.failed
 - defaults: wake.words.fire
+- defaults: wake.words.fire_happened
+- defaults: wake.words.fire_not_yet
 - defaults: words
 - defaults: words.ask
 - defaults: words.ask.states
+- defaults: words.live
+- defaults: words.live.other
+- defaults: words.live.tools
 - defaults: words.msg
 - defaults: words.msg.states
 - defaults: words.note
@@ -551,6 +598,9 @@
 - defaults: words.propose
 - defaults: words.propose.ops
 - defaults: words.propose.states
+- defaults: words.reading
+- defaults: words.reading.fold_after
+- defaults: words.reading.rest
 - defaults: words.seat
 - defaults: words.seat.unknown_preset
 - defaults: words.worklog

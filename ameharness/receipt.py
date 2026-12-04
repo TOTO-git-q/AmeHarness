@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 
 from . import config, store, workspace
@@ -167,18 +168,73 @@ def turn_files(hub_dir, session_id, turn_id, cwd):
             confirmed[file["path"]] = file
         else:
             by_provenance[file["provenance"]][file["path"]] = file
-    return (list(confirmed.values()), list(by_provenance["observed_candidate"].values()),
-            list(by_provenance["unknown"].values()))
+    # a version first seen as a candidate and then confirmed by the tool that wrote it is listed once, as confirmed
+    open_ = {name: [file for path, file in files.items() if (confirmed.get(path) or {}).get("sha") != file["sha"]]
+             for name, files in by_provenance.items()}
+    return list(confirmed.values()), open_["observed_candidate"], open_["unknown"]
 
 
 def _clip(text, limit):
     return text if len(text) <= limit else text[:max(0, limit - 1)] + "…"
 
 
+_CAPS = {"items": 20, "item_chars": 160, "decision_chars": 400, "blocker_chars": 200, "cmd_chars": 200,
+         "metric_chars": 40}
+_FILE_LISTS = ("files_changed", "candidate_files", "files_unattributed")
+
+
+def _caps(limits):
+    return {key: max(1, min(cap, int((limits or {}).get(key, cap)))) for key, cap in _CAPS.items()}
+
+
+def brief_files(files, cap):
+    """A file list of at most cap rows: (the files still named one by one, the folders standing for the rest).
+    The fullest folder is folded first, so a cache of hundreds goes before the two sources beside it; while there
+    are still too many rows the deepest one moves into its parent. A folder row says how many files and bytes."""
+    files = list(files or [])
+    if len(files) <= cap:
+        return files, []
+    listed, folded = {}, {}
+    for file in files:
+        listed.setdefault(posixpath.dirname(str(file["path"]).replace("\\", "/")), []).append(file)
+
+    def fold(folder, count, size):
+        row = folded.setdefault(folder, [0, 0])
+        row[0] += count
+        row[1] += size
+
+    while sum(map(len, listed.values())) + len(folded) > cap:
+        full = max(listed, key=lambda folder: (len(listed[folder]), folder.count("/"), folder), default=None)
+        deep = max([*listed, *folded], key=lambda folder: (folder.count("/"), folder))
+        if full is not None and len(listed[full]) > 1 or deep in listed:
+            folder = full if len(listed[full]) > 1 else deep
+            rows = listed.pop(folder)
+            fold(folder, len(rows), sum(int(row.get("size") or 0) for row in rows))
+        else:
+            fold(posixpath.dirname(deep), *folded.pop(deep))
+    named = {id(file) for rows in listed.values() for file in rows}
+    return ([file for file in files if id(file) in named],
+            [{"folder": folder, "files": count, "bytes": size} for folder, (count, size) in sorted(folded.items())])
+
+
+def brief_record(record, limits=None):
+    """A receipt whose file lists a reader can take in: each one over the limit is cut by brief_files and what it
+    folded is stated under "folded". Applied when a receipt is closed and again wherever one is shown to a seat,
+    so a receipt closed before this limit existed reads the same as a new one."""
+    cap = _caps(limits)["items"]
+    out, folded = dict(record), dict(record.get("folded") or {})
+    for key in _FILE_LISTS:
+        rows = record.get(key)
+        if isinstance(rows, list) and len(rows) > cap and all(isinstance(row, dict) and "path" in row for row in rows):
+            out[key], rest = brief_files(rows, cap)
+            folded[key] = [*folded.get(key, []), *rest]
+    if folded:
+        out["folded"] = folded
+    return out
+
+
 def reconcile_receipt(rec, changed, cwd, limits=None, *, candidates=(), unattributed=(), out_dir=None, roots=()):
-    caps = {"items": 20, "item_chars": 160, "decision_chars": 400, "blocker_chars": 200, "cmd_chars": 200,
-            "metric_chars": 40}
-    caps = {key: max(1, min(cap, int((limits or {}).get(key, cap)))) for key, cap in caps.items()}
+    caps = _caps(limits)
     cut = set()
 
     def short(value, cap, field):
@@ -344,6 +400,7 @@ def receipt_close(hub_dir, session_id, turn, status, reply, *, rc=None, usage=No
             base.update(claimed_receipt_status=claimed, effective_delivery_status=effective)
             checked.update(details, status=effective, claimed_receipt_status=claimed, process_exit_code=rc,
                            effective_delivery_status=effective)
+            checked = brief_record(checked, policy.get("limits"))
             return render_receipt(checked), {
                 **base, "receipt": checked, "receipt_source": source}
     failed = base["effective_delivery_status"] == "failed"
@@ -352,6 +409,7 @@ def receipt_close(hub_dir, session_id, turn, status, reply, *, rc=None, usage=No
         base["effective_delivery_status"] = "invalid_receipt"
     details.update(claimed_receipt_status=None, process_exit_code=rc,
                    effective_delivery_status=base["effective_delivery_status"])
+    details = brief_record(details, policy.get("limits"))
     if failed:
         return "", {**base, "receipt": {"status": "no_receipt", **details}}
     message = (policy.get("words", {}).get("invalid") or "Invalid receipt ({reason}). Raw reply at {raw}")

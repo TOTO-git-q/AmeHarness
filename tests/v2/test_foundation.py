@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import pytest
 
-from ameharness import adapters, config, contracts, facade, files, inbox, store, workspace
+from ameharness import adapters, config, contracts, evidence, facade, files, inbox, markers, store, workspace
 
 
 @pytest.fixture
@@ -299,6 +299,34 @@ def test_workspace_locks_are_atomic_across_sessions(foundation, tmp_path):
     assert workspace.acquire_workspace_lock(hub, "next", "t-1", "w", child)["acquired"]
 
 
+def test_a_lock_outlives_its_runner_while_the_cli_it_started_still_runs(foundation):
+    hub, tree, sid = foundation
+    turn = store.admit_turn(hub, sid, "worker", text="work")["turn"]
+    # the runner is gone (no process started at that instant); the CLI it started is this very process
+    assert workspace.acquire_workspace_lock(hub, sid, turn["id"], "worker", tree, pid=os.getpid(), pid_ctime=1)["ok"]
+    with store.write_transaction(hub) as db:
+        db.execute("UPDATE turns SET harness_pid=?, harness_ctime=? WHERE id=?",
+                   (os.getpid(), workspace.process_create_time(os.getpid()), turn["id"]))
+    assert workspace.acquire_workspace_lock(hub, sid, "other", "w", tree)["waiting_on"]["turn_id"] == turn["id"]
+    with store.write_transaction(hub) as db:
+        db.execute("UPDATE turns SET harness_pid=NULL WHERE id=?", (turn["id"],))
+    assert workspace.acquire_workspace_lock(hub, sid, "other", "w", tree)["acquired"]
+
+
+def test_a_change_seen_while_another_turn_holds_the_folder_is_that_turns_work(foundation):
+    hub, tree, sid = foundation
+    worker = store.admit_turn(hub, sid, "worker", text="work")["turn"]["id"]
+    workspace.probe(hub, sid)
+    assert workspace.acquire_workspace_lock(hub, sid, worker, "worker", tree)["ok"]
+    (tree / "made.txt").write_text("by the worker", encoding="utf-8")
+    # another seat's turn starts meanwhile and looks at the folder before it runs
+    seen = workspace.probe(hub, sid, cause=contracts.STEP_OUTSIDE)
+    assert [(f["provenance"], f["observed_turn"]) for f in seen["candidate_files"]] == [("observed_candidate", worker)]
+    assert not seen["unknown_files"]
+    from ameharness import receipt
+    assert [f["path"] for f in receipt.turn_files(hub, sid, worker, tree)[1]] == ["made.txt"]
+
+
 def test_reused_pid_and_windows_canonical_path(foundation):
     hub, tree, sid = foundation
     assert workspace.acquire_workspace_lock(hub, sid, "old", "w", tree, pid=os.getpid(), pid_ctime=1)["ok"]
@@ -496,6 +524,59 @@ def test_result_only_usage_distinguishes_agy_from_gemini_web():
     ]
     del result["result"]["usage"]
     assert web.feed(result) == [("final", "answer", {})]
+
+
+def test_a_claude_result_is_the_answer_only_once_its_background_work_is_over():
+    def finals(parser, line):
+        return [(value, data) for event, value, data in parser.feed(line) if event == "final"]
+
+    def result(text):
+        return {"type": "result", "subtype": "success", "result": text}
+
+    parser = adapters.MessageStream()
+    parser.feed({"type": "assistant", "message": {"content": [{"type": "text", "text": "starting"}]}})
+    parser.feed({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "b"}]})
+    parser.feed({"type": "system", "subtype": "task_started", "task_id": "b", "is_backgrounded": True})
+    parser.feed({"type": "system", "subtype": "task_started", "task_id": "f", "is_backgrounded": False})
+    assert finals(parser, result("started")) == [("started", {"background": 1})]
+    parser.feed({"type": "system", "subtype": "task_updated", "task_id": "b", "patch": {"status": "completed"}})
+    assert finals(parser, result("its own list still names it")) == [("its own list still names it", {"background": 1})]
+    parser.feed({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+    assert finals(parser, result("finished")) == [("finished", {})]
+    # a resumed CLI opens with an empty result before the agent has said anything: nothing was answered
+    assert finals(adapters.MessageStream(), result("")) == [("", {"opening": True})]
+
+
+def test_citations_in_a_reply_and_in_what_it_shows_are_checked_against_the_files(tmp_path):
+    (tmp_path / "code.js").write_text("const a = 1;\nconst day = 14;\n", encoding="utf-8")
+    shown = tmp_path / "report.md"
+    shown.write_text("`code.js:1`「const a = 1」 and `code.js:1-2`「day = 14」 and `code.js:2`「not there」 `gone.js:1`「x」",
+                     encoding="utf-8")
+    policy = {"read": [".md"], "max_file_bytes": 10000, "list": 5}
+    proof = evidence.check("as said: `code.js:2`「const day」", [str(shown)], [tmp_path], policy)
+    assert (proof["cited"], proof["held"]) == (5, 3)
+    assert [(row["in"], row["at"], row["why"]) for row in proof["missing"]] == [
+        ("report.md", "code.js:2", "text not on that line"), ("report.md", "gone.js:1", "no such file")]
+    assert evidence.check("nothing is cited here", [], [tmp_path], policy) == {}
+
+
+def test_a_session_keeps_only_its_own_marker_changes_and_reads_the_rest_from_the_kit():
+    kit = markers.marker_specs({}, include_acts=True)
+    assert "show" in kit
+    older = {"markers": {"worklog": kit["worklog"]}}        # a session created before the kit had `show`
+    assert "show" in markers.marker_specs(older, include_acts=True)
+    assert "show" not in markers.marker_specs({"markers": {"show": None}}, include_acts=True)
+
+
+def test_a_claude_call_inside_a_sub_agent_is_marked_so_its_size_is_not_the_conversations():
+    parser = adapters.MessageStream()
+
+    def call(**extra):
+        row = {"type": "assistant", "message": {"content": [], "usage": {"input_tokens": 5, "cache_read_input_tokens": 70}}, **extra}
+        return [data for name, _, data in parser.feed(row) if name == "usage"][0]
+
+    assert "side" not in call() and call()["cache_read"] == 70
+    assert call(parent_tool_use_id="a")["side"] is True
 
 
 def test_claude_subagent_lifecycle():

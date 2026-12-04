@@ -3,7 +3,7 @@
 import re
 import textwrap
 
-from .config import dflt
+from .config import dflt, merge_defaults
 
 _FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})([^\r\n]*)$")
 _QUOTE = re.compile(r"^ {0,3}>[ \t]?")
@@ -12,10 +12,16 @@ _PROPOSE = re.compile(r"^(.*?)\s*=>\s*@([A-Za-z0-9_-]+)\s*[:：]?\s*(.*)$", re.S
 _NEWLINE = re.compile(r"\r\n?|\n")
 
 
+def session_markers(session=None, hub_dir=None):
+    """The kit's markers with the session's own on top. A session names only what it changes (a null removes one),
+    so a marker the kit gains later is known to every session, the ones created before it included."""
+    kit = dflt("markers", fallback={}, hub_dir=hub_dir) or {}
+    own = (session or {}).get("markers")
+    return merge_defaults(kit, own) if isinstance(own, dict) else kit
+
+
 def marker_specs(session=None, *, include_acts=False, hub_dir=None):
-    specs = (session or {}).get("markers")
-    if not isinstance(specs, dict):
-        specs = dflt("markers", fallback={}, hub_dir=hub_dir)
+    specs = session_markers(session, hub_dir)
     return {name.lower(): spec for name, spec in specs.items()
             if not name.startswith("_") and isinstance(spec, dict)
             and (include_acts or spec.get("act") is not True)}

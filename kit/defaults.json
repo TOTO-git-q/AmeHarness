@@ -7,8 +7,7 @@
     "ignore": [".git/", "node_modules/", "__pycache__/", ".venv/", "*.pyc", ".DS_Store", "Thumbs.db",
                "target/", ".next/", "dist/", "build/", "out/", ".nuxt/", ".turbo/", ".cache/", "coverage/"],
     "max_file_bytes": 67108864,
-    "inline_bytes": 1048576,
-    "inline_budget_bytes": 268435456
+    "inline_bytes": 1048576
   },
   "rail": {
     "_doc": "What the file rail offers. ignore: scratch that is never a deliverable (gitignore-flavoured, matched on every path component). out_depth: from a turn's own out/ folder only files this many levels down (1 = what it put at the top; the test temp, caches and code copies it worked in stay out). title_chars: a task card's title length. untracked_title: the card for changes no turn made (someone edited files by hand, a merge).",
@@ -17,6 +16,46 @@
     "out_depth": 1,
     "title_chars": 80,
     "untracked_title": "外部改动"
+  },
+  "evidence": {
+    "_doc": "Citations the kernel checks when a turn is settled (ameharness/evidence.py): `path:line`「text on that line」 in the reply and in the files the reply shows. read: endings of shown files that are read for citations. max_file_bytes: a shown file larger than this is not read. list: how many failed citations are kept on the reply.",
+    "read": [".md", ".txt"],
+    "max_file_bytes": 4194304,
+    "list": 20
+  },
+  "checks": {
+    "_doc": "Lines `[check] command` become project acceptance criteria. On hand-back the board runs the commands in the seat's workspace and records gate evidence. The project's retry budget limits automatic returns. marker: the line marker. timeout_sec: one command's limit. tail_chars: how much of a command's last output is shown. words.returned = what the board says to the seat when it hands the work back ({failed} = the failing checks, each rendered with words.failed_row).",
+    "marker": "check",
+    "timeout_sec": 900,
+    "tail_chars": 2000,
+    "words": {
+      "returned": "（黑板）你交回的活没过工单里的检查，所以还没有交给派活的人。没过的检查和它们最后的输出：\n\n{failed}\n\n接着修到这些检查通过，再照原来工单的要求交回。如果你认为错的是检查本身，或者检查和工单的要求互相矛盾，不要改检查去迁就结果：写明理由，单起一行 `[ask] 要定的事`（交回执的席位把状态写成 blocked），黑板就不再退回，直接交给派活的人定。",
+      "failed_row": "✗ {command}（退出码 {exit_code}，{seconds} 秒）\n{tail}"
+    }
+  },
+  "project": {
+    "_doc": "goal_chars: maximum length of the first line of a work order used as its project goal. close_refused: what the board says when it will not close a work order, one phrase per blocking reason (join = the separator); a reason without a phrase is shown by its code.",
+    "goal_chars": 400,
+    "close_refused": {
+      "join": "；",
+      "failed_gate": "工单里有检查没过",
+      "stale_inputs": "检查跑完以后工作区的文件又改过，要重新交回让黑板再跑一遍检查",
+      "missing_gate": "工单里有检查还没跑过",
+      "gate_mismatch": "有检查的命令或目录和工单里写的对不上",
+      "unverified_gate": "有检查不是黑板自己跑的",
+      "inflight_turn": "这张工单还有回合在跑",
+      "queued_turn": "这张工单还有排队没开工的回合",
+      "pending_continuations": "这张工单还挂着没执行的后续安排",
+      "project_paused": "这张工单被暂停了",
+      "project_inactive": "这张工单已经不在进行中",
+      "failed_turn": "这张工单最后一个回合失败了",
+      "failed": "这张工单最后一个回合报的是失败",
+      "blocked": "这张工单最后一个回合报的是卡住（blocked）",
+      "invalid_receipt": "这张工单最后一个回合的回执不合格",
+      "incomplete_receipt": "这张工单最后一个回合没有报做完",
+      "attempt_mismatch": "这张工单已经换了一轮尝试",
+      "missing_final_turn": "这张工单还没有回合交回过"
+    }
   },
   "prompt": {
     "recent": 40,
@@ -32,6 +71,13 @@
       "step": " · step {step}",
       "excerpt": " 「{excerpt}」",
       "clipped": "{text}…",
+      "proof": "  ⟦黑板核过⟧ 引用 {cited} 条，在文件里对上 {held} 条{missing}",
+      "proof_missing": "；对不上的：{items}",
+      "checks": "  ⟦黑板跑了工单里的检查⟧ {passed}/{total} 通过{returned}{rows}",
+      "checks_returned": "；没过的已由黑板退回给它接着修，暂时不用你管",
+      "check_row": "\n    {mark} {command}（退出码 {exit_code}，{seconds} 秒）{touched}{tail}",
+      "check_touched": " 〔它这一轮改过这条检查用到的 {files}〕",
+      "check_tail": "\n{tail}",
       "note": " — {note}",
       "image": " ({image})",
       "pin_added": "+ {entry}",
@@ -52,7 +98,6 @@
     "interval_sec": 60,
     "auto_wake": false,
     "quiet_hours": [22, 7],
-    "digest_hour": 7,
     "notice_cooldown_sec": 3600,
     "rules": {
       "consensus": {
@@ -165,8 +210,7 @@
       "prefer_harnesses": []
     }
   },
-  "turn": {"timeout_sec": 3600, "probe_debounce_sec": 0.6, "lock_poll_sec": 0.5,
-           "live_text_chars": 4000, "live_tool_chars": 400, "step_label_chars": 120,
+  "turn": {"timeout_sec": 3600, "live_tool_chars": 400,
            "words": {
              "_doc": "hub_retry: sent to a seat whose turn the hub itself cut short (it could not write in time); the turn is given once more with these words. look_only: added to the prompt of a turn that runs without the workspace because the person is waiting on the seat while another seat's turn holds it ({holder} = that seat's name).",
              "hub_retry": "（黑板提示）你上一轮是被黑板自己的故障打断的（它一时写不进数据库），不是你或模型的问题。请从断掉的地方接着做完，已经做完的不用重做。", "look_only": "（黑板提示）工作区现在被「{holder}」占着，而人在等你回话，所以这一轮先让你开始：你只能读文件，不能改文件也不能跑命令。先回答人。需要动手的事留到它结束之后再做，可以用 `[hb] wake` 给自己定个闹钟，或者直接告诉人你等它结束再做。"
@@ -333,7 +377,7 @@
   "act": {
     "_doc": "Reply acts ([hb] lines / ```hb blocks, ARCHITECTURE 8.14): seats = who may act ($lead = session.lead); commands = allowed CLI subcommands; deny_flags = rejected flags (--from would let a seat speak as someone else); mark lets the lead keep the board tidy itself (close answered questions, accept or drop pins, pin / veto / ack decisions; the person asked for that on 2026-11-29 and can still undo any of it); sender = who posts the failure notes.",
     "seats": ["$lead"],
-    "commands": ["seat", "fork", "run", "post", "mark", "stop", "wake"],
+    "commands": ["seat", "fork", "run", "post", "mark", "stop", "wake", "project"],
     "deny_flags": ["--delete", "--from"],
     "sender": "黑板",
     "words": {
@@ -348,12 +392,15 @@
     "status_words": {"failed": "失败", "stopped": "停止", "timeout": "超时"}
   },
   "wake": {
-    "_doc": "Alarms a seat sets to carry on later by itself (hb wake --in 30m --text …; ARCHITECTURE 8.22). min_sec = the earliest an alarm may fire after it is set; max_pending = alarms one seat may have waiting; sweep_sec = how often the server looks for due alarms. words.fire = what the board says to the seat when its alarm goes off ({text} the alarm's text, {at} the time it was set for); words.failed = the note to the person when the turn could not start.",
+    "_doc": "Alarms a seat sets to carry on later by itself (hb wake --in 30m --text …; ARCHITECTURE 8.22). min_sec = the earliest an alarm may fire after it is set; max_pending = alarms one seat may have waiting; sweep_sec = how often the server looks for due alarms. words.fire = what the board says to the seat when its alarm goes off ({text} the alarm's text, {at} the time it was set for); words.failed = the note to the person when the turn could not start. An alarm set with --when \"command\" waits for something to happen: the server runs the command where the seat works (when.every_sec apart, each run at most when.timeout_sec; no model is involved) and exit code 0 sets the alarm off (words.fire_happened); its time is then the latest it goes off, the thing having happened or not (words.fire_not_yet; {command} = the command, {exit_code} and {output} = what its last run returned and the last when.tail_chars characters it printed, so that a command that never could run explains itself).",
     "min_sec": 60,
     "max_pending": 3,
     "sweep_sec": 10,
+    "when": {"every_sec": 30, "timeout_sec": 30, "tail_chars": 400},
     "words": {
       "fire": "⏰ 你定的 {at} 的闹钟到了：{text}\n接着做；做完或者需要人拍板时再告诉阿P。要继续等，再定一个闹钟。",
+      "fire_happened": "⏰ 你等的事有结果了（`{command}` 退出码 0）：{text}\n接着做；做完或者需要人拍板时再告诉阿P。",
+      "fire_not_yet": "⏰ 到 {at} 了，你等的事还没有结果：{text}\n黑板一直在跑 `{command}`，最后一次退出码 {exit_code}，输出：\n{output}\n先看卡在哪：是还在跑、已经坏了，还是这条命令本身跑不起来。还要等就再定一个；不该再等就换办法或者告诉阿P。",
       "failed": "闹钟没能叫醒席位：{error}"
     }
   },

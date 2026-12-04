@@ -83,20 +83,20 @@ def test_checkpoint_version_validation_and_owner_handoff(board):
     assert error.value.status == 404
 
 
-def test_gate_bytes_are_rechecked_without_probe_and_evidence_is_immutable(board):
+def test_gate_evidence_is_immutable_and_its_workspace_step_is_rechecked(board):
     hub, cwd = board
     pid = project(hub, acceptance=[{"id": "tests", "command": "pytest"}])
     source = cwd / "logic.py"
     source.write_text("alpha", encoding="utf-8")
-    snapshot = engine.capture_gate_inputs(hub, cwd)
-    gate = engine.record_gate_evidence(hub, pid, "tests", "pytest", 0, cwd, evidence_id="g1", **snapshot)
+    gate = engine.record_gate_evidence(hub, pid, "tests", "pytest", 0, cwd, evidence_id="g1")
+    snapshot = {key: gate[key] for key in ("input_manifest", "content_sha256")}
+    step, = rows(hub, "steps")
+    assert gate["input_manifest"] == {"cwd": str(cwd.resolve()), "step": step["n"]}
     assert gate["verified_execution"] is False
     assert engine.is_gate_valid(hub, gate["id"])
     assert engine.close_project(hub, "main", pid)["blocking_reasons"] == ["unverified_gate"]
     assert engine.record_gate_evidence(hub, pid, "tests", "pytest", 0, cwd, evidence_id="g1", **snapshot) == gate
-    original = source.stat()
-    source.write_text("omega", encoding="utf-8")
-    os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+    source.write_text("omega changed", encoding="utf-8")
     assert not engine.is_gate_valid(hub, gate["id"])
     assert not engine.can_close_project(hub, pid)
     with pytest.raises(BoardError) as error:
@@ -125,24 +125,23 @@ def update_head(cwd, message):
     return object_id
 
 
-def test_git_gate_binds_head_index_and_workspace(board):
+def test_a_commit_with_unchanged_file_contents_leaves_the_gate_current_and_can_close(board):
     hub, cwd = board
     git(cwd, "init")
     source = cwd / "a.py"
     source.write_text("1", encoding="utf-8")
     git(cwd, "add", "a.py")
     head = update_head(cwd, "base")
-    pid = project(hub)
-    gate = engine.record_gate_evidence(hub, pid, "c", "test", 0, cwd)
-    assert gate["git_commit"] == head
     source.write_text("2", encoding="utf-8")
+    pid = project(hub, acceptance=["tests"])
+    gate = engine.run_project_gate(hub, "main", pid, criterion_id="tests", cwd=cwd, command="exit 0")
+    steps = rows(hub, "steps")
     git(cwd, "add", "a.py")
-    source.write_text("1", encoding="utf-8")
-    assert not engine.is_gate_valid(hub, gate["id"])
-    git(cwd, "reset", "HEAD", "--", "a.py")
+    assert update_head(cwd, "new head") != head
     assert engine.is_gate_valid(hub, gate["id"])
-    update_head(cwd, "new head")
-    assert not engine.is_gate_valid(hub, gate["id"])
+    assert not engine.get_project(hub, pid)["gate_evidence"][0]["stale"]
+    assert engine.close_project(hub, "main", pid)["closed"]
+    assert rows(hub, "steps") == steps
 
 
 def test_git_state_capsule_tracks_index_and_worktree(board):
@@ -174,7 +173,7 @@ def test_git_state_capsule_tracks_index_and_worktree(board):
     assert workspace.git_state_capsule(cwd)["branch"] is None
 
 
-def test_checkpoint_capsule_preserves_verified_gate_across_noop_read(board):
+def test_a_later_turn_leaves_a_check_valid_until_a_file_under_it_changes(board):
     hub, cwd = board
     git(cwd, "init", "-b", "work")
     (cwd / "code.txt").write_text("work\n", encoding="utf-8")
@@ -192,18 +191,19 @@ def test_checkpoint_capsule_preserves_verified_gate_across_noop_read(board):
     gate = engine.run_project_gate(hub, "main", pid, criterion_id="tests", cwd=cwd,
                                    command=[sys.executable, "-c", "assert open('code.txt').read() == 'work\\n'"])
     assert gate["passed"] and gate["turn_id"] == work_id
-    read_id, read = settle("reader")
-    assert read["checkpoint_version"] == work["checkpoint_version"] == 1
+    read_id, _ = settle("reader")
     assert engine.on_turn_finished(hub, "main", read_id)["dedup"]
+    engine.record_checkpoint(hub, pid, {"next": "review"})
     saved = engine.get_project(hub, pid)
+    assert saved["checkpoint"]["last_turn"]["turn_id"] == read_id
     assert saved["checkpoint"]["git_capsule"] == workspace.git_state_capsule(cwd)
+    assert saved["checkpoint"]["git_capsule"]["head_commit"] == head
     assert saved["checkpoint"]["gate_summary"] == [
-        {"criterion_id": "tests", "passed": True, "verified_execution": True, "head_commit": head}]
+        {"criterion_id": "tests", "passed": True, "verified_execution": True}]
     assert not saved["gate_evidence"][0]["stale"] and engine.can_close_project(hub, pid)
 
     (cwd / "changed.txt").touch()
-    changed_id, changed = settle("reader")
-    assert changed["checkpoint_version"] == 2
+    changed_id, _ = settle("reader")
     saved = engine.get_project(hub, pid)
     assert saved["checkpoint"]["last_turn"]["turn_id"] == changed_id
     assert saved["checkpoint"]["git_capsule"]["untracked_files"] == ["changed.txt"]
@@ -671,25 +671,17 @@ def test_critic_silent_limits_escalation_and_idempotent_settlement(board):
                                                        "re": ask["seq"]}}
 
 
-def test_verified_gate_detects_mutation_exit_and_checkpoint_changes(board):
+def test_verified_gate_records_exit_and_the_latest_run_decides_closure(board):
     hub, cwd = board
     pid = project(hub, acceptance=["tests"])
     turn = store.admit_turn(hub, "main", "worker", project_id=pid, attempt_id="a1")["turn"]
     finish(hub, turn["id"])
     engine.on_turn_finished(hub, "main", turn["id"])
-    source = cwd / "logic.txt"
-    source.write_text("before", encoding="utf-8")
 
     def run(code, **kwargs):
         return engine.run_project_gate(hub, "main", pid, criterion_id="tests", cwd=cwd,
                                        command=[sys.executable, "-c", code], **kwargs)
 
-    changed = run("from pathlib import Path; Path('logic.txt').write_text('after'); print('mutated')",
-                  input_paths=["logic.txt"])
-    assert changed["exit_code"] == 0 and "mutated" in changed["output_tail"]
-    assert changed["verified_execution"] and changed["stale"] and not changed["passed"]
-    assert engine.close_project(hub, "main", pid)["blocking_reasons"] == ["stale_inputs"]
-    assert engine.get_project(hub, pid)["checkpoint"]["stale"]
     failed = run("print('failed'); raise SystemExit(7)")
     assert failed["exit_code"] == 7 and "failed" in failed["output_tail"]
     assert engine.close_project(hub, "main", pid)["blocking_reasons"] == ["failed_gate"]
@@ -699,15 +691,45 @@ def test_verified_gate_detects_mutation_exit_and_checkpoint_changes(board):
     assert verified["passed"] and verified["attempt_id"] == "a1" and verified["turn_id"] == turn["id"]
     assert verified["output_tail"].rstrip().endswith("tail") and len(verified["output_tail"]) <= 65536
     assert engine.can_close_project(hub, pid)
-    engine.record_checkpoint(hub, pid, {"next": "review"})
-    assert engine.close_project(hub, "main", pid)["blocking_reasons"] == ["stale_checkpoint"]
-    run("print('refreshed')")
-    source.write_text("changed again", encoding="utf-8")
-    assert engine.get_project(hub, pid)["gate_evidence"][-1]["stale"]
-    assert engine.close_project(hub, "main", pid)["blocking_reasons"] == ["stale_inputs"]
-    run("print('verified')")
     assert engine.close_project(hub, "main", pid)["status"] == "completed"
     assert engine.close_project(hub, "main", pid)["closed"]
+
+
+def test_a_gate_that_writes_to_the_workspace_can_pass_and_uses_the_step_after_it_runs(board):
+    hub, cwd = board
+    pid = project(hub, acceptance=["tests"])
+    gate = engine.run_project_gate(hub, "main", pid, criterion_id="tests", cwd=cwd, command=[
+        sys.executable, "-c", "from pathlib import Path; Path('logic.txt').write_text('after'); print('wrote file')"])
+    changed, = rows(hub, "step_files")
+    assert changed["path"] == str((cwd / "logic.txt").resolve())
+    assert gate["input_manifest"] == {"cwd": str(cwd.resolve()), "step": changed["step_n"]}
+    assert gate["exit_code"] == 0 and "wrote file" in gate["output_tail"]
+    assert gate["verified_execution"] and gate["passed"] and not gate["stale"]
+    assert engine.is_gate_valid(hub, gate["id"])
+    assert engine.close_project(hub, "main", pid)["closed"]
+
+
+def test_close_probes_for_hand_edits_and_only_changes_under_the_gate_cwd_make_it_stale(board):
+    hub, cwd = board
+    scope, sibling = cwd / "parts", cwd / "parts-extra"
+    scope.mkdir()
+    sibling.mkdir()
+    source = scope / "logic.txt"
+    source.write_text("before", encoding="utf-8")
+    pid = project(hub, acceptance=[{"id": "tests", "cwd": scope.name}])
+    engine.record_checkpoint(hub, pid, {"next": "Review the checked files"})
+    gate = engine.run_project_gate(hub, "main", pid, criterion_id="tests", cwd=scope, command="exit 0")
+    (sibling / "logic.txt").write_text("elsewhere", encoding="utf-8")
+    workspace.probe(hub, "main")
+    assert engine.is_gate_valid(hub, gate["id"])
+    count = len(rows(hub, "steps"))
+    source.write_text("changed after the check", encoding="utf-8")
+    assert len(rows(hub, "steps")) == count
+    assert engine.close_project(hub, "main", pid)["blocking_reasons"] == ["stale_inputs"]
+    assert len(rows(hub, "steps")) > count
+    saved = engine.get_project(hub, pid)
+    assert saved["gate_evidence"][0]["stale"] and saved["checkpoint"]["stale"]
+    assert not engine.is_gate_valid(hub, gate["id"])
 
 
 def test_failed_turn_blocks_closure_and_force_is_explicit(board):
