@@ -83,7 +83,8 @@
       "pin_added": "+ {entry}",
       "pin_removed": "− {entry}",
       "seat": "- {fields}",
-      "seat_sep": " · "
+      "seat_sep": " · ",
+      "seat_quota": "这家的额度已用 {percent}%"
     }
   },
   "auto": {"relay": true, "max_hops": 8, "confirm_dispatch": false},
@@ -146,9 +147,9 @@
     "critic": {"cooldown_sec": 14400, "max_per_day": 4, "max_quota_ratio": 0.95}
   },
   "seat": {"access": "write", "scope": "addressed", "worktree": false,
-           "lease_policy": {"rotate_on_compact": true, "max_ctx_ratio": 0.6}},
+           "lease_policy": {"max_ctx_ratio": 0.6}},
   "lead_mounts": ["kit/lead.md", "kit/harnesses.md"],
-  "lead_seat": {"id": "lead", "preset": "lead", "label": "Lead", "scope": "all", "lease_policy": {"rotate_on_compact": true, "max_ctx_ratio": 0.6},
+  "lead_seat": {"id": "lead", "preset": "lead", "label": "Lead", "scope": "all", "lease_policy": {"max_ctx_ratio": 0.6},
                 "access_prefer": ["coord", "read"], "effort_prefer": []},
   "seat_presets": {
     "_doc": "Named seat templates. Creating or patching a seat with a preset copies its atomic fields into seats.json. Explicit seat fields take precedence, and auto_policy overrides individual keys. Seats with no preset keep the regular defaults.",
@@ -405,8 +406,9 @@
     }
   },
   "server": {
-    "_doc": "hub_wait_sec: how long a read or a write waits for the hub database before it gives up. The bundled SQLite keeps writers out while anything reads, so a short wait turned a busy moment into a lost turn (2026-12-04: three in a row at 2 s).",
+    "_doc": "hub_wait_sec: how long a read or a write waits for the hub database or a blocked atomic file replacement before it gives up. hub_replace_retry_sec: time between attempts to replace a file after a permission error. The bundled SQLite keeps writers out while anything reads, so a short wait turned a busy moment into a lost turn (2026-12-04: three in a row at 2 s).",
     "lens_scan_sec": 10,
-    "hub_wait_sec": 30
+    "hub_wait_sec": 30,
+    "hub_replace_retry_sec": 0.05
   }
 }

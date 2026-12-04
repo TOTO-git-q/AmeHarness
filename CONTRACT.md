@@ -38,7 +38,7 @@
 - recover: --help --session
 - release: --help --reason --seat --session
 - restore: --help --paths --session n
-- run: --allow-prose --attempt-id --detach --effort --fresh --help --model --project-id --re --refs --seat --session --text --text-file --timeout --wait
+- run: --allow-prose --attempt-id --detach --effort --fresh --full --help --model --project-id --re --refs --seat --session --text --text-file --timeout --wait
 - seat: --access --clear-queue --cwd --delete --effort --force --harness --help --id --json --label --model --no-worktree --preset --receipt --scope --seat --session id
 - serve: --help --port
 - session: --help --lead-seat --no-confirm-dispatch --session
@@ -394,7 +394,6 @@
 - defaults: lead_seat.label
 - defaults: lead_seat.lease_policy
 - defaults: lead_seat.lease_policy.max_ctx_ratio
-- defaults: lead_seat.lease_policy.rotate_on_compact
 - defaults: lead_seat.preset
 - defaults: lead_seat.scope
 - defaults: markers
@@ -471,6 +470,7 @@
 - defaults: prompt.formats.receipt
 - defaults: prompt.formats.ref
 - defaults: prompt.formats.seat
+- defaults: prompt.formats.seat_quota
 - defaults: prompt.formats.seat_sep
 - defaults: prompt.formats.step
 - defaults: prompt.formats.tag
@@ -504,7 +504,6 @@
 - defaults: seat.access
 - defaults: seat.lease_policy
 - defaults: seat.lease_policy.max_ctx_ratio
-- defaults: seat.lease_policy.rotate_on_compact
 - defaults: seat.scope
 - defaults: seat.worktree
 - defaults: seat_presets
@@ -558,6 +557,7 @@
 - defaults: seat_presets.worker.mcp_tools
 - defaults: seat_presets.worker.receipt
 - defaults: server
+- defaults: server.hub_replace_retry_sec
 - defaults: server.hub_wait_sec
 - defaults: server.lens_scan_sec
 - defaults: targets

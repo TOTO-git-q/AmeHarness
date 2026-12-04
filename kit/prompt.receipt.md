@@ -11,4 +11,5 @@
 - metrics：测出来的数，value 只能是数字。
 - commands：跑过的关键命令和它们的退出码。
 - blocker：in_progress 可写还剩什么，blocked / failed 写原始报错或卡住的原因，200 字以内。done 时写空字符串。
+- 你是只读席位、写不了文件（连本轮产出目录也写不了）时，这不算卡住：工单要的报告直接写进 completed 和 decisions，status 照实填 done。写超了字数黑板会在黑板上截短，但你写的全文它留着，并在回执里指给读的人看。
 - 改了哪些文件由黑板自己核对，不用你报。除了 decisions，你的解释、思考和日志不会进黑板，也不要用 [worklog] [pin] [ask] 这类标记或 hb post / say 往黑板上写字。

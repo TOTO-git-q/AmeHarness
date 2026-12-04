@@ -85,6 +85,24 @@ def test_schema_and_runtime_pragmas(tmp_path):
         "synchronous": "FULL", "wal_bug_mitigated": store.journal_mode_for_runtime() == "DELETE"}
 
 
+def test_an_atomic_write_retries_two_permission_errors_before_publishing(tmp_path, monkeypatch):
+    path = tmp_path / "output.txt"
+    replace = os.replace
+    attempted = []
+
+    def briefly_locked(source, destination):
+        attempted.append(destination)
+        if len(attempted) <= 2:
+            raise PermissionError("destination is open")
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", briefly_locked)
+    config.atomic_write(path, b"published")
+    assert attempted == [path, path, path]
+    assert path.read_bytes() == b"published"
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_simultaneous_process_bootstrap(tmp_path):
     code = ("from contextlib import closing\nfrom ameharness import store\nimport sys\n"
             "with closing(store.connect(sys.argv[1])) as c:\n"

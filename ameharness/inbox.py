@@ -41,6 +41,9 @@ def _mark(hub_dir, sid, body, sender, db):
         if isinstance(policy, dict) and policy.get("on") and state not in policy["on"]:
             allowed.discard(name)
     if not isinstance(op, str) or op not in allowed:
+        # Asking for what already is so (closing a question that is closed) changes nothing and is no error.
+        if isinstance(op, str) and TRANSITIONS.get(kind, {}).get(op, (None, None))[1] == state:
+            return {"unchanged": state}
         operations = sorted(allowed)
         raise BoardError(f"invalid mark {op!r} for {kind} in state {state}; "
                          f"allowed operations: {', '.join(operations) or 'none'}", 400, allowed_ops=operations)

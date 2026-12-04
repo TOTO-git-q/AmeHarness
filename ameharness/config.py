@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 
 from .contracts import BoardError
@@ -115,6 +116,21 @@ def atomic_write(path, data: bytes):
     try:
         with staging:
             staging.write(data)
-        os.replace(staging.name, path)
+        try:
+            os.replace(staging.name, path)
+        except PermissionError:
+            policy = dflt("server")
+            deadline = time.monotonic() + float(policy["hub_wait_sec"])
+            interval = float(policy["hub_replace_retry_sec"])
+            while (remaining := deadline - time.monotonic()) > 0:
+                time.sleep(min(interval, remaining))
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    os.replace(staging.name, path)
+                    return
+                except PermissionError:
+                    continue
+            raise
     finally:
         Path(staging.name).unlink(missing_ok=True)

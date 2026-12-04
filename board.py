@@ -22,8 +22,8 @@ from ameharness.facade import (
 from ameharness.files import fs_locate, load_steps, manual_step, resolve, restore, targets, upload
 
 
-def out(obj) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False, indent=1) + '\n')
+def out(obj, *, compact=False) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, indent=None if compact else 1) + '\n')
     sys.stdout.flush()
 
 
@@ -104,6 +104,7 @@ def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
     wait_mode = p.add_mutually_exclusive_group()
     wait_mode.add_argument('--detach', action='store_true')
     wait_mode.add_argument('--wait', action='store_true')
+    p.add_argument('--full', action='store_true')
     p.add_argument('--allow-prose', action='store_true',
                    help='a receipt seat (8.20) may answer this turn in free text, marked untrusted')
     p = sub.add_parser('wake', parents=[common], help='an alarm: the seat (default: you, or the lead) carries on later')
@@ -266,23 +267,28 @@ def _execute_cli(a, emit=out, sid=None, cwd=None):
                        allow_prose=bool(getattr(a, 'allow_prose', False)),
                        delivery_id=delivery_id, project_id=a.project_id, attempt_id=a.attempt_id)
         if t.get('approval_pending'):
-            if a.wait:
-                t = {**t, 'ok': False, **facade.delivery_verdict({'status': 'approval_pending'})}
-            emit(t)
-            return 1 if a.wait else 0
-        if a.wait and (t.get('queued') or t.get('status') in INFLIGHT):
-            t = wait_for_delivery(sid, a.seat, {**t, 'delivery_id': delivery_id})
-        if t.get('queued'):
-            emit({**t, 'ok': not a.wait, 'turn': None, **(facade.delivery_verdict(t) if a.wait else {})})
-            return 1 if a.wait else 0
-        verdict = facade.delivery_verdict(t) if a.wait else {}
-        outcome = turn_delivery_status(t)
-        if a.wait:
-            ok = outcome == 'done' and verdict['process_exit_code'] == 0
+            result = {**t, 'ok': False, **facade.delivery_verdict({'status': 'approval_pending'})} if a.wait else t
         else:
-            ok = outcome in (*INFLIGHT, 'done')
-        emit({'ok': ok, 'turn': t, **({'delivery_status': outcome, **verdict} if a.wait else {})})
-        return 0 if ok else 1
+            if a.wait and (t.get('queued') or t.get('status') in INFLIGHT):
+                t = wait_for_delivery(sid, a.seat, {**t, 'delivery_id': delivery_id})
+            verdict = facade.delivery_verdict(t) if a.wait else {}
+            if t.get('queued'):
+                result = {**t, 'ok': not a.wait, 'turn': None, **verdict}
+            else:
+                outcome = turn_delivery_status(t)
+                ok = outcome == 'done' and verdict['process_exit_code'] == 0 if a.wait else outcome in (*INFLIGHT, 'done')
+                result = {'ok': ok, 'turn': t, **({'delivery_status': outcome, **verdict} if a.wait else {})}
+        if not a.wait and not a.full:
+            queued = bool(result.get('queued'))
+            pending = result.get('approval_pending')
+            row = result.get('turn') or result.get('queued_item') or result.get('approval') or {}
+            status = 'approval_pending' if pending else 'queued' if queued else row['status']
+            emit({'ok': result.get('ok', True), 'turn': (result.get('turn') or {}).get('id'), 'queued': queued, 'seat': a.seat,
+                  'status': status, 'project': row.get('project_id'), **({'approval_pending': True} if pending else {})})
+        else:
+            emit(result)
+        # a dispatch held for approval went out as far as it can: it is not a failure of the command
+        return 0 if result.get('ok', True) else 1
     elif a.cmd == 'stop':
         emit({'ok': True, **stop(sid, a.seat, a.turn)})
     elif a.cmd == 'release':
@@ -506,7 +512,8 @@ def main(argv=None):
         sys.stdout.reconfigure(encoding='utf-8')
     args = build_parser().parse_args(argv)
     try:
-        return _execute_cli(args)
+        compact = args.cmd == 'run' and not args.wait and not args.full
+        return _execute_cli(args, emit=lambda obj: out(obj, compact=compact))
     except BoardError as error:
         verdict = facade.delivery_verdict({}) if args.cmd == 'run' and args.wait else {}
         out({'ok': False, 'error': str(error), 'status': error.status, **verdict, **error.extra})

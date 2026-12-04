@@ -628,6 +628,10 @@ def read_session_log(ad, handle) -> dict:
             ctx = _dig(row, spec.get('ctx'))
             if type(ctx) is int and ctx >= 0:
                 out['ctx'] = ctx
+            # the CLI's own account of how much of its allowance is used, where its record carries one
+            quota = _dig(row, (spec.get('quota') or {}).get('path'))
+            if spec.get('quota') and isinstance(quota, dict):
+                out['quota'] = quota
     except OSError:
         return out
     # token_count also carries the context window but repeats token_usage_record on modern Codex rollouts.
@@ -787,8 +791,18 @@ class MessageStream(_JsonParser):
             self._streamed.clear()
             u = msg.get('usage')
             if isinstance(u, dict):
-                # side: a call made inside a sub-agent. Its size says nothing about the conversation the lease keeps.
-                out.append(('usage', '', self._usage(u, 'call', side=True if parent else None)))
+                # A sub-agent has its own conversation. Only main message IDs represent calls on this turn.
+                call = self._usage(u, 'call', side=True if parent else None)
+                if u and not parent and msg.get('id'):
+                    creation = u.get('cache_creation') or {}
+                    call['record'] = {
+                        'response_id': msg['id'], 'model': msg.get('model'),
+                        'input_tokens': call['input'], 'cache_read_tokens': call['cache_read'],
+                        'cache_write_5m_tokens': int(creation.get('ephemeral_5m_input_tokens') or 0),
+                        'cache_write_1h_tokens': int(creation.get('ephemeral_1h_input_tokens') or 0),
+                        'output_tokens': call['output'],
+                    }
+                out.append(('usage', '', call))
         elif t == 'user':
             content = (ev.get('message') or {}).get('content')
             for b in content if isinstance(content, list) else []:
@@ -824,8 +838,8 @@ class MessageStream(_JsonParser):
                 out.append(('final', ev.get('result') or '', {key: value for key, value in state.items() if value}))
             if ev.get('is_error') or ev.get('subtype') != 'success':
                 out.append(('error', str(ev.get('result') or ev.get('subtype') or 'error'), {'terminal': True}))
-            if isinstance(ev.get('usage'), dict):
-                out.append(('usage', '', self._usage(ev['usage'], 'turn', cost_usd=ev.get('total_cost_usd'))))
+            if isinstance(ev.get('usage'), dict) or ev.get('total_cost_usd') is not None:
+                out.append(('usage', '', self._usage(ev.get('usage') or {}, 'turn', cost_usd=ev.get('total_cost_usd'))))
             if ev.get('session_id'):
                 out.append(('handle', ev['session_id'], {}))
         if parent:

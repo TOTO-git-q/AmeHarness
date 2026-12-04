@@ -401,6 +401,9 @@ def receipt_close(hub_dir, session_id, turn, status, reply, *, rc=None, usage=No
             checked.update(details, status=effective, claimed_receipt_status=claimed, process_exit_code=rc,
                            effective_delivery_status=effective)
             checked = brief_record(checked, policy.get("limits"))
+            if checked.get("truncated"):
+                # what was cut for the board is still whole in what the seat wrote: say where
+                checked["untruncated"] = str(td / "raw_reply.txt")
             return render_receipt(checked), {
                 **base, "receipt": checked, "receipt_source": source}
     failed = base["effective_delivery_status"] == "failed"

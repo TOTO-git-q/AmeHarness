@@ -19,7 +19,7 @@ _FORMATS = {
     "tag": "[{kind}] ", "ref": "  {target}{locator}{step}{excerpt}{note}{images}", "locator": " @ {locator}",
     "step": " #{step}", "excerpt": ' "{excerpt}"', "note": " - {note}", "image": " ({image})",
     "pin_added": "+ {entry}", "pin_removed": "- {entry}", "seat": "- {fields}", "seat_sep": " / ",
-    "clipped": "{text}…",
+    "seat_quota": "{percent}% of its vendor's quota used", "clipped": "{text}…",
     "proof": "  [board] citations looked up in the files: {held} of {cited} hold{missing}", "proof_missing": "; not found: {items}",
     "checks": "  [board] ran the work order's checks: {passed} of {total} pass{returned}{rows}",
     "checks_returned": "; handed back to the seat to fix, nothing for you to do yet",
@@ -258,12 +258,20 @@ def build_prompt(hub_dir, session_id, seat, mode, rows=None, seats=None, receipt
     def render(entries):
         return "\n\n".join(render_entry(row, cwd, formats, limits) for row in entries)
 
+    # Whoever hands out work sees, beside each seat, how much of that seat's vendor quota is used (when it is known).
+    definitions = adapters.load_adapters(hub_dir)
+    used = {quota["vendor"]: quota["used_ratio"] for quota in adapters.quota_snapshot(hub_dir)}
+
+    def quota(s):
+        ratio = used.get((definitions.get(s.get("harness"), {}).get("vendor") or "").casefold())
+        return [] if ratio is None else [_fmt(formats, "seat_quota", percent=round(ratio * 100))]
+
     roster = "\n".join(_fmt(formats, "seat", fields=formats["seat_sep"].join(
-        str(s[key]) for key in ("id", "harness", "model", "effort", "access") if s.get(key))) for s in seats)
+        [*(str(s[key]) for key in ("id", "harness", "model", "effort", "access") if s.get(key)), *quota(s)]))
+        for s in seats)
     policy = act_policy(session, hub_dir)
     open_rows = [row for row in rows if
-                 row.get("state") == "open" and (row["kind"] == "worklog"
-                                                or row["kind"] == "ask" and row.get("from") == me)
+                 row["kind"] == "ask" and row.get("state") == "open" and row.get("from") == me
                  or row["kind"] == "pin" and row.get("state") == "proposed"]
     notes, mounts = [], []
     for path in seat.get("mounts") or []:

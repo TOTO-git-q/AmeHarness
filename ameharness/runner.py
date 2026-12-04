@@ -619,17 +619,14 @@ def _lease_plan(turn, seat, ad, *, hub_dir=None):
     if not turn.get("fresh"):
         if lease.get("handle") and ad.get("resume") and lease.get("harness") in (None, seat["harness"]):
             policy = {**(config.dflt("seat", "lease_policy", hub_dir=hub_dir) or {}), **(seat.get("lease_policy") or {})}
-            reason = "compact" if policy.get("rotate_on_compact") and lease.get("compacted") else None
             ratio, ctx = policy.get("max_ctx_ratio"), lease.get("ctx_tokens")
-            if reason is None and type(ratio) in (int, float) and 0 < ratio <= 1 and type(ctx) in (int, float) and ctx > 0:
+            if type(ratio) in (int, float) and 0 < ratio <= 1 and type(ctx) in (int, float) and ctx > 0:
                 window = _ctx_window(ad, turn.get("model") or seat.get("model"), lease.get("ctx_window"))
                 if type(window) in (int, float) and window > 0 and ctx / window >= ratio:
-                    reason = "ctx_limit"
-            if reason:
-                if golden_handle and extra.get("use_golden_fork"):
-                    ok, _ = _golden_head_valid(golden, turn, seat)
-                    return ("fork", golden_handle, reason) if ok else ("new", None, "golden_head_drift")
-                return "new", None, reason
+                    if golden_handle and extra.get("use_golden_fork"):
+                        ok, _ = _golden_head_valid(golden, turn, seat)
+                        return ("fork", golden_handle, "ctx_limit") if ok else ("new", None, "golden_head_drift")
+                    return "new", None, "ctx_limit"
             return "resume", lease["handle"], None
         if (fork.get("handle") and ad.get("fork") and not lease and not seat.get("past_leases")
                 and fork.get("harness") in (None, seat["harness"])):
@@ -719,9 +716,32 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
     wrote = terminal_error = lost = acted = compacted = False
     activity = _TurnActivity(lambda ev, value, data: _live(root, sid, turn, ev, value, data))
     live_limit = int(config.dflt("turn", "live_tool_chars", 200, hub_dir=root) or 200)
-    record_call = getattr(store, "record_api_call", None)
+    calls = {}
+    last_call_ts = None
     call_lock = threading.Lock()
     last_call_live, pending_call = -math.inf, None
+
+    def record_call(record):
+        nonlocal last_call_ts
+        if not calls:
+            with store._read_snapshot(root) as db:
+                for row in store.list_api_calls(root, sid, turn_id=tid, conn=db):
+                    if row["response_id"] is not None:
+                        calls[row["response_id"]] = {key: row[key] for key in (
+                            "call_index", "is_first_call", "idle_since_prev_sec", "ts")}
+                last_call_ts = db.execute(
+                    "SELECT MAX(ts) FROM turn_api_calls WHERE session_id=? AND seat_id=? AND response_id IS NOT NULL",
+                    (sid, seat_id)).fetchone()[0]
+        response_id = record["response_id"]
+        if response_id not in calls:
+            ts = now_iso()
+            idle = ((datetime.fromisoformat(ts) - datetime.fromisoformat(last_call_ts)).total_seconds()
+                    if last_call_ts else None)
+            calls[response_id] = {"call_index": len(calls) + 1, "is_first_call": not calls,
+                                  "idle_since_prev_sec": idle, "ts": ts}
+            last_call_ts = ts
+        store.record_api_call(root, sid, tid, seat_id, {**record, **calls[response_id],
+                                                       "model": record.get("model") or turn["model"]})
 
     def flush_call(*, force=False):
         nonlocal last_call_live, pending_call
@@ -784,15 +804,16 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
                 if match:
                     evidence[match[0]] = match[1]
             elif ev == "usage":
-                if usage is None or usage.get("scope") != "turn" or data.get("scope") == "turn":
-                    usage = data
+                if not data.get("side") and (usage is None or usage.get("scope") != "turn" or data.get("scope") == "turn"):
+                    usage = {key: value for key, value in data.items() if key != "record"}
                 if data.get("scope") == "call":
                     if not data.get("side"):
                         # What the conversation itself holds after this call: everything the call was sent.
                         held = sum(int(data.get(key) or 0) for key in ("input", "cache_read", "cache_write")) or held
-                    if record_call:
-                        with suppress(BoardError, OSError, sqlite3.Error, ValueError, TypeError):
-                            record_call(root, sid, tid, seat_id, {"harness": turn["harness"], "model": turn["model"], **data})
+                    if record := data.get("record"):
+                        # bookkeeping: a busy hub must not cost the turn that is being counted
+                        with suppress(BoardError, OSError, sqlite3.Error):
+                            record_call(record)
                     with call_lock:
                         pending_call = {**{key: data[key] for key in _CALL_FIELDS if key in data}, **telemetry}
                     flush_call()
@@ -888,6 +909,11 @@ def _run_attempt(root, sid, turn, session, seat, ad, scope, mode, handle, stoppe
     if status == "done":
         final_handle = reported_handle or new_handle or handle
         observed = _read_lease_log(ad, final_handle)
+        if observed.get("quota"):
+            # bookkeeping, like the calls: a busy hub must not cost the turn
+            with suppress(BoardError, OSError, sqlite3.Error):
+                adapters.record_quota(root, seat["harness"], "session_log", observed["quota"],
+                                      format_name=ad["session_log"]["quota"]["format"])
         previous = old if mode == "resume" and final_handle == handle else {}
         # How much the conversation holds: the CLI's own log when it keeps one, else the last call of the main
         # agent as the stream reported it, else what the lease already knew.
@@ -1216,8 +1242,12 @@ def _freeze(root, sid, tid, outcome, roots):
     elif not auto.get("relay") or turn["hop"] + 1 > int(auto.get("max_hops") or 0):
         signals.append("relay_held" if not auto.get("relay") else "relay_paused:max_hops")
         relay = []
-    usage = _own_cost(outcome["usage"], adapters.load_adapters(root).get(turn["harness"]),
-                      (seats.get(turn["seat_id"]) or {}).get("lease"), outcome.get("lease"))
+    adapter = adapters.load_adapters(root).get(turn["harness"]) or {}
+    usage = _own_cost(outcome["usage"], adapter, (seats.get(turn["seat_id"]) or {}).get("lease"), outcome.get("lease"))
+    if (outcome["usage"] or {}).get("cost_usd") is None and (prices := adapter.get("prices_usd_per_million")):
+        cost = _recorded_cost(store.list_api_calls(root, sid, turn_id=tid), prices)
+        if cost is not None:
+            usage = {**(usage or {}), "cost_usd": cost}
     plan = {"status": status, "rc": outcome["rc"], "text": text, "data": data, "ended": ended, "to": to,
             "error": outcome["error"], "usage": usage, "signals": signals, "marks": marks, "refs": shown,
             "acts": acts, "problems": problems, "policy": policy, "actors": actors, "lease": outcome.get("lease"),
@@ -1249,6 +1279,17 @@ def _own_cost(usage, adapter, before, lease):
         lease["cost_total"] = total
     # a resumed conversation whose earlier total was never recorded: its own cost is not known
     return {**usage, "cost_usd": None if carried is None else max(0.0, total - carried), "cost_total_usd": total}
+
+
+def _recorded_cost(calls, prices):
+    fields = ("input_tokens", "cache_read_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens", "output_tokens")
+    total = 0
+    for call in calls:
+        rates = prices.get(call["model"], {})
+        if any(call[key] is None or key not in rates for key in fields):
+            return None
+        total += sum(call[key] * rates[key] for key in fields)
+    return total / 1_000_000 if calls else None
 
 
 def _apply_verdict(plan):
@@ -1556,7 +1597,7 @@ def _acts_step(root, sid, turn, plan, db, *, closing_projects=False):
         template = (policy.get("words") or {}).get(reason) or "{source} ({error})"
         message = template.format(source=source, error=error, status=status)
         return store.append_entry(root, sid, kind="msg", from_seat=policy.get("sender") or HUMAN,
-                                  to=[turn["seat_id"], HUMAN], re=turn["reply_seq"], text=message,
+                                  to=[turn["seat_id"]], re=turn["reply_seq"], text=message,
                                   data={"turn": turn["id"], "act_diagnostic": reason,
                                         **({"protocol_error": reason} if reason == "unclosed" else {})}, conn=db)["seq"]
 

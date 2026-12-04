@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import pytest
 
+import board as board_cli
 from ameharness import (browser, config, contracts, engine, facade, inbox, markers, mcp_bridge, prompt, receipt, runner,
                         store, workspace)
 
@@ -340,6 +341,23 @@ def test_what_a_turn_points_at_reaches_the_rail_and_its_decisions_reach_the_boar
     assert tasks[told["id"]]["declared"] == [(out / "day/shots").as_posix()]
     listed = {Path(item["path"]).name for item in rail["artifacts"]}
     assert "a.png" in listed and "x.bin" not in listed  # pointed at: listed however deep; working files: not
+
+
+def test_the_leads_next_prompt_keeps_asks_and_proposed_pins_open_after_a_receipt(board):
+    hub, _, sid = board
+    (hub / "prompt.fresh.md").write_text("{{open_items}}\n\nPending\n{{pending}}", encoding="utf-8")
+    ask = store.append_entry(hub, sid, kind="ask", from_seat="lead", to=[store.HUMAN], text="Lead's open question")
+    store.append_entry(hub, sid, kind="ask", from_seat="worker", to=["lead"], text="Worker's open question")
+    pin = store.append_entry(hub, sid, kind="pin", from_seat="worker", text="Proposed rule")
+    # a decision a receipt seat reported is posted as its worklog entry and stays open: a record, not a chore
+    decision = store.append_entry(hub, sid, kind="worklog", from_seat="worker", to=["lead"], text="A decision in the receipt")
+    assert decision["state"] == "open"
+
+    lead = _finish(board, _admit(board, text=_directive(reply="done")))
+    text = (_td(board, lead["id"]) / "prompt.md").read_text(encoding="utf-8")
+    open_items = text.split("\n\nPending\n", 1)[0]
+    assert f'#{ask["seq"]} ' in open_items and f'#{pin["seq"]} ' in open_items
+    assert decision["text"] not in open_items and "Worker's open question" not in open_items
 
 
 def test_raw_markers_and_prose_do_not_leak_in_receipt_mode(board):
@@ -901,6 +919,31 @@ def test_board_environment_with_no_mcp_tools(board, monkeypatch):
     assert mcp_bridge.verify_turn_token(hub, env["HARNESS_MCP_TURN_TOKEN"])["turn_id"] == turn["id"]
 
 
+def test_marking_an_entry_as_what_it_already_is_changes_nothing_and_is_no_error(board):
+    hub, _, sid = board
+    ask = store.append_entry(hub, sid, kind="ask", from_seat="lead", to=[store.HUMAN], text="which one?")
+    marks = lambda: _db_rows(board, "SELECT COUNT(*) AS n FROM entries WHERE kind='mark'")[0]["n"]
+    with facade.hub_pinned(hub):
+        facade.mark(sid, {"re": ask["seq"], "op": "resolve"})
+        once = marks()
+        assert facade.mark(sid, {"re": ask["seq"], "op": "resolve"}).get("unchanged") == "resolved"
+        assert marks() == once
+        with pytest.raises(runner.BoardError, match="invalid mark"):
+            facade.mark(sid, {"re": ask["seq"], "op": "pin"})
+
+
+def test_a_failed_board_command_reaches_only_the_seat_that_wrote_it(board):
+    hub, _, sid = board
+    command = "[hb] seat bad --access unknown"
+    turn = _finish(board, _admit(board, text=_directive(reply=command)))
+    [note] = [row for row in store.get_log(hub, sid) if row["data"].get("act_diagnostic") == "failed"]
+    assert note["to"] == ["lead"] and note["re"] == turn["reply_seq"]
+
+    following = _finish(board, _admit(board, text=_directive(reply="done")))
+    text = (_td(board, following["id"]) / "prompt.md").read_text(encoding="utf-8")
+    assert f'#{note["seq"]} ' in text and note["text"] in text
+
+
 def test_marker_seats_expand_presets_validate_access_and_clear_lease(board):
     hub, _, sid = board
     (hub / "defaults.json").write_text(json.dumps({"seat_presets": {
@@ -988,6 +1031,32 @@ def test_synchronous_child_rejects_overlap_with_ancestor_lock(board):
         assert _row(board, child)["status"] == "failed"
     finally:
         workspace.release_workspace_lock(hub, sid, ancestor)
+
+
+@pytest.mark.parametrize(("admission", "compact", "full", "code"), [
+    ({"id": "t-1", "status": "done", "project_id": "p-1"},
+     {"turn": "t-1", "queued": False, "status": "done", "project": "p-1"},
+     {"ok": True, "turn": {"id": "t-1", "status": "done", "project_id": "p-1"}}, 0),
+    ({"id": "t-1", "status": "failed", "project_id": None},
+     {"turn": "t-1", "queued": False, "status": "failed", "project": None},
+     {"ok": False, "turn": {"id": "t-1", "status": "failed", "project_id": None}}, 1),
+    ({"ok": True, "turn": None, "queued": True, "queued_item": {"project_id": "p-1"}},
+     {"turn": None, "queued": True, "status": "queued", "project": "p-1"},
+     {"ok": True, "turn": None, "queued": True, "queued_item": {"project_id": "p-1"}}, 0),
+    ({"ok": True, "approval_pending": True, "approval": {"project_id": "p-1"}},
+     {"turn": None, "queued": False, "status": "approval_pending", "project": "p-1", "approval_pending": True},
+     {"ok": True, "approval_pending": True, "approval": {"project_id": "p-1"}}, 0),
+])
+def test_a_run_prints_a_compact_status_unless_full_output_is_requested(monkeypatch, capsys, admission, compact, full, code):
+    monkeypatch.setattr(board_cli, "session_ref", lambda sid: sid)
+    monkeypatch.setattr(board_cli, "start_turn", lambda *args, **kwargs: admission)
+    args = ["run", "-s", "s", "--seat", "worker"]
+    assert board_cli.main(args) == code
+    output = capsys.readouterr().out
+    assert len(output.splitlines()) == 1
+    assert json.loads(output) == {"ok": code == 0, "seat": "worker", **compact}
+    assert board_cli.main([*args, "--full"]) == code
+    assert json.loads(capsys.readouterr().out) == full
 
 
 @pytest.mark.parametrize("busy", [False, True])
@@ -1118,13 +1187,22 @@ def test_lease_policy_and_golden_fork(board):
     extra["use_golden_fork"] = True
     assert runner._lease_mode(turn, seat, adapter) == ("fork", "golden")
     lease["compacted"] = True
-    assert runner._lease_plan(turn, seat, adapter, hub_dir=board[0]) == ("fork", "golden", "compact")
+    assert runner._lease_plan(turn, seat, adapter, hub_dir=board[0]) == ("fork", "golden", "ctx_limit")
     assert runner._lease_mode(turn, seat, {**adapter, "fork": []}) == ("new", None)
     assert runner._lease_mode({"fresh": True}, seat, adapter) == ("new", None)
     explicit = {"fresh": True, "extra": {"fork_from_golden": True}}
     assert runner._lease_mode(explicit, seat, adapter) == ("fork", "golden")
-    seat["lease_policy"] = {"rotate_on_compact": False, "max_ctx_ratio": 0}
+    seat["lease_policy"] = {"max_ctx_ratio": 0}
     assert runner._lease_mode(turn, seat, adapter) == ("resume", "active")
+
+
+def test_a_compacted_conversation_resumes_until_it_reaches_the_size_limit(board):
+    adapter = {"resume": ["resume"], "ctx_window": 100}
+    lease = {"handle": "active", "ctx_tokens": 59, "compacted": True}
+    seat = {"harness": "fake-codex", "lease": lease, "lease_policy": {"rotate_on_compact": True}}
+    assert runner._lease_plan({}, seat, adapter, hub_dir=board[0]) == ("resume", "active", None)
+    lease["ctx_tokens"] = 61
+    assert runner._lease_plan({}, seat, adapter, hub_dir=board[0]) == ("new", None, "ctx_limit")
 
 
 def test_session_log_context_rotates_and_archives_lease(board):
@@ -1208,8 +1286,8 @@ def test_live_telemetry_is_persisted_while_adapter_is_running(board, monkeypatch
         {"event": "subagent", "data": {"task_id": "task-1", "event_id": "event-1", "status": "running",
                                        "summary": "Checking output", "provenance": "parent_summary"}},
         {"event": "rate_limit_backoff", "data": {"retry_after_sec": 4}},
-        {"type": "assistant", "message": {"usage": {"input_tokens": 12}}},
-        {"type": "assistant", "message": {"usage": {"input_tokens": 14}}},
+        {"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 12}}},
+        {"type": "assistant", "message": {"id": "m2", "usage": {"input_tokens": 14}}},
     ]
     release = hub / "fake_store" / "release" / "telemetry"
     script = ("import json,sys,time; from pathlib import Path\n"
@@ -1256,7 +1334,62 @@ def test_live_telemetry_is_persisted_while_adapter_is_running(board, monkeypatch
             _release(board, "telemetry")
         turn = future.result(timeout=10)
     assert turn["status"] == "done" and turn["lease_after"]["compacted"]
-    assert [args[-1]["input"] for args in calls] == [12, 14]
+    assert [args[-1]["input_tokens"] for args in calls] == [12, 14]
+
+
+@pytest.mark.parametrize(("stream_exit", "status", "prices", "cli_cost", "cost"), [
+    ((1, False, False), "failed", True, None, 0.000114),
+    ((-1, True, False), "timeout", True, None, 0.000114),
+    ((-1, False, True), "stopped", True, None, 0.000114),
+    ((1, False, False), "failed", False, None, None),
+    ((1, False, False), "failed", True, 0.125, 0.125),
+])
+def test_a_claude_turn_records_each_main_call_as_it_streams_and_prices_missing_costs(
+        board, monkeypatch, stream_exit, status, prices, cli_cost, cost):
+    hub, _, sid = board
+    path = hub / "adapters.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    ad = settings["metered"] = {**settings["fake-text"], "parser": "claude-stream"}
+    fields = ("input_tokens", "cache_read_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens", "output_tokens")
+    if prices:
+        ad["prices_usd_per_million"] = {"actual-model": dict(zip(fields, (1, 2, 3, 4, 5)))}
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    store.add_seat(hub, sid, "metered", "metered", model="requested-model", access="read")
+    admission = _admit(board, "metered")
+    tid = admission["turn"]["id"]
+
+    def assistant(id_, tokens, parent=None):
+        inp, read, write_5m, write_1h, out = tokens
+        return {"type": "assistant", "parent_tool_use_id": parent, "message": {
+            "id": id_, "model": "actual-model", "usage": {
+                "input_tokens": inp, "cache_read_input_tokens": read, "output_tokens": out,
+                "cache_creation_input_tokens": write_5m + write_1h,
+                "cache_creation": {"ephemeral_5m_input_tokens": write_5m, "ephemeral_1h_input_tokens": write_1h},
+            },
+        }}
+
+    def stream(argv, cwd, env, stdin, td, timeout, on_line, *args, **kwargs):
+        on_line(json.dumps(assistant("m1", (1, 2, 3, 4, 1))))
+        [first] = store.list_api_calls(hub, sid, turn_id=tid)
+        assert first["response_id"] == "m1" and first["output_tokens"] == 1
+        on_line(json.dumps(assistant("sub", (100, 200, 300, 400, 500), parent="agent-1")))
+        on_line(json.dumps(assistant("m2", (6, 7, 8, 0, 2))))
+        on_line(json.dumps(assistant("m1", (1, 2, 3, 4, 6))))
+        if cli_cost is not None:
+            on_line(json.dumps({"type": "result", "subtype": "error", "total_cost_usd": cli_cost}))
+        return stream_exit
+
+    monkeypatch.setattr(runner, "_stream", stream)
+    turn = _finish(board, admission)
+    assert turn["status"] == status
+    observed_cost = (turn["usage"] or {}).get("cost_usd")
+    assert observed_cost == (pytest.approx(cost) if cost is not None else None)
+    calls = store.list_api_calls(hub, sid, turn_id=tid)
+    assert [(row["response_id"], row["model"], row["call_index"], row["is_first_call"]) for row in calls] == [
+        ("m1", "actual-model", 1, True), ("m2", "actual-model", 2, False)]
+    assert [tuple(row[key] for key in fields) for row in calls] == [(1, 2, 3, 4, 6), (6, 7, 8, 0, 2)]
+    assert all(row["ts"] for row in calls) and calls[0]["ts"] <= calls[1]["ts"]
+    assert calls[0]["idle_since_prev_sec"] is None and calls[1]["idle_since_prev_sec"] >= 0
 
 
 def test_golden_lease_head_drift_invalidates_to_fresh(board):
@@ -1270,10 +1403,11 @@ def test_golden_lease_head_drift_invalidates_to_fresh(board):
         subprocess.run(["git", "-C", str(tree), "commit", "-m", "v1"], check=True, capture_output=True)
         head_v1 = workspace.git_state_capsule(tree)["head_commit"]
 
-        ad = {"fork": ["--fork", "{handle}"], "resume": ["--resume", "{handle}"]}
-        seat = {"id": "coder", "harness": "fake", "cwd": str(tree), "lease": {"handle": "l-1", "compacted": True, "harness": "fake"},
+        ad = {"fork": ["--fork", "{handle}"], "resume": ["--resume", "{handle}"], "ctx_window": 100}
+        seat = {"id": "coder", "harness": "fake", "cwd": str(tree),
+                "lease": {"handle": "l-1", "ctx_tokens": 70, "harness": "fake"},
                 "extra": {"use_golden_fork": True, "golden_lease": {"handle": "g-1", "harness": "fake", "cwd": str(tree), "git_head": head_v1}}}
-        assert runner._lease_plan({"fresh": False}, seat, ad, hub_dir=hub) == ("fork", "g-1", "compact")
+        assert runner._lease_plan({"fresh": False}, seat, ad, hub_dir=hub) == ("fork", "g-1", "ctx_limit")
         assert runner._lease_plan({"fresh": False, "extra": {"fork_from_golden": True}}, seat, ad, hub_dir=hub) == ("fork", "g-1", None)
 
         (tree / "app.txt").write_text("v2\n", encoding="utf-8")
