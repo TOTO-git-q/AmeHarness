@@ -468,7 +468,9 @@ class _LiveInput:
         if (item["seq"] is None or any(item.get(key) for key in ("relay", "fresh", "allow_prose", "separate",
                                                                 "retry_of", "parent_turn", "reply_to"))
                 or any(item.get(key) is not None for key in ("timeout_sec", "model", "effort", "eta_min"))
-                or any(item.get(key) != turn.get(key) for key in ("project_id", "attempt_id"))):
+                # A message that belongs to another work order waits for its own turn. One that belongs to none
+                # (what the person says in passing) is conversation: the running turn takes it, whatever its order.
+                or any(item.get(key) is not None and item.get(key) != turn.get(key) for key in ("project_id", "attempt_id"))):
             return None
         entry = _queue_entry(db, self.sid, item["seq"])
         if not entry or entry.get("refs"):

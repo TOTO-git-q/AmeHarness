@@ -763,6 +763,27 @@ def test_stop_all_cancels_queue_and_marks_seats(board):
     assert _db_rows(board, "SELECT status FROM deliveries WHERE delivery_id='drop'") == [{"status": "cancelled"}]
 
 
+def test_what_is_said_in_passing_reaches_a_running_turn_of_any_work_order_and_another_orders_message_waits(board):
+    hub, _, sid = board
+    session = store.get_state(hub, sid)["session"]
+
+    def next_for(seat, text, **options):
+        store.add_seat(hub, sid, seat, "fake-agy", access="read")
+        tid = _admit(board, seat, "work on the order", project_id="order")["turn"]["id"]
+        with store.write_transaction(hub) as db:
+            db.execute("UPDATE turns SET status='running' WHERE session_id=? AND id=?", (sid, tid))
+        waiting = _admit(board, seat, text, **options)
+        assert waiting["queued"]
+        live = runner._LiveInput(hub, sid, store.get_turn(hub, sid, tid), session, {})
+        with closing(store.connect(hub)) as db:
+            return live._claimable(db), waiting
+
+    found, waiting = next_for("chatty", "by the way")
+    assert found and found[0]["seq"] == waiting["queued_item"]["seq"]
+    found, _ = next_for("busy", "start the other order", project_id="other")
+    assert found is None
+
+
 @pytest.mark.parametrize("consumed", [True, False])
 def test_live_stdin_distinguishes_written_and_consumed(board, monkeypatch, consumed):
     hub, _, sid = board
@@ -781,7 +802,7 @@ def test_live_stdin_distinguishes_written_and_consumed(board, monkeypatch, consu
             if consumed:
                 _release(board, "live")
         turn = future.result(timeout=10)
-    assert turn["status"] == "done"
+    assert turn["status"] == "done", {key: value for key, value in turn.items() if "err" in key}
     assert turn["injected"][0]["state"] == ("consumed" if consumed else "written")
     delivery = _db_rows(board, "SELECT status,target_turn_id FROM deliveries WHERE delivery_id='late'")[0]
     assert delivery == {"status": "consumed" if consumed else "admitted", "target_turn_id": "t-1" if consumed else "t-2"}
