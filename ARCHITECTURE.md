@@ -1,5 +1,7 @@
 # harness-board · 架构规范（唯一契约）
 
+> **2026-12-05 起内核部分以 [KERNEL_SPEC.md](KERNEL_SPEC.md) 为准，代码地图见 [README_KERNEL.md](README_KERNEL.md)。** 本文写于 11-30，其中席位怎么接黑板（命令行 `hb`、回复里的指令行和标记行、回执）、回合的锁与排队、独立分支、项目、审批、自动接力的描述已经作废；工作台、舞台与预览插件、浏览器、数据目录布局的部分仍然有效。
+
 **定位**：一个 Meta-Harness / Session Host。顶层 Session（对话、Pins、Worklog、产物快照史）归本系统所有；
 `claude` / `codex` / `agy` 的原生会话只是挂在席位（Seat）名下、可生可灭的**租约句柄（Lease）**。
 **原则：Mechanism, not policy。** 代码里只有机制（日志、锁、进程、探针、快照、透传、插件容器）；

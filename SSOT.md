@@ -1,5 +1,7 @@
 # Harness v2 最终施工 SSOT
 
+> **2026-12-05 起内核以 [KERNEL_SPEC.md](KERNEL_SPEC.md) 为准，代码地图见 [README_KERNEL.md](README_KERNEL.md)。** 本页是 12-01 那次施工的记录。其中的回执（receipt）、回复里的标记行和 `[hb]` 指令、席位独立分支、项目与续跑、派活审批、工作区锁与等锁、只读顶班、自动接力，已经全部从内核删除；读到这些时以规格为准。讲界面、预览插件、浏览器席位、直连 API 的部分仍然有效。
+
 **当前施工位置（2026-12-01）**　生产参照为 `master@8145c9e`（[legacy](E:/dev/harness-board) 未改动）。**Route B 留壳换核重写**已在 `E:\dev\harness-board-v2` 的 `v2-arch` 分支完成 Wave A–E 全栈构建与验收：Wave D 全栈验收之后合入 Wave E1（实证缓存遥测/按压缩与上下文阈值自动换班/git-diff 状态胶囊/`golden_lease` 前缀分叉/实时 `plan_update`、`subagent`、`rate_limit_backoff`、`cmd_tail`、P6b 分层测试与反凑数守门、Gemini Web 早诊）及 Wave E2（`1A/2A/3A/4A` 四层槽位仲裁、三态 `inject`、effect 级审批与 3 级心跳通知分级、`golden_lease` HEAD 漂移自动退回 `fresh`、前端异步隔离与原子气泡切换）。Windows `tests/v2` `273 passed`、WSL Ubuntu `tests/v2` `273 passed`、真实 Electron `--selftest` `65/65 passed`、`--check-diff-padding` 0 违例、`board.py quota --refresh` 正常、`CONTRACT.md` 已同步。生产切换 R7 待阿P裁定。[本轮证据总表](construction/r6-acceptance/README.md)
 
 本仓根目录的 `SSOT.md` 是主控、施工席、复核席和 gate 共用的施工正本。阿P通过主对话作决定。[产品规矩](PRODUCT_RULES.md)约束实现。旧计划、黑板记录和评审提供设计细节与证据。范围、决定、队列或验收有变化时，主控先更新本页相应条目，再更新有关工单。README 和旧计划入口只放链接。
