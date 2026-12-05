@@ -13,15 +13,18 @@
       "AgyStream": "StepStream"
     }
   },
-  "_doc": "One entry per harness. exe: candidate argv prefixes (first that resolves wins; %VAR%/~ expanded). new/resume/fork: arg templates (fork = first turn of a forked seat: {handle} is the source's handle; without it the fork starts fresh); a nested list is a group dropped when any scalar placeholder in it is empty; a group that uses a list variable ({add_dir} {image} {image_dir} {access_args} {extra_args}) repeats once per element; access_args/extra_args are appended at the end when the template does not place them. access.<any name>: {args:[...], vars:{...}, lock?:'shared'} (shared = no workspace write lock; default exclusive). RULE: only mark a profile lock:'shared' when the harness itself keeps it from writing workspace files (read-only tools / sandbox); a profile that can edit files must stay exclusive, otherwise two turns write the same directory at once. A coordinating profile ('coord' here: read + shell for the blackboard CLI, no file-write tools) exists only where the harness can express exactly that. access.<name>.look_args: used instead of args when a seat with more access runs one turn at this level because another turn holds the workspace (look-only). They must keep the CLI from changing anything just as args do, but without cutting the tool list the conversation already has: claude renders a conversation that has loaded a deferred tool differently under a shorter tool list, so each switch re-writes the whole prompt cache (measured: devtools lab_tools_cache4/5). Here the tool list stays and every tool outside the allow-list is refused; no setting source is loaded, so allow rules from the person's or the project's settings cannot let a command through. file_tools: tool names (claude-stream) whose successful result counts as a file write. ctx_window: optional context size hint for the UI. handle: uuid (kernel pre-generates {new_handle}) | stream (parser reports it). A resume template that uses {new_handle} switches the lease to that handle only after a successful turn. resume_fail: regexes on stderr/error text meaning the handle is gone. resume_handle_check: the harness silently starts a new conversation on a dead handle, so a different reported handle means lost. stdin_json: wrap the prompt into one JSON line ('{prompt}' is replaced). live_input: the CLI keeps reading stdin_json lines while it works (needs stdin_json): during a turn the kernel keeps its input open, writes each plain message that arrives for the seat (kit/prompt.inject.md) and closes the input once the CLI has answered; a message that got no answer goes back to the seat queue. usage_cumulative: the CLI reports its whole conversation's running token total at the end of a turn; the kernel turns it into this turn's share. prices_usd_per_million: optional rates by exact stream model ID for input_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens and output_tokens. The board uses all five rates to price recorded calls when the CLI supplies no cost. session_log: where the CLI keeps its own record of a conversation ({glob} with {handle}) and the key paths in it for the latest context size (ctx), the context window (window) and a compaction record (compacted: key path -> value); read after each turn so rotation (lease_policy) sees the real context and the lease records compaction. resume_partial: the CLI's own record of a turn that was stopped or timed out (after it did something) can be resumed and holds what that turn did, so the lease moves on to it instead of staying where it was before the turn.models/efforts: optional hint lists (prefer model_discovery over static lists). model_discovery: {kind:'json-file'|'cli-tsv'|'cli-lines'|'cli-json', paths?, items_path?, exclude?, fields?, args?, skip_regex?} discovers models dynamically from local CLI caches or commands. HUB/adapters.json overrides/extends entries by name (shallow merge; null removes a key).",
+  "_doc": "One entry per harness. exe: candidate argv prefixes (first that resolves wins; %VAR%/~ expanded). new/resume/fork: arg templates (fork = first turn of a forked seat: {handle} is the source's handle; without it the fork starts fresh); a nested list is a group dropped when any scalar placeholder in it is empty; a group that uses a list variable ({add_dir} {image} {image_dir} {access_args} {extra_args}) repeats once per element; access_args/extra_args are appended at the end when the template does not place them. access.<any name>: {args:[...], vars:{...}, lock?:'shared', deny?:[...]}. lock 'shared' marks a profile that cannot change files (read-only tools or a read-only sandbox): a turn without a work order keeps such a profile, while a seat whose profile could change files runs those turns at turn.conversation_access instead, so only order turns write, each in its own order's checkout. Mark a profile shared only when the harness itself keeps it from writing. access_meta: what the seat form shows for each profile. mcp: how a turn of this harness reaches the board's tools (a config file, env, args, a home folder, and how a granted tool is named in the harness's own permission rules); a harness without it has no board tools and can only reply. file_tools: tool names whose successful result the stream parser counts as a file write. ctx_window: optional context size hint for the UI. handle: uuid (kernel pre-generates {new_handle}) | stream (parser reports it). A resume template that uses {new_handle} switches the lease to that handle only after a successful turn. resume_fail: regexes on stderr/error text meaning the handle is gone. resume_handle_check: the harness silently starts a new conversation on a dead handle, so a different reported handle means lost. stdin_json: wrap the prompt into one JSON line ('{prompt}' is replaced). live_input: the CLI keeps reading stdin_json lines while it works (needs stdin_json): during a turn the kernel keeps its input open, writes each message that arrives for the seat (kit/prompt.inject.md) and closes the input once the CLI has answered; a message that got no answer goes back to the seat's inbox. prices_usd_per_million: optional rates by exact stream model ID for input_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens and output_tokens; the board prices recorded calls with them when the CLI supplies no cost. session_log: where the CLI keeps its own record of a conversation ({glob} with {handle}) and the key paths in it for the latest context size (ctx), the context window (window) and a compaction record (compacted: key path -> value); read after each turn so rotation (lease_policy) sees the real context and the lease records compaction. models/efforts: optional hint lists (prefer model_discovery over static lists). model_discovery: {kind:'json-file'|'cli-tsv'|'cli-lines'|'cli-json', paths?, items_path?, exclude?, fields?, args?, skip_regex?} discovers models dynamically from local CLI caches or commands. HUB/adapters.json overrides/extends entries by name (shallow merge; null removes a key).",
   "claude": {
     "result_cost_cumulative": true,
     "seat_presets": {
-      "worker": {"receipt": "json"},
-      "ui-worker": {"model": "opus", "effort": "high", "receipt": "json"}
+      "ui-worker": {"model": "opus", "effort": "high"}
     },
-    "capabilities": {"mcp": true, "mcp_transport": "stdio", "quota": "stream", "browser": false},
-    "mcp": {"format": "json", "args": [["--mcp-config", "{mcp_config}"]]},
+    "capabilities": {"mcp": true, "mcp_transport": "http", "quota": "stream", "browser": false},
+    "mcp": {
+      "file": {"path": "mcp.json", "content": {"mcpServers": {"{server}": {"type": "http", "url": "{url}"}}}},
+      "permission": "mcp__{server}__{tool}",
+      "args": [["--mcp-config", "{file}"]]
+    },
     "dispatch": {"access":{"read":["local-read"],"coord":["local-read","local-shell"],"write":["local-read","local-write","local-shell"],"full":["local-read","local-write","local-shell"],"max":["local-read","local-write","local-shell"]}},
     "exe": [
       ["%APPDATA%/npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe"],
@@ -41,15 +44,13 @@
              "{access_args}", "{mcp_args}", "{extra_args}",
              "--resume", "{handle}", "--fork-session", "--session-id", "{new_handle}"],
     "access": {
-      "read": {"args": ["--safe-mode", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", "Read,Glob,Grep,WebSearch,WebFetch",
-                        "--allowedTools", "Read,Glob,Grep,WebSearch,WebFetch"],
-               "look_args": ["--safe-mode", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--setting-sources", "",
-                             "--allowedTools", "Read,Glob,Grep,WebSearch,WebFetch"], "lock": "shared"},
-      "coord": {"args": ["--safe-mode", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--allowedTools", "Read,Glob,Grep,Bash,PowerShell,WebSearch,WebFetch"], "lock": "shared"},
-      "write": {"args": ["--safe-mode", "--permission-mode", "acceptEdits", "--permission-prompts", "none",
-                         "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash,PowerShell,Monitor,WebSearch,WebFetch"]},
-      "full": {"args": ["--safe-mode", "--permission-mode", "bypassPermissions", "--permission-prompts", "none"]},
-      "max": {"args": ["--permission-mode", "bypassPermissions", "--permission-prompts", "none"]}
+      "read": {"args": ["--setting-sources", "", "--strict-mcp-config", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", "Read,Glob,Grep,WebSearch,WebFetch",
+                        "--allowedTools", "Read,Glob,Grep,WebSearch,WebFetch{mcp_allowed}"], "lock": "shared"},
+      "coord": {"args": ["--setting-sources", "", "--strict-mcp-config", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--allowedTools", "Read,Glob,Grep,Bash,PowerShell,WebSearch,WebFetch{mcp_allowed}"], "lock": "shared"},
+      "write": {"args": ["--setting-sources", "", "--strict-mcp-config", "--permission-mode", "acceptEdits", "--permission-prompts", "none",
+                         "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash,PowerShell,Monitor,WebSearch,WebFetch{mcp_allowed}"]},
+      "full": {"args": ["--setting-sources", "", "--strict-mcp-config", "--permission-mode", "bypassPermissions", "--permission-prompts", "none"]},
+      "max": {"args": ["--setting-sources", "", "--strict-mcp-config", "--permission-mode", "bypassPermissions", "--permission-prompts", "none"]}
     },
     "clear_env": ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT"],
     "file_tools": ["Edit", "Write", "MultiEdit", "NotebookEdit"],
@@ -59,7 +60,6 @@
     "stdin_json": {"type": "user", "message": {"role": "user", "content": "{prompt}"}},
     "live_input": true,
     "reads_all_input": true,
-    "resume_partial": true,
     "vendor": "Anthropic",
     "label": "Claude Code",
     "default_access": "write",
@@ -79,11 +79,11 @@
       }
     },
     "access_meta": {
-      "read": {"label": "只读审阅", "desc": "仅浏览代码与文件，不改工程，不占写锁", "lock": "shared"},
-      "coord": {"label": "主控编排", "desc": "只读源码 + 可调用黑板 CLI 派活，不占写锁", "lock": "shared", "prompt": "hb 命令可以在你的 shell 里直接跑；也可以写成回复里单独一行的 `[hb] …` 或一个 ```hb 代码块，黑板会在这一轮结束后替你执行，效果相同。"},
-      "write": {"label": "读写施工", "desc": "可读写工程文件与运行命令（自动占写锁）"},
-      "full": {"label": "完全放权", "desc": "跳过工具权限确认（自动占写锁）"},
-      "max": {"label": "满血", "desc": "带上你自己的全部配置（CLAUDE.md、技能、插件、MCP、钩子），跳过工具权限确认（自动占写锁）"}
+      "read": {"label": "只读审阅", "desc": "仅浏览代码与文件，不改工程", "lock": "shared"},
+      "coord": {"label": "主控编排", "desc": "只读源码、可跑命令，用黑板的工具派活收单", "lock": "shared"},
+      "write": {"label": "读写施工", "desc": "可读写工程文件与运行命令（在工单自己的检出里改）"},
+      "full": {"label": "完全放权", "desc": "跳过工具权限确认（在工单自己的检出里改）"},
+      "max": {"label": "满血", "desc": "带上你自己的全部配置（CLAUDE.md、技能、插件、MCP、钩子），跳过工具权限确认"}
     },
     "ctx_window": 200000,
     "cache_ttl_sec": 3600,
@@ -94,16 +94,19 @@
                               "gpt-6.2-astra": "high", "gpt-6.1-terra": "medium"},
     "_effort_policy": "Use medium or high for Sol. Reserve xhigh for difficult Astra investigations.",
     "seat_presets": {
-      "worker": {"model": "gpt-6.2-sol", "receipt": "json"},
+      "worker": {"model": "gpt-6.2-sol"},
       "auditor": {"model": "gpt-6.2-astra", "access": "read"},
       "measure": {"model": "gpt-6.1-terra", "access": "read"}
     },
-    "capabilities": {"mcp": true, "mcp_transport": "stdio", "quota": "stream", "browser": false},
-    "mcp": {"format": "toml", "args": [
-      ["-c", "mcp_servers.harness_board.command={mcp_command}"],
-      ["-c", "mcp_servers.harness_board.args={mcp_launcher}"],
-      ["-c", "mcp_servers.harness_board.env_vars=[\"HARNESS_MCP_TOKEN\",\"HARNESS_HUB_DIR\"]"]
-    ]},
+    "capabilities": {"mcp": true, "mcp_transport": "http", "quota": "stream", "browser": false},
+    "mcp": {
+      "env": {"{token_env}": "{token}"},
+      "args": [
+        ["-c", "mcp_servers.{server}.url=\"{url_base}\""],
+        ["-c", "mcp_servers.{server}.bearer_token_env_var=\"{token_env}\""],
+        ["-c", "mcp_servers.{server}.default_tools_approval_mode=\"approve\""]
+      ]
+    },
     "dispatch": {"access":{"read":["local-read","sandbox-shell","image-input"],"coord":["local-read","sandbox-shell","image-input"],"write":["local-read","local-write","local-shell","image-input"],"full":["local-read","local-write","local-shell","image-input"],"max":["local-read","local-write","local-shell","image-input"]}},
     "exe": [
       ["node", "%APPDATA%/npm/node_modules/@openai/codex/bin/codex.js"],
@@ -113,15 +116,15 @@
     "new": ["exec", ["-m", "{model}"], ["-c", "model_reasoning_effort={effort}"],
             "-c", "approval_policy=never", "-c", "windows.sandbox=unelevated",
             "-s", "{sandbox}", "-C", "{cwd}", ["--add-dir", "{add_dir}"], ["-i", "{image}"],
-            "--skip-git-repo-check", "--json", "{access_args}", ["--output-schema", "{receipt_schema}"], "{mcp_args}", "{extra_args}", "-"],
+            "--skip-git-repo-check", "--json", "{access_args}", "{mcp_args}", "{extra_args}", "-"],
     "resume": ["exec", "resume", "{handle}", ["-m", "{model}"], ["-c", "model_reasoning_effort={effort}"],
                "-c", "approval_policy=never", "-c", "windows.sandbox=unelevated",
                "-c", "sandbox_mode={sandbox}", ["-c", "sandbox_workspace_write.writable_roots={add_dirs_json}"], ["-i", "{image}"],
-               "--skip-git-repo-check", "--json", "{access_args}", ["--output-schema", "{receipt_schema}"], "{mcp_args}", "{extra_args}", "-"],
+               "--skip-git-repo-check", "--json", "{access_args}", "{mcp_args}", "{extra_args}", "-"],
     "fork": ["exec", "fork", "{handle}", ["-m", "{model}"], ["-c", "model_reasoning_effort={effort}"],
              "-c", "approval_policy=never", "-c", "windows.sandbox=unelevated",
              "-s", "{sandbox}", "-C", "{cwd}", ["--add-dir", "{add_dir}"], ["-i", "{image}"],
-             "--skip-git-repo-check", "--json", "{access_args}", ["--output-schema", "{receipt_schema}"], "{mcp_args}", "{extra_args}", "-"],
+             "--skip-git-repo-check", "--json", "{access_args}", "{mcp_args}", "{extra_args}", "-"],
     "_parent_flags_doc": "These options take values and belong to exec, so argv preparation places them before fork.",
     "parent_flags": {"fork": ["-s", "-C", "--add-dir"]},
     "access": {
@@ -135,7 +138,6 @@
     "handle": "stream",
     "resume_fail": ["no rollout found", "thread/resume failed"],
     "parser": "codex-jsonl",
-    "usage_cumulative": true,
     "session_log": {"glob": ["~/.codex/sessions/*/*/*/rollout-*-{handle}.jsonl", "~/.codex/sessions/**/*{handle}*.jsonl"],
                     "ctx": ["payload", "info", "last_token_usage", "input_tokens"],
                     "window": ["payload", "info", "model_context_window"],
@@ -159,11 +161,11 @@
       }
     },
     "access_meta": {
-      "read": {"label": "只读审阅", "desc": "read-only 沙盒，仅查代码不改文件，不占写锁", "lock": "shared"},
-      "coord": {"label": "协调", "desc": "只读沙盒；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "你的沙盒是只读的，hb 命令写不进黑板。建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
-      "write": {"label": "读写施工", "desc": "workspace-write 沙盒，可修改工作区与输出目录"},
+      "read": {"label": "只读审阅", "desc": "read-only 沙盒，仅查代码不改文件", "lock": "shared"},
+      "coord": {"label": "协调", "desc": "只读沙盒；用黑板的工具派活收单", "lock": "shared"},
+      "write": {"label": "读写施工", "desc": "workspace-write 沙盒，可修改工作区与输出目录（在工单自己的检出里改）"},
       "full": {"label": "完全放权", "desc": "danger-full-access 无沙盒限制"},
-      "max": {"label": "满血", "desc": "带上 ~/.codex 里你自己的配置（MCP、插件、生图），无沙盒限制（自动占写锁）"}
+      "max": {"label": "满血", "desc": "带上 ~/.codex 里你自己的配置（MCP、插件、生图），无沙盒限制"}
     },
     "ctx_window": 400000,
     "cache_ttl_sec": 3600,
@@ -171,12 +173,18 @@
   },
   "agy": {
     "quota_windows": ["gemini models "],
-    "_mcp_http": "When a turn has MCP grants and the Hub is serving, HARNESS_MCP_URL is the turn-scoped JSON-RPC endpoint. HARNESS_BOARD_TOKEN is sent as X-HB-Token when a board HTTP request needs the handshake. Keep both out of files and replies.",
+    "mcp": {
+      "home": "{home}",
+      "file": {"path": "{home}/.gemini/config/mcp_config.json", "content": {"mcpServers": {"{server}": {"serverUrl": "{url}"}}}},
+      "env": {"USERPROFILE": "{home}", "HOME": "{home}"},
+      "permission": "mcp({server}/{tool})",
+      "args": [["--settings", "{\"permissions\":{\"allow\":{mcp_allow},\"deny\":{access_deny}}}"]]
+    },
     "seat_presets": {
-      "worker": {"model": "gemini-4-neon-high", "receipt": "json"},
+      "worker": {"model": "gemini-4-neon-high"},
       "auditor": {"model": "gemini-4-neon-high", "access": "read"}
     },
-    "capabilities": {"mcp": false, "mcp_transport": null, "quota": "cli", "browser": false},
+    "capabilities": {"mcp": true, "mcp_transport": "http", "quota": "cli", "browser": false},
     "dispatch": {"access":{"read":["local-read","media-input"],"coord":["local-read","media-input"],"write":["local-read","local-write","local-shell","media-input"],"full":["local-read","local-write","local-shell","media-input"],"max":["local-read","local-write","local-shell","media-input"]}},
     "exe": [
       ["%LOCALAPPDATA%/agy/bin/agy.exe"],
@@ -185,13 +193,13 @@
     ],
     "new": ["--input-format", "stream-json", "--output-format", "stream-json",
             ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
-            "{access_args}", "{extra_args}", "-p", ""],
+            "{access_args}", "{mcp_args}", "{extra_args}", "-p", ""],
     "resume": ["--input-format", "stream-json", "--output-format", "stream-json",
                ["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{add_dir}"], ["--add-dir", "{image_dir}"],
-               "--conversation", "{handle}", "{access_args}", "{extra_args}", "-p", ""],
+               "--conversation", "{handle}", "{access_args}", "{mcp_args}", "{extra_args}", "-p", ""],
     "access": {
-      "read": {"args": ["--mode", "plan"], "lock": "shared"},
-      "coord": {"args": ["--mode", "plan"], "lock": "shared"},
+      "read": {"args": [], "lock": "shared", "deny": ["write_file({cwd})", "command(*)"]},
+      "coord": {"args": [], "lock": "shared", "deny": ["write_file({cwd})"]},
       "write": {"args": [], "writes": true},
       "full": {"args": ["--dangerously-skip-permissions"]},
       "max": {"args": ["--dangerously-skip-permissions"]}
@@ -202,7 +210,6 @@
     "handle": "stream",
     "resume_handle_check": true,
     "parser": "agy-stream",
-    "denied_retry": "上一轮你要执行的操作被拒绝了，那一轮作废：这个席位在非交互模式下做不了需要授权的操作（比如跑命令）。请不用这类操作重新完成上一轮的任务：读文件用读文件工具；非跑命令不可的，在回复里写清楚要跑什么、为什么，交给主控或能跑命令的席位。",
     "vendor": "Google",
     "label": "Antigravity (AGY)",
     "default_access": "write",
@@ -215,11 +222,11 @@
       "label_suffix_regex": "\\s*\\((Low|Medium|High|XHigh|Max|Ultra)\\)$"
     },
     "access_meta": {
-      "read": {"label": "只读审阅", "desc": "plan 模式，仅规划与阅读，不占写锁", "lock": "shared"},
-      "coord": {"label": "协调", "desc": "只读工程文件；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "这个席位跑不了任何命令：一跑命令，整轮就作废、没有输出。读文件用你的读文件工具；建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
-      "write": {"label": "读写施工", "desc": "按你在 agy 里设的权限预设执行（能改文件、能跑命令）"},
+      "read": {"label": "只读审阅", "desc": "只读，不改文件、不跑命令", "lock": "shared"},
+      "coord": {"label": "协调", "desc": "只读工程文件，能跑命令看情况", "lock": "shared"},
+      "write": {"label": "读写施工", "desc": "在自己的工作目录里改文件、跑命令（这个席位用自己的家目录，不读你的 agy 设置）"},
       "full": {"label": "完全放权", "desc": "跳过所有工具权限确认"},
-      "max": {"label": "满血", "desc": "用你在 agy 里的全部配置，跳过所有工具权限确认（自动占写锁）"}
+      "max": {"label": "满血", "desc": "用你在 agy 里的全部配置，跳过所有工具权限确认"}
     },
     "efforts": [],
     "ctx_window": 1000000,
@@ -230,11 +237,11 @@
     "capabilities": {"mcp": false, "mcp_transport": null, "quota": null, "browser": true},
     "dispatch": {"access": {"read": ["attachments"]}, "flags": {"--bundle": "cloud-linux", "--tools": "local-read-tools"}},
     "seat_presets": {
-      "web-review": {"model": "neon", "effort": "high", "access": "read", "receipt": "prose"},
+      "web-review": {"model": "neon", "effort": "high", "access": "read"},
       "auditor": {"model": "neon", "effort": "high", "access": "read"},
-      "web-linux": {"access": "read", "receipt": "json", "args": ["--bundle"]}
+      "web-linux": {"access": "read", "args": ["--bundle"]}
     },
-    "_doc": "The Gemini web app (gemini.google.com, the person's own signed-in subscription: its quota is separate from the agy / Gemini CLI one) as a seat, driven through the BrowserOS browser (drivers/gemini_web.py; page details in drivers/gemini_web.json). Text only: it reads what the prompt carries and answers; it cannot open files or run commands, so it suits analysis, review and second opinions (and the lead's [hb] lines still work, the kernel runs them). The conversation's id is the lease handle: a resumed turn sends only what is new into the same web conversation. BrowserOS must be open. When Google asks for a person (sign-in, unusual traffic, a robot check) the turn stops and says so; the driver never tries to get past it.",
+    "_doc": "The Gemini web app (gemini.google.com, the person's own signed-in subscription: its quota is separate from the agy / Gemini CLI one) as a seat, driven through the BrowserOS browser (drivers/gemini_web.py; page details in drivers/gemini_web.json). Text only: it reads what the prompt carries and answers; it cannot open files, run commands or use the board's tools, so it suits analysis, review and second opinions. The conversation's id is the lease handle: a resumed turn sends only what is new into the same web conversation. BrowserOS must be open. When Google asks for a person (sign-in, unusual traffic, a robot check) the turn stops and says so; the driver never tries to get past it.",
     "vendor": "Google",
     "label": "Gemini 网页版",
     "exe": [
@@ -400,9 +407,9 @@
     "capabilities": {"mcp": false, "mcp_transport": null, "quota": null, "browser": false, "api": true},
     "dispatch": {"access": {"read": ["local-read", "image-input"], "coord": ["local-read", "image-input"], "write": ["local-read", "local-write", "local-shell", "image-input"], "full": ["local-read", "local-write", "local-shell", "image-input"]}},
     "exe": [["{python}", "{root}/drivers/llm_api.py"]],
-    "new": ["--provider", "gemini-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "{access_args}", "{extra_args}"],
-    "resume": ["--provider", "gemini-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--conversation", "{handle}", "{access_args}", "{extra_args}"],
-    "fork": ["--provider", "gemini-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--fork-from", "{handle}", "{access_args}", "{extra_args}"],
+    "new": ["--provider", "gemini-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], "{access_args}", "{extra_args}"],
+    "resume": ["--provider", "gemini-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], "--conversation", "{handle}", "{access_args}", "{extra_args}"],
+    "fork": ["--provider", "gemini-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], "--fork-from", "{handle}", "{access_args}", "{extra_args}"],
     "access": {
       "read": {"args": ["--access", "read"], "lock": "shared"},
       "coord": {"args": ["--access", "coord"], "lock": "shared"},
@@ -410,10 +417,10 @@
       "full": {"args": ["--access", "full"]}
     },
     "access_meta": {
-      "read": {"label": "只读审阅", "desc": "只读检索工程文件，不改文件、不占写锁", "lock": "shared"},
-      "coord": {"label": "协调", "desc": "只读工程文件；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "你的沙盒是只读的。建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
-      "write": {"label": "读写施工", "desc": "可在工作区内读写文件、运行命令（自动占写锁）"},
-      "full": {"label": "完全放权", "desc": "不限制目录边界，可执行本地读写与命令（自动占写锁）"}
+      "read": {"label": "只读审阅", "desc": "只读检索工程文件，不改文件", "lock": "shared"},
+      "coord": {"label": "协调", "desc": "只读工程文件；连不上黑板的工具，派不了活", "lock": "shared"},
+      "write": {"label": "读写施工", "desc": "可在工作区内读写文件、运行命令（在工单自己的检出里改）"},
+      "full": {"label": "完全放权", "desc": "不限制目录边界，可执行本地读写与命令"}
     },
     "default_access": "write",
     "clear_env": [],
@@ -457,9 +464,9 @@
     "capabilities": {"mcp": false, "mcp_transport": null, "quota": null, "browser": false, "api": true},
     "dispatch": {"access": {"read": ["local-read", "image-input"], "coord": ["local-read", "image-input"], "write": ["local-read", "local-write", "local-shell", "image-input"], "full": ["local-read", "local-write", "local-shell", "image-input"]}},
     "exe": [["{python}", "{root}/drivers/llm_api.py"]],
-    "new": ["--provider", "claude-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "{access_args}", "{extra_args}"],
-    "resume": ["--provider", "claude-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--conversation", "{handle}", "{access_args}", "{extra_args}"],
-    "fork": ["--provider", "claude-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--fork-from", "{handle}", "{access_args}", "{extra_args}"],
+    "new": ["--provider", "claude-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], "{access_args}", "{extra_args}"],
+    "resume": ["--provider", "claude-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], "--conversation", "{handle}", "{access_args}", "{extra_args}"],
+    "fork": ["--provider", "claude-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], "--fork-from", "{handle}", "{access_args}", "{extra_args}"],
     "access": {
       "read": {"args": ["--access", "read"], "lock": "shared"},
       "coord": {"args": ["--access", "coord"], "lock": "shared"},
@@ -467,10 +474,10 @@
       "full": {"args": ["--access", "full"]}
     },
     "access_meta": {
-      "read": {"label": "只读审阅", "desc": "只读检索工程文件，不改文件、不占写锁", "lock": "shared"},
-      "coord": {"label": "协调", "desc": "只读工程文件；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "你的沙盒是只读的。建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
-      "write": {"label": "读写施工", "desc": "可在工作区内读写文件、运行命令（自动占写锁）"},
-      "full": {"label": "完全放权", "desc": "不限制目录边界，可执行本地读写与命令（自动占写锁）"}
+      "read": {"label": "只读审阅", "desc": "只读检索工程文件，不改文件", "lock": "shared"},
+      "coord": {"label": "协调", "desc": "只读工程文件；连不上黑板的工具，派不了活", "lock": "shared"},
+      "write": {"label": "读写施工", "desc": "可在工作区内读写文件、运行命令（在工单自己的检出里改）"},
+      "full": {"label": "完全放权", "desc": "不限制目录边界，可执行本地读写与命令"}
     },
     "default_access": "write",
     "clear_env": [],
@@ -514,9 +521,9 @@
     "capabilities": {"mcp": false, "mcp_transport": null, "quota": null, "browser": false, "api": true},
     "dispatch": {"access": {"read": ["local-read", "image-input"], "coord": ["local-read", "image-input"], "write": ["local-read", "local-write", "local-shell", "image-input"], "full": ["local-read", "local-write", "local-shell", "image-input"]}},
     "exe": [["{python}", "{root}/drivers/llm_api.py"]],
-    "new": ["--provider", "openai-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "{access_args}", "{extra_args}"],
-    "resume": ["--provider", "openai-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--conversation", "{handle}", "{access_args}", "{extra_args}"],
-    "fork": ["--provider", "openai-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--fork-from", "{handle}", "{access_args}", "{extra_args}"],
+    "new": ["--provider", "openai-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], "{access_args}", "{extra_args}"],
+    "resume": ["--provider", "openai-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], "--conversation", "{handle}", "{access_args}", "{extra_args}"],
+    "fork": ["--provider", "openai-api", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], "--fork-from", "{handle}", "{access_args}", "{extra_args}"],
     "access": {
       "read": {"args": ["--access", "read"], "lock": "shared"},
       "coord": {"args": ["--access", "coord"], "lock": "shared"},
@@ -524,10 +531,10 @@
       "full": {"args": ["--access", "full"]}
     },
     "access_meta": {
-      "read": {"label": "只读审阅", "desc": "只读检索工程文件，不改文件、不占写锁", "lock": "shared"},
-      "coord": {"label": "协调", "desc": "只读工程文件；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "你的沙盒是只读的。建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
-      "write": {"label": "读写施工", "desc": "可在工作区内读写文件、运行命令（自动占写锁）"},
-      "full": {"label": "完全放权", "desc": "不限制目录边界，可执行本地读写与命令（自动占写锁）"}
+      "read": {"label": "只读审阅", "desc": "只读检索工程文件，不改文件", "lock": "shared"},
+      "coord": {"label": "协调", "desc": "只读工程文件；连不上黑板的工具，派不了活", "lock": "shared"},
+      "write": {"label": "读写施工", "desc": "可在工作区内读写文件、运行命令（在工单自己的检出里改）"},
+      "full": {"label": "完全放权", "desc": "不限制目录边界，可执行本地读写与命令"}
     },
     "default_access": "write",
     "clear_env": [],
@@ -572,9 +579,9 @@
     "capabilities": {"mcp": false, "mcp_transport": null, "quota": null, "browser": false, "api": true},
     "dispatch": {"access": {"read": ["local-read", "image-input"], "coord": ["local-read", "image-input"], "write": ["local-read", "local-write", "local-shell", "image-input"], "full": ["local-read", "local-write", "local-shell", "image-input"]}},
     "exe": [["{python}", "{root}/drivers/llm_api.py"]],
-    "new": ["--provider", "openai-compat", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "{access_args}", "{extra_args}"],
-    "resume": ["--provider", "openai-compat", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--conversation", "{handle}", "{access_args}", "{extra_args}"],
-    "fork": ["--provider", "openai-compat", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], ["--receipt-schema", "{receipt_schema}"], "--fork-from", "{handle}", "{access_args}", "{extra_args}"],
+    "new": ["--provider", "openai-compat", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], "{access_args}", "{extra_args}"],
+    "resume": ["--provider", "openai-compat", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], "--conversation", "{handle}", "{access_args}", "{extra_args}"],
+    "fork": ["--provider", "openai-compat", ["--model", "{model}"], ["--effort", "{effort}"], "--cwd", "{cwd}", ["--root", "{add_dir}"], ["--image", "{image}"], "--fork-from", "{handle}", "{access_args}", "{extra_args}"],
     "access": {
       "read": {"args": ["--access", "read"], "lock": "shared"},
       "coord": {"args": ["--access", "coord"], "lock": "shared"},
@@ -582,10 +589,10 @@
       "full": {"args": ["--access", "full"]}
     },
     "access_meta": {
-      "read": {"label": "只读审阅", "desc": "只读检索工程文件，不改文件、不占写锁", "lock": "shared"},
-      "coord": {"label": "协调", "desc": "只读工程文件；派活写在回复里，由黑板执行", "lock": "shared", "prompt": "你的沙盒是只读的。建席位、派活、记 worklog 一律写成回复里单独一行的 `[hb] …`，或一个 ```hb 代码块（第一行是命令，后面几行是要交代的话），黑板会在这一轮结束后替你执行。"},
-      "write": {"label": "读写施工", "desc": "可在工作区内读写文件、运行命令（自动占写锁）"},
-      "full": {"label": "完全放权", "desc": "不限制目录边界，可执行本地读写与命令（自动占写锁）"}
+      "read": {"label": "只读审阅", "desc": "只读检索工程文件，不改文件", "lock": "shared"},
+      "coord": {"label": "协调", "desc": "只读工程文件；连不上黑板的工具，派不了活", "lock": "shared"},
+      "write": {"label": "读写施工", "desc": "可在工作区内读写文件、运行命令（在工单自己的检出里改）"},
+      "full": {"label": "完全放权", "desc": "不限制目录边界，可执行本地读写与命令"}
     },
     "default_access": "write",
     "clear_env": [],

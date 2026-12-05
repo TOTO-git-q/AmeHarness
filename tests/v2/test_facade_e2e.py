@@ -17,8 +17,8 @@ from uuid import uuid4
 import pytest
 
 import hub_server
-from ameharness import browser, config, engine, facade, store, workspace, worktrees
-from ameharness.contracts import BoardError, HUMAN, STEP_INVENTORY, now_iso
+from ameharness import admission, browser, config, engine, facade, mail, store
+from ameharness.contracts import BoardError, HUMAN, INFLIGHT, now_iso
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -39,38 +39,24 @@ def board(monkeypatch):
         monkeypatch.delenv(variable, raising=False)
     actor = directory / "actor.py"
     actor.write_text(
-        """import json, os, pathlib, subprocess, sys, time
+        """import pathlib, sys, time
 prompt = sys.stdin.read()
-out = pathlib.Path(os.environ["HARNESS_BOARD_OUT"])
-token = os.environ.get("HARNESS_MCP_TOKEN")
-if token:
-    config = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
-    server = config["mcpServers"]["harness_board"]
-    request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    child = subprocess.run([server["command"], *server["args"]], input=request + "\\n",
-                           text=True, capture_output=True, check=True)
-    names = [tool["name"] for tool in json.loads(child.stdout)["result"]["tools"]]
-    assert names == ["read_entries"]
-    assert token not in json.dumps(config)
-    assert os.environ["HARNESS_BOARD_TOKEN"]
-    assert os.environ["HARNESS_MCP_URL"].endswith("/api/mcp/" + token)
-    (out / "rpc.txt").write_text(names[0], encoding="utf-8")
 if "hold until stopped" in prompt:
     time.sleep(30)
-for marker, status, code in (("k2-false-success", "done", 17), ("k2-blocked-receipt", "blocked", 0)):
-    if marker in prompt:
-        print(json.dumps({"status": status, "completed": [], "decisions": [], "artifacts": [], "metrics": [],
-                          "commands": [], "blocker": "fixture blocker" if status == "blocked" else ""}))
-        sys.exit(code)
+if "write order evidence" in prompt:
+    pathlib.Path("order-evidence.txt").write_text("verified", encoding="utf-8")
+if "fixture process failure" in prompt:
+    sys.exit(17)
 print("actor finished")
 """, encoding="utf-8")
     definition = {"exe": [[sys.executable, str(actor)]], "new": ["test", "{mcp_args}"], "parser": "text",
                   "access": {"read": {"lock": "shared"}, "write": {}}, "default_access": "read",
-                  "mcp": {"format": "json", "args": [["--test-mcp-config", "{mcp_config}"]]}}
+                  "mcp": {"env": {"HB_TOKEN": "{token}"}}}
     fixtures = {name: {"exe": [], "model_discovery": None} for name in ("agy", "claude", "codex", "gemini-web")}
     (root / "adapters.json").write_text(json.dumps({**fixtures, "test": definition}), encoding="utf-8")
     (root / "defaults.json").write_text(json.dumps({"heartbeat": {"enabled": False},
-                                                   "wake": {"sweep_sec": 3600}}), encoding="utf-8")
+                                                   "wake": {"sweep_sec": 3600},
+                                                   "mcp": {"roles": {"lead": ["read_entries", "dispatch"]}}}), encoding="utf-8")
     try:
         yield root, tree
     finally:
@@ -101,6 +87,13 @@ def until(get, predicate=bool, timeout=12):
     pytest.fail(f"timed out waiting for result: {result!r}")
 
 
+def admit_message(root, sid, seat):
+    with store.write_transaction(root) as db:
+        mail.send(db, root, sid, sender=HUMAN, to=seat, text="fixture message")
+        started, = admission.admit(db, root, sid)
+        return store.get_turn(root, sid, started["turn_id"], conn=db)
+
+
 def test_legacy_and_v2_cli(board):
     root, tree = board
     path = tree / "source.txt"
@@ -111,7 +104,7 @@ def test_legacy_and_v2_cli(board):
           lambda value: value and value["state"] == "ready")
     assert cli("sessions")["sessions"][0]["id"] == sid
     assert cli("hub")["locked_by_env"]
-    assert cli("recover", *session)["recovered"] == []
+    assert cli("recover", *session)["ok"]
     assert cli("seat", "lead", "--harness", "test", *session)["seat"]["id"] == "lead"
     assert cli("fork", "--seat", "lead", "--id", "helper", *session)["seat"]["forked_from"]["seat"] == "lead"
     textfile = tree / "payload.txt"
@@ -122,8 +115,12 @@ def test_legacy_and_v2_cli(board):
     assert posted["text"] == "first\r\nsecond" and posted["data"]["example"] == 3
     assert cli("mark", "--re", posted["seq"], "--op", "resolve", *session)["entry"]["kind"] == "mark"
     assert "check preview" in cli("preview", "--seat", "lead", "--text", "check preview", "--show", *session)["prompt"]
-    assert cli("run", "--seat", "lead", "--wait", "--allow-prose", *session)["delivery_status"] == "done"
-    assert cli("release", "--seat", "lead", *session)["seat"]["lease"] is None
+    # a seat reaches the board through the board's own server: a turn starts only while one runs
+    with server(background=False):
+        completed = cli("run", "--seat", "lead", "--wait", "--text", "reply to me", *session)
+    assert completed["turn"]["drained"] == [completed["seq"]]
+    assert completed["turn"]["status"] == "done" and completed["reply"].strip() == "actor finished"
+    assert not cli("carry-on", "--seat", "lead", *session)["seat"]["held"]
     uploaded = cli("upload", path, *session)
     assert uploaded["size"] == 6
     path.write_text("after", encoding="utf-8")
@@ -136,13 +133,7 @@ def test_legacy_and_v2_cli(board):
     assert cli("topology", *session)["seats"]
     assert "quotas" in cli("quota")
     assert cli("heartbeat", "--once", *session)["id"] >= 1
-    project = cli("project", "create", "--id", "cli-project", "--goal", "Finish it", *session)["project"]
-    assert cli("project", "show", project["id"], *session)["project"]["goal"] == "Finish it"
-    assert cli("project", "pause", project["id"], *session)["project"]["paused"]
-    assert not cli("project", "resume", project["id"], *session)["project"]["paused"]
-    assert cli("project", "checkpoint", project["id"], "--checkpoint", '{"progress": 1}',
-               *session)["project"]["checkpoint"]["progress"] == 1
-    assert cli("approval", "list", *session)["approvals"] == []
+    assert cli("order", "list", *session)["orders"] == []
     assert cli("subtask", "register", "--task-id", "cli-task", *session)["subtask"]["task_id"] == "cli-task"
     cli("subtask", "event", "--task-id", "cli-task", "--event", '{"event_id":"e","kind":"start"}', *session)
     assert cli("subtask", "replay", *session)["events"][0]["event_id"] == "e"
@@ -152,85 +143,34 @@ def test_legacy_and_v2_cli(board):
     assert cli("delete", "--confirm", sid, *session)["deleted"] == sid
 
 
-@pytest.mark.parametrize(("marker", "claimed", "rc", "effective"), [
-    ("k2-false-success", "done", 17, "failed"),
-    ("k2-blocked-receipt", "blocked", 0, "blocked"),
-])
-def test_wait_cli_requires_successful_process_and_delivery(board, marker, claimed, rc, effective):
-    root, tree = board
+def test_wait_cli_reports_a_failed_process(board):
+    _, tree = board
     facade.create_session(cwd=tree, sid="verdict")
     args = ["-s", "verdict"]
-    cli("seat", "worker", "--harness", "test", "--receipt", "json", *args)
-    project = cli("project", "create", "--id", "work", "--goal", "Verify delivery", *args)["project"]
-    result = cli("run", "--seat", "worker", "--wait", "--project-id", project["id"], "--attempt-id", "try-1",
-                 "--text", marker, *args, exit_code=1)
+    cli("seat", "worker", "--harness", "test", *args)
+    with server(background=False):
+        result = cli("run", "--seat", "worker", "--wait", "--text", "fixture process failure", *args, exit_code=1)
+        # a CLI that failed counts as a died turn: the seat is given the message once more (spec 6.5), and that turn
+        # fails the same way; the test waits for it so that nothing it started still runs when its folder goes
+        turns = until(lambda: store.get_state(facade.hub(), "verdict")["turns"],
+                      lambda rows: len(rows) == 2 and all(row["status"] not in INFLIGHT for row in rows))
     assert result["ok"] is False
-    assert result["claimed_receipt_status"] == claimed
-    assert result["process_exit_code"] == rc
-    assert result["effective_delivery_status"] == effective
-    assert result["turn"]["project_id"] == project["id"] and result["turn"]["attempt_id"] == "try-1"
-    wake = cli("wake", "--seat", "worker", "--in", "1h", "--project-id", project["id"], "--attempt-id",
-               "try-2", "--text", "continue", *args)["wake"]
-    assert (wake["project_id"], wake["attempt_id"]) == (project["id"], "try-2")
+    assert result["turn"]["exit_code"] == 17
+    assert result["turn"]["status"] == "failed" and result["seq"] in result["turn"]["drained"]
+    assert [turn["status"] for turn in turns] == ["failed", "failed"]
 
 
-@pytest.fixture
-def attached_worktree(board):
+def test_seal_golden_seat_persists_lease(board):
     root, tree = board
 
-    def git(*args, cwd=tree):
-        return subprocess.check_output(["git", "-c", "core.longpaths=true", *args], cwd=cwd,
-                                       stderr=subprocess.STDOUT, encoding="utf-8").strip()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tree), *args], text=True).strip()
 
     git("init", "-q")
-    (tree / "input.txt").write_text("original", encoding="utf-8")
-    git("add", "input.txt")
-    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "baseline")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm",
+        "baseline")
     facade.create_session(cwd=tree, sid="git")
-    assert cli("seat", "worker", "--harness", "test", "--no-worktree", "-s", "git")["seat"]["worktree"] is False
-    seat = cli("seat", "worker", "--worktree", "-s", "git")["seat"]
-    path = Path(worktrees.prepare(root, "git", seat, tree))
-    return root, tree, path, git
-
-
-def test_what_a_new_worktree_came_with_is_an_inventory_not_the_work_of_the_turn_that_holds_it(attached_worktree):
-    root, tree, path, git = attached_worktree
-    assert workspace.acquire_workspace_lock(root, "git", "t-worker", "worker", path)["acquired"]
-    try:
-        seen = workspace.probe(root, "git", cause="manual")          # any other turn's probe happens to look first
-        (path / "made.txt").write_text("by the worker", encoding="utf-8")
-        later = workspace.probe(root, "git", cause="manual")
-    finally:
-        workspace.release_workspace_lock(root, "git", "t-worker")
-    in_worktree = lambda found: {(step["cause"], step["provenance"], step["observed_turn"]) for step in found["steps"]
-                                 if any(workspace.under(f["path"], path) for f in step["files"])}
-    assert in_worktree(seen) == {(STEP_INVENTORY, "unknown", None)}
-    # what the seat does there afterwards is still seen as its turn's
-    assert in_worktree(later) == {("turn", "observed_candidate", "t-worker")}
-
-
-def test_a_turn_that_holds_the_main_repository_merges_a_seats_worktree_under_its_own_hold(attached_worktree):
-    root, tree, path, git = attached_worktree
-    (path / "made.txt").write_text("by the worker", encoding="utf-8")
-    seat = facade.get_seat("git", "worker")
-    assert workspace.acquire_workspace_lock(root, "git", "t-lead", "lead", tree)["acquired"]
-    try:
-        # someone else cannot bring the work in while the lead's turn holds the repository
-        with pytest.raises(BoardError, match="main repo is busy"):
-            worktrees.merge(root, "git", seat, tree)
-        merged = worktrees.merge(root, "git", seat, tree, holder="t-lead")
-        assert merged["merged"] and merged["files_changed"] == 1
-        assert (tree / "made.txt").read_text(encoding="utf-8") == "by the worker"
-        assert "made.txt" in git("status", "--porcelain")  # brought in as a change, not committed
-        # the lead's turn still holds the repository afterwards
-        assert not workspace.acquire_workspace_lock(root, "git", "t-other", "other", tree)["acquired"]
-    finally:
-        workspace.release_workspace_lock(root, "git", "t-lead")
-        workspace.release_workspace_lock(root, "git", "t-other")
-
-
-def test_seal_golden_seat_persists_worktree_lease(attached_worktree):
-    root, tree, path, git = attached_worktree
+    facade.add_seat("git", {"id": "worker", "harness": "test"})
     with pytest.raises(BoardError, match="no valid lease handle"):
         facade.seal_golden_seat("git", "worker")
 
@@ -239,15 +179,14 @@ def test_seal_golden_seat_persists_worktree_lease(attached_worktree):
         db.execute("UPDATE seats SET lease_json=?, model='sealed-model' WHERE session_id='git' AND id='worker'",
                    (store.dumps(lease),))
     snapshot = facade.seal_golden_seat("git", "worker")
-    assert snapshot == {**lease, "cwd": str(path), "git_head": git("rev-parse", "HEAD", cwd=path),
+    assert snapshot == {**lease, "cwd": str(tree), "git_head": git("rev-parse", "HEAD"),
                         "model": "sealed-model", "sealed_at": snapshot["sealed_at"]}
     assert snapshot["sealed_at"]
     stored = facade.get_seat("git", "worker")
     assert stored["golden_lease"] == snapshot and stored["lease"] == lease
-    assert Path(stored["worktree_repo"]) == tree
-    assert facade.release("git", "worker")["golden_lease"] == snapshot
+    assert facade.carry_on("git", "worker")["golden_lease"] == snapshot
 
-    turn = store.admit_turn(root, "git", "worker")["turn"]
+    turn = admit_message(root, "git", "worker")
     with pytest.raises(BoardError, match="seat is busy"):
         facade.seal_golden_seat("git", "worker")
     with store.write_transaction(root) as db:
@@ -274,7 +213,7 @@ def test_facade_exposes_unknown_cache_and_observed_first_call(board):
     assert view["idle_sec"] >= 0 and view["ctx_window"] == 4096
     assert "first_call_cache" not in view
 
-    turn = store.admit_turn(root, "telemetry", "worker")["turn"]
+    turn = admit_message(root, "telemetry", "worker")
     assert "first_call_cache" not in facade.get_turn("telemetry", turn["id"])
     store.record_api_call(root, "telemetry", turn["id"], "worker",
                           {"response_id": "call-2", "call_index": 2, "is_first_call": False, "cache_read_tokens": 1000})
@@ -297,83 +236,12 @@ def test_facade_exposes_unknown_cache_and_observed_first_call(board):
     assert view["cache"] == "unknown" and view["touched_estimated"] is False and view["ctx_window"] == 16384
 
 
-def test_seat_delete_retains_dirty_worktree_and_failed_cleanup(attached_worktree, monkeypatch):
-    root, tree, path, git = attached_worktree
-    (path / "input.txt").write_text("dirty", encoding="utf-8")
-    denied = cli("seat", "worker", "--delete", "-s", "git", exit_code=2)
-    assert denied["dirty"] and Path(denied["worktree"]) == path
-    assert path.is_dir() and facade.get_seat("git", "worker")["id"] == "worker"
-    perform = worktrees._git
-
-    def fail_branch(cwd, *args, **kwargs):
-        if args[:2] == ("branch", "-D"):
-            raise BoardError("branch deletion failed", 409)
-        return perform(cwd, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(worktrees, "_git", fail_branch)
-        with pytest.raises(BoardError, match="branch deletion failed"):
-            facade.delete_seat("git", "worker", force=True)
-    assert not path.exists()
-    assert facade.get_seat("git", "worker")["worktree_branch"] == "hb/git/worker"
-    assert git("branch", "--list", "hb/git/worker")
-    assert cli("seat", "worker", "--delete", "--force", "-s", "git")["deleted"] == "worker"
-    assert git("branch", "--list", "hb/git/worker") == ""
-    assert cli("seat", "-s", "git")["seats"] == []
-
-
-def test_hub_migration_rejects_ahead_worktree_before_copy(attached_worktree, monkeypatch):
-    old, _, path, git = attached_worktree
-    dst = old.parent / "moved"
-    pointer = Path(os.environ["HARNESS_HUB_POINTER"])
-    pointer.write_text(json.dumps({"hub_dir": str(old)}), encoding="utf-8")
-    monkeypatch.delenv("HARNESS_HUB_DIR")
-    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm",
-        "ahead", cwd=path)
-    result = cli("hub", "--set", dst, "--migrate", exit_code=2)
-    assert result["worktrees"] == [str(path)]
-    assert str(path) in result["error"] and path.is_dir()
-    assert not dst.exists()
-    assert Path(cli("hub")["hub"]) == old
-
-
-def test_hub_migration_leaves_clean_seat_usable(attached_worktree, monkeypatch):
-    old, tree, original, _ = attached_worktree
-    dst = old.parent / "d"
-    Path(os.environ["HARNESS_HUB_POINTER"]).write_text(json.dumps({"hub_dir": str(old)}), encoding="utf-8")
-    monkeypatch.delenv("HARNESS_HUB_DIR")
-    assert cli("hub", "--set", dst, "--migrate")["migrated"] == ["git"]
-    seat = facade.get_seat("git", "worker")
-    migrated = Path(worktrees.prepare(dst, "git", seat, tree))
-    assert original.is_dir() and migrated.is_relative_to(dst)
-    assert (migrated / "input.txt").read_text(encoding="utf-8") == "original"
-    assert cli("seat", "worker", "--delete", "-s", "git")["deleted"] == "worker"
-    assert original.is_dir()
-
-
-def test_cli_project_gate_close_session_and_hooks(board):
-    root, tree = board
-    (tree / "gate.txt").write_text("evidence", encoding="utf-8")
+def test_cli_session_and_hooks(board):
+    _, tree = board
     facade.create_session(cwd=tree, sid="controls")
     args = ["-s", "controls"]
     cli("seat", "lead", "--harness", "test", *args)
-    session = cli("session", "--lead-seat", "lead", "--confirm-dispatch", *args)
-    assert (session["lead_seat"], session["confirm_dispatch"]) == ("lead", True)
-    assert cli("session", "--no-confirm-dispatch", *args)["confirm_dispatch"] is False
-    project = cli("project", "create", "--id", "check", "--goal", "Verify", "--acceptance",
-                  '[{"id":"readiness","text":"gate passes"}]', *args)["project"]["id"]
-    cid = engine.register_continuation(root, project, "lead", "external_event", {"event": "ready"}, "continue",
-                                       session_id="controls")["id"]
-    assert cli("project", "continuations", project, *args)["continuations"][0]["id"] == cid
-    assert cli("project", "cancel-continuation", project, cid, *args)["continuation"]["status"] == "cancelled"
-    assert cli("project", "event", project, "--event", "ready", "--event-id", "stable", *args)["dedup"] is False
-    assert cli("project", "event", project, "--event", "ready", "--event-id", "stable", *args)["dedup"] is True
-    denied = cli("project", "close", project, *args, exit_code=1)
-    assert denied["closed"] is False and "missing_gate" in denied["blocking_reasons"]
-    result = cli("project", "gate-run", project, "--criterion-id", "readiness", "--command",
-                 "echo phase-k2-gate", "--inputs", "gate.txt", *args)["evidence"]
-    assert result["passed"] and result["verified_execution"]
-    assert cli("project", "close", project, *args)["project"]["status"] == "completed"
+    assert cli("session", "--lead-seat", "lead", *args)["lead_seat"] == "lead"
     hook = {"id": "probe", "argv": [sys.executable, "-B", "-c", "pass"], "enabled": False}
     assert cli("health-hooks", "--json", json.dumps([hook]), *args)["hooks"][0]["id"] == "probe"
     assert cli("health-hooks", *args)["hooks"][0]["enabled"] is False
@@ -410,7 +278,7 @@ def test_cli_empirical_seat_presets(board):
     for index, (preset, harness, model, effort, access) in enumerate(cases):
         override = ["--harness", harness] if harness else []
         seat = cli("seat", f"seat-{index}", "--preset", preset, "-s", "presets", *override)["seat"]
-        assert (seat["model"], seat["effort"], seat["access"], seat["receipt_override"]) == (model, effort, access, "json")
+        assert (seat["model"], seat["effort"], seat["access"]) == (model, effort, access)
 
 
 @contextmanager
@@ -419,9 +287,10 @@ def server(*, background=True):
     worker = threading.Thread(target=listener.serve_forever, daemon=True)
     worker.start()
     maintenance = threading.Thread(target=hub_server._background, args=(listener,), daemon=True)
+    port = listener.server_address[1]
+    (facade.hub() / "server.json").write_text(json.dumps({"port": port}), encoding="utf-8")
     if background:
         maintenance.start()
-    port = listener.server_address[1]
 
     def req(method, path, body=None, headers=None):
         with_connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
@@ -482,8 +351,6 @@ def test_http_sse_mcp_and_super_ame(board):
     file = tree / "spaces 中文.txt"
     file.write_bytes(b"0123456789")
     with server() as (listener, port, req, api):
-        # Embedded hosts normally publish this record during serve().
-        (root / "server.json").write_text(json.dumps({"port": port}), encoding="utf-8")
         assert api("GET", "/api/health")["port"] == port
         assert api("GET", "/api/hub")["locked_by_env"]
         assert "defaults.json" in api("GET", "/api/kit")["files"]
@@ -493,7 +360,7 @@ def test_http_sse_mcp_and_super_ame(board):
         session = api("POST", "/api/sessions", {"id": "http", "title": "HTTP", "cwd": str(tree)})["session"]
         assert session["id"] == "http"
         prefix = "/api/sessions/http"
-        api("POST", prefix + "/seats", {"id": "lead", "harness": "test", "mcp_tools": ["read_entries"]})
+        api("POST", prefix + "/seats", {"id": "lead", "harness": "test"})
         api("PATCH", prefix + "/session", {"lead": "lead"})
         until(lambda: api("GET", prefix + "/state")["session"]["baseline"],
               lambda baseline: baseline and baseline["state"] == "ready")
@@ -520,22 +387,14 @@ def test_http_sse_mcp_and_super_ame(board):
             turn = api("POST", prefix + "/seats/lead/run", {"text": "hold until stopped"})["turn"]
             tid = turn["id"]
 
-            def credential():
-                with store._read_snapshot(root) as db:
-                    return db.execute("SELECT token FROM turn_tokens WHERE session_id=? AND turn_id=?", ("http", tid)).fetchone()
-
-            token = until(credential)[0]
+            token = turn_token(root, "http", tid)
             rpc = {"jsonrpc": "2.0", "method": "tools/list", "id": 1}
             tools = api("POST", f"/api/mcp/{token}", rpc)["result"]["tools"]
-            assert [tool["name"] for tool in tools] == ["read_entries"]
-            assert req("POST", f"/api/mcp/{token}", {"jsonrpc": "2.0", "method": "notifications/initialized"})[:2] == (204, b"")
-            cli_reply = cli("_mcp", "--token", token, stdin=json.dumps(rpc) + "\n")
-            assert cli_reply["result"]["tools"] == tools
-            until(lambda: (root / "sessions" / "http" / "turns" / tid / "out" / "rpc.txt").exists())
-            marker = api("POST", prefix + "/say", {"text": "SSE entry", "run": False})["entry"]
+            assert [tool["name"] for tool in tools] == ["read_entries", "dispatch"]
+            assert req("POST", f"/api/mcp/{token}", {"jsonrpc": "2.0", "method": "notifications/initialized"})[:2] == (202, b"")
+            marker = api("POST", prefix + "/entries", {"text": "SSE entry"})["entry"]
             assert api("POST", prefix + "/seats/lead/stop", {"turn": tid})["stopped"] == [tid]
-            stop_error = api("POST", f"/api/mcp/{token}", rpc)["error"]
-            assert stop_error["message"]
+            assert req("POST", f"/api/mcp/{token}", rpc)[0] == 401
             found, live = set(), []
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and found != {"entry", "step", "end"}:
@@ -568,44 +427,14 @@ def test_http_sse_mcp_and_super_ame(board):
         assert sum(entry["text"] == request["text"] for entry in log) == 1
 
 
-def test_v2_http_routes_and_continuation_after_settle(board):
-    root, tree = board
+def test_v2_http_session_and_subtask_routes(board):
+    _, tree = board
     with server(background=False) as (_, _, req, api):
-        api("POST", "/api/sessions", {"id": "v2", "cwd": str(tree)})
-        prefix = "/api/sessions/v2"
-        api("POST", prefix + "/seats", {"id": "lead", "harness": "test"})
-        api("POST", prefix + "/seats", {"id": "worker", "harness": "test"})
-        api("PATCH", prefix + "/session", {"lead": "lead", "auto": {"confirm_dispatch": True}})
-        project = api("POST", prefix + "/projects", {"id": "launch", "goal": "Ship",
-                       "acceptance": [{"id": "proof", "text": "proof"}]})["project"]
-        p = prefix + "/projects/" + project["id"]
-        assert api("GET", prefix + "/projects")["projects"][0]["id"] == "launch"
-        assert api("GET", p)["project"]["goal"] == "Ship"
-        assert api("POST", p + "/pause")["project"]["paused"]
-        assert not api("POST", p + "/resume")["project"]["paused"]
-        assert api("POST", p + "/checkpoint", {"checkpoint": {"progress": "started"}})["project"]["checkpoint_version"] == 1
-        evidence = api("POST", p + "/gate", {"criterion_id": "proof", "command": "test",
-                       "exit_code": 0, "cwd": str(tree)})["evidence"]
-        assert evidence["passed"]
-        turn = store.admit_turn(root, "v2", "lead", text="start", project_id="launch")["turn"]
-        continued = api("POST", p + "/continuations", {"seat_id": "worker", "kind": "after_turn",
-                        "condition": {"turn_id": turn["id"]}, "prompt_text": "follow up"})["continuation"]
-        child = subprocess.run([*BOARD, "_exec", "v2", turn["id"]], cwd=ROOT, capture_output=True, timeout=20)
-        assert child.returncode == 0, child.stderr
-        assert api("GET", p + "/continuations")["continuations"][0]["status"] == "fired"
-        assert continued["id"]
-        turns = api("GET", prefix + "/turns")["turns"]
-        followup = turns[-1]["id"]
-        assert followup != turn["id"]
-        finished = until(lambda: api("GET", f"{prefix}/turns/{followup}")["turn"],
-                         lambda turn: turn["status"] in ("done", "failed"))
-        assert finished["status"] == "done", finished["error_text"]
+        prefix = create_http_session(api, tree, "v2")
+        turn = api("POST", prefix + "/run", {"seat": "lead", "text": "start"})["turn"]
+        await_turn(api, prefix, turn["id"], "done")
         assert not api("GET", prefix + "/heartbeat")["heartbeat"]
         assert api("POST", prefix + "/heartbeat/once")["id"] == api("GET", prefix + "/heartbeat")["heartbeat"]["id"]
-        approval = store.admit_turn(root, "v2", "worker", from_seat="lead", text="confirm")["approval"]
-        assert api("GET", prefix + "/approvals?status=pending")["approvals"][0]["id"] == approval["id"]
-        result = api("POST", f"{prefix}/approvals/{approval['id']}/decide", {"decision": "reject"})
-        assert result["approval"]["status"] == "rejected"
         task = api("POST", prefix + "/subtasks", {"task_id": "dot", "parent_turn_id": turn["id"]})["subtask"]
         assert task["task_id"] == "dot"
         api("POST", prefix + "/subtasks/events", {"task_id": "dot", "event_id": "started", "kind": "start"})
@@ -625,17 +454,13 @@ def test_v2_http_routes_and_continuation_after_settle(board):
         assert api("POST", prefix + "/unarchive")["session"]["status"] == "active"
 
 
-def test_phase_k2_http_routes_and_revision_events(board, monkeypatch):
+def test_http_session_subtask_and_browser_revision_events(board, monkeypatch):
     root, tree = board
     with server(background=False) as (_, port, req, api):
         facade.create_session(cwd=tree, sid="revision")
         prefix = "/api/sessions/revision"
         for seat in ("lead", "worker"):
             api("POST", prefix + "/seats", {"id": seat, "harness": "test"})
-        project = "verified"
-        p = prefix + "/projects/" + project
-        api("POST", prefix + "/projects", {"id": project, "goal": "Ship",
-                                          "acceptance": [{"id": "gate", "text": "exit zero"}]})
         url = "https://gemini.google.com/app"
         manager = browser.BrowserManager(root)
         instance = manager.register_external(9222, instance_id="fixture")["id"]
@@ -667,15 +492,10 @@ def test_phase_k2_http_routes_and_revision_events(board, monkeypatch):
                     if event == name and predicate(data):
                         return data
 
-            api("PATCH", prefix + "/session", {"title": "Revised", "lead_seat": "lead", "relay": False,
-                                               "auto": {"confirm_dispatch": True}})
+            api("PATCH", prefix + "/session", {"title": "Revised", "lead_seat": "lead"})
             update = matching("session", lambda data: data["session"]["title"] == "Revised")
             session = update["session"]
-            assert session["lead_seat"] == "lead" and not session["relay"] and session["auto"]["confirm_dispatch"]
-            approval = store.admit_turn(root, "revision", "worker", from_seat="lead", text="confirm")["approval"]
-            assert matching("approval", lambda data: data["id"] == approval["id"])["status"] == "pending"
-            api("POST", f"{prefix}/approvals/{approval['id']}/decide", {"decision": "reject"})
-            assert matching("approval", lambda data: data["status"] == "rejected")["id"] == approval["id"]
+            assert session["lead_seat"] == "lead"
             api("POST", prefix + "/subtasks", {"task_id": "child"})
             api("POST", prefix + "/subtasks/events", {"task_id": "child", "event_id": "start", "kind": "start"})
             event = matching("subtask", lambda data: data.get("event_id") == "start")
@@ -687,19 +507,6 @@ def test_phase_k2_http_routes_and_revision_events(board, monkeypatch):
             assert archived["rev"] > update["rev"]
             api("POST", prefix + "/unarchive")
 
-        continuation = api("POST", p + "/continuations", {"seat_id": "worker", "kind": "external_event",
-                           "condition": {"event": "ready"}, "prompt_text": "continue"})["continuation"]
-        assert api("GET", p + "/continuations")["continuations"][0]["id"] == continuation["id"]
-        response = api("POST", f"{prefix}/continuations/{continuation['id']}/cancel")
-        assert response["continuation"]["status"] == "cancelled"
-        body = {"event": "ready", "event_id": "ready-1", "project_id": project}
-        assert api("POST", prefix + "/events/external", body)["dedup"] is False
-        assert api("POST", prefix + "/events/external", body)["dedup"] is True
-        assert api("POST", p + "/gate/run", {"criterion_id": "gate", "cwd": str(tree),
-                   "command": [sys.executable, "-B", "-c", "print('verified')"]})["evidence"]["verified_execution"]
-        assert api("POST", p + "/close")["closed"]
-        quotas = api("GET", "/api/quota?refresh=1")["quotas"]
-        assert {row["vendor"] for row in quotas} == {"anthropic", "openai", "google"}
 
 
 def test_demo_seed_verifies_hub_before_writing_configuration(board):
@@ -743,7 +550,7 @@ def test_contract_dump_and_windows_launcher(board):
     child = subprocess.run([sys.executable, "-B", "tools/contract_dump.py"], cwd=ROOT,
                            capture_output=True, text=True, encoding="utf-8", timeout=20)
     assert child.returncode == 0, child.stderr
-    for item in ("## CLI", "## HTTP", "## ENV", "## KIT", "_mcp", "/api/quota", "HARNESS_MCP_TOKEN"):
+    for item in ("## CLI", "## HTTP", "## ENV", "## KIT", "carry-on", "/api/quota", "HARNESS_BOARD_OUT"):
         assert item in child.stdout
     for heading, entries in (("ENTRY KINDS", ("pin", "wake", "meta_report")),
                              ("SESSION FILES", ("state.json", "log.jsonl"))):
@@ -849,36 +656,166 @@ def test_browser_http_dispatch(board, monkeypatch):
         assert api("POST", prefix + "/stop", {"instance_id": "owned"})["stopped"]
 
 
-def test_start_turn_propagates_hop_and_clears_held_edge(board, monkeypatch):
+def create_http_session(api, tree, sid, *, seats=("lead", "worker")):
+    assert api("POST", "/api/sessions", {"id": sid, "cwd": str(tree)})["session"]["workspace_kind"] == "plain"
+    prefix = f"/api/sessions/{sid}"
+    for seat in seats:
+        api("POST", prefix + "/seats", {"id": seat, "harness": "test"})
+    api("PATCH", prefix + "/session", {"lead": seats[0]})
+    return prefix
+
+
+def await_turn(api, prefix, tid, status):
+    if status == "running":
+        predicate = lambda turn: turn["status"] == "running" and turn["harness_pid"]
+    else:
+        predicate = lambda turn: turn["status"] not in INFLIGHT
+    turn = until(lambda: api("GET", f"{prefix}/turns/{tid}")["turn"], predicate)
+    assert turn["status"] == status, turn
+    return turn
+
+
+def turn_token(root, sid, tid):
+    def credential():
+        with store._read_snapshot(root) as db:
+            return db.execute("SELECT token FROM turn_tokens WHERE session_id=? AND turn_id=?", (sid, tid)).fetchone()
+    return until(credential)[0]
+
+
+def dispatch_order(api, token, name, *, body="", to="worker"):
+    result = api("POST", f"/api/mcp/{token}", {"jsonrpc": "2.0", "method": "tools/call", "id": 1,
+                  "params": {"name": "dispatch", "arguments": {
+                      "name": name, "goal": f"Finish {name}", "to": to, "body": body}}})["result"]
+    assert not result["isError"], result
+    return json.loads(result["content"][0]["text"])
+
+
+@contextmanager
+def order_session(root, tree, sid, *, background=False):
+    with server(background=background) as (_, _, _, api):
+        prefix = create_http_session(api, tree, sid, seats=("lead", "worker", "watcher"))
+        lead = api("POST", prefix + "/seats/lead/run", {"text": "hold until stopped"})["turn"]
+        await_turn(api, prefix, lead["id"], "running")
+        token = turn_token(root, sid, lead["id"])
+        try:
+            yield api, prefix, token
+        finally:
+            api("POST", prefix + "/stop_all", {"clear_queues": True})
+
+
+def test_the_persons_message_to_an_idle_seat_starts_a_turn_that_takes_it_first(board):
     root, tree = board
-    facade.create_session(cwd=tree, sid="hop-test")
-    for seat_id in ("lead", "worker", "reviewer"):
-        facade.add_seat("hop-test", {"id": seat_id, "harness": "test"})
-    lead_turn = store.admit_turn(root, "hop-test", "lead", text="go")["turn"]
-    monkeypatch.setenv("HARNESS_BOARD_SESSION", "hop-test")
-    monkeypatch.setenv("HARNESS_BOARD_SEAT", "lead")
-    monkeypatch.setenv("HARNESS_BOARD_TURN", lead_turn["id"])
-    child = facade.start_turn("hop-test", "worker", text="sub-task", detach=True)
-    assert child["parent_turn"] == lead_turn["id"] and child["hop"] == 1
-    monkeypatch.setenv("HARNESS_BOARD_SEAT", "worker")
-    monkeypatch.setenv("HARNESS_BOARD_TURN", child["id"])
-    grandchild = facade.start_turn("hop-test", "reviewer", text="nested", detach=True)
-    assert grandchild["parent_turn"] == child["id"] and grandchild["hop"] == 2
-    reply = store.append_entry(root, "hop-test", kind="msg", from_seat="worker", to=["reviewer"], text="done")
-    with store.write_transaction(root) as db:
-        db.execute("UPDATE turns SET reply_seq=?,reply_to_json=?,signals_json=? WHERE session_id=? AND id=?",
-                   (reply["seq"], json.dumps(["reviewer"]), json.dumps(["relay_paused:max_hops"]), "hop-test", child["id"]))
-    held_edges = [e for e in store.topology(root, "hop-test")["edges"]
-                  if e["kind"] == "reply" and e["from"] == "worker" and e["to"] == "reviewer"]
-    assert held_edges and held_edges[0]["held"] is True
-    facade.stop("hop-test", seat="reviewer", tid=grandchild["id"])
-    with store.write_transaction(root) as db:
-        db.execute("UPDATE seats SET running_turn=NULL WHERE session_id=? AND id='reviewer'", ("hop-test",))
-    store.admit_turn(root, "hop-test", "reviewer", re_seq=reply["seq"], from_seat="worker")
-    cleared_edges = [e for e in store.topology(root, "hop-test")["edges"]
-                     if e["kind"] == "reply" and e["from"] == "worker" and e["to"] == "reviewer"]
-    assert cleared_edges and cleared_edges[0]["held"] is False
-    facade.stop_all("hop-test", clear_queues=True)
+    with server(background=False) as (_, _, _, api):
+        prefix = create_http_session(api, tree, "person")
+        with store.write_transaction(root) as db:
+            prior = mail.send(db, root, "person", sender=mail.BOARD, to="lead", text="Earlier board mail")
+        refs = [{"path": "input.txt"}]
+        sent = api("POST", prefix + "/say", {"to": ["lead"], "text": "Read my message first", "refs": refs})
+        entry = sent["entry"]
+        turn, = sent["turns"]
+        assert entry["from"] == HUMAN and entry["refs"] == refs
+        finished = await_turn(api, prefix, turn["id"], "done")
+        assert finished["trigger_seq"] == entry["seq"]
+        assert finished["drained"] == [entry["seq"], prior]
+        reply, = api("GET", f"{prefix}/log?after={finished['reply_seq'] - 1}&limit=1")["entries"]
+        assert reply["to"] == [HUMAN] and reply["text"].strip() == "actor finished"
+
+
+def test_the_persons_stop_holds_the_seat_until_carry_on_or_their_next_message(board):
+    _, tree = board
+    with server(background=False) as (_, _, _, api):
+        prefix = create_http_session(api, tree, "hold")
+        seat = prefix + "/seats/lead"
+
+        def hold_and_wait(text):
+            first = api("POST", seat + "/run", {"text": "hold until stopped"})["turn"]
+            await_turn(api, prefix, first["id"], "running")
+            queued = api("POST", seat + "/run", {"text": text})
+            assert queued["queued"] and queued["turn"] is None
+            assert api("POST", seat + "/stop", {"turn": first["id"]})["stopped"] == [first["id"]]
+            await_turn(api, prefix, first["id"], "stopped")
+            state = api("GET", seat)["seat"]
+            assert state["held"] and state["running_turn"] is None
+            assert [item["seq"] for item in state["queue"]] == [queued["seq"]]
+            return queued["seq"]
+
+        seq = hold_and_wait("Carry-on message")
+        released = api("POST", seat + "/carry-on")["seat"]
+        assert not released["held"]
+        first = until(lambda: api("GET", prefix + "/turns")["turns"][-1],
+                      lambda turn: seq in (turn["drained"] or []))
+        assert await_turn(api, prefix, first["id"], "done")["drained"] == [seq]
+
+        seq = hold_and_wait("Earlier message")
+        sent = api("POST", seat + "/run", {"text": "Release by speaking"})
+        assert not sent["queued"] and not api("GET", seat)["seat"]["held"]
+        assert await_turn(api, prefix, sent["turn"]["id"], "done")["drained"] == [seq, sent["seq"]]
+
+
+def test_the_person_closes_and_drops_orders_through_the_routes(board):
+    root, tree = board
+    with order_session(root, tree, "orders") as (api, prefix, token):
+        path = prefix + "/orders"
+        cursor = api("GET", prefix + "/standing")["seq"]
+        dispatch_order(api, token, "accepted", body="write order evidence")
+        review = until(lambda: api("GET", path + "/accepted")["order"], lambda row: row["state"] == "review")
+        assert review["changes"] == [["A", "order-evidence.txt"]]
+        assert review["goal"] == "Finish accepted" and review["verdicts"] == {}
+        assert api("POST", path + "/accepted/close")["order"]["state"] == "closing"
+        assert until(lambda: api("GET", path + "/accepted")["order"], lambda row: row["state"] == "merged")
+        dispatch_order(api, token, "withdrawn")
+        until(lambda: api("GET", path + "/withdrawn")["order"], lambda row: row["state"] == "review")
+        assert api("POST", path + "/withdrawn/drop", {"text": "No longer needed"})["order"]["state"] == "dropped"
+        assert {row["name"]: row["state"] for row in api("GET", path)["orders"]} == {
+            "accepted": "merged", "withdrawn": "dropped"}
+        assert api("GET", prefix + "/standing")["work"] == []
+        assert {row["state"] for row in api("GET", f"{prefix}/standing?after={cursor}")["work"]} == {"merged", "dropped"}
+
+
+def test_standing_lists_open_orders_with_their_causes(board):
+    root, tree = board
+    with order_session(root, tree, "standing") as (api, prefix, token):
+        dispatch_order(api, token, "in-flight", body="hold until stopped")
+        path = prefix + "/orders/in-flight"
+        row = until(lambda: api("GET", path)["order"], lambda order: order["state"] == "working")
+        await_turn(api, prefix, row["turn_id"], "running")
+        dispatch_order(api, token, "queued")
+        work = {row["name"]: row for row in api("GET", prefix + "/standing")["work"]}
+        assert work["in-flight"]["state"] == "working"
+        assert work["queued"]["cause"] == "seat_busy"
+        api("POST", prefix + "/seats/worker/stop")
+        await_turn(api, prefix, row["turn_id"], "stopped")
+        work = {row["name"]: row for row in api("GET", prefix + "/standing")["work"]}
+        assert work["in-flight"]["state"] == "review"
+        assert work["queued"]["state"] == "queued" and work["queued"]["cause"] == "held"
+        assert work["queued"]["goal"] == "Finish queued" and work["queued"]["assignee"] == "worker"
+
+
+def test_an_on_order_alarm_fires_when_the_order_reaches_review(board):
+    root, tree = board
+    path = root / "defaults.json"
+    defaults = json.loads(path.read_text(encoding="utf-8"))
+    defaults["wake"]["sweep_sec"] = 0.2
+    path.write_text(json.dumps(defaults), encoding="utf-8")
+    with order_session(root, tree, "alarm", background=True) as (api, prefix, token):
+        dispatch_order(api, token, "watch", body="hold until stopped")
+        order_path = prefix + "/orders/watch"
+        order = until(lambda: api("GET", order_path)["order"], lambda row: row["state"] == "working")
+        await_turn(api, prefix, order["turn_id"], "running")
+        wakes = prefix + "/wakes"
+        alarm = api("POST", wakes, {"seat": "watcher", "text": "Order is ready",
+                                    "on_order": {"name": "watch", "state": "review"}})["wake"]
+        assert [row["id"] for row in api("GET", wakes)["wakes"]] == [alarm["id"]]
+        assert all(row["seat"] != "watcher" for row in api("GET", prefix + "/turns")["turns"])
+        api("POST", prefix + "/seats/worker/stop")
+        until(lambda: api("GET", order_path)["order"], lambda row: row["state"] == "review")
+        turn = until(lambda: next((row for row in api("GET", prefix + "/turns")["turns"]
+                                  if row["seat"] == "watcher"), None))
+        finished = await_turn(api, prefix, turn["id"], "done")
+        alarm_entry, = [entry for entry in api("GET", prefix + "/log")["entries"]
+                        if entry["kind"] == "wake" and entry["from"] == mail.BOARD]
+        assert alarm_entry["text"] == "Order is ready" and finished["drained"] == [alarm_entry["seq"]]
+        assert api("GET", wakes)["wakes"] == []
 
 
 def test_http_create_session_with_empty_cwd_uses_isolated_workspace(board):

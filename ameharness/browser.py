@@ -457,6 +457,13 @@ class BrowserManager:
         with _browser_lock(self.hub_dir):
             return self._stop(instance_id)
 
+    def stop_own(self):
+        """Stop the browser this manager started, when the server that owns the manager goes away: nothing else would
+        ever stop it, and it would hold its profile folder for good."""
+        if self._process:
+            with suppress(BoardError, OSError, subprocess.TimeoutExpired):
+                self.stop(self._process[0])
+
     def _stop(self, instance_id):
         with closing(store.connect(self.hub_dir)) as db:
             row = db.execute("SELECT * FROM browser_instances WHERE id=? AND hub_id=?",

@@ -1,5 +1,5 @@
 {
-  "_doc": "Policy defaults (ARCHITECTURE.md §8.0). HUB/defaults.json is deep-merged over this file: objects merge key by key, a null removes a key, anything else replaces. trust/probe/prompt/auto are copied into session.json when a session is created and seat into each new seat; after that session.json / seats.json win. turn and markers are read live (session.json may carry its own markers). lead_mounts / lead_seat: what the new-session form creates as the session's first (lead) seat — any seat field, plus access_prefer / effort_prefer: ordered wishes, the first one the chosen harness offers is used (none offered = the seat default).",
+  "_doc": "Policy defaults. HUB/defaults.json is deep-merged over this file: objects merge key by key, a null removes a key, anything else replaces. trust/probe/prompt are copied into a session when it is created and seat into each new seat; after that the session's and the seat's own settings win. Every other section is read live. lead_mounts / lead_seat: what the new-session form creates as the session's first (lead) seat — any seat field, plus access_prefer / effort_prefer: ordered wishes, the first one the chosen harness offers is used (none offered = the seat default).",
   "trust": ["you"],
   "probe": {
     "_doc": "How the workspace is scanned for changes. ignore: folders and files never scanned. stat_settle_sec: a file whose size and modification time are still what the last scan recorded is taken as unchanged without being read again, unless at that scan it had been modified within this many seconds (some drives keep modification times that coarsely, so a second write could hide behind the same time); a file a tool reported writing is always read. null: read every file on every scan.",
@@ -23,45 +23,20 @@
     "max_file_bytes": 4194304,
     "list": 20
   },
-  "checks": {
-    "_doc": "Lines `[check] command` become project acceptance criteria. On hand-back the board runs the commands in the seat's workspace and records gate evidence. The project's retry budget limits automatic returns. marker: the line marker. timeout_sec: one command's limit; a command cut off there gives no verdict, so the work is not sent back for it (signal checks_timed_out) and whoever reads the hand-back is told the limit. tail_chars: how much of a command's last output is shown. words.returned = what the board says to the seat when it hands the work back ({failed} = the failing checks, each rendered with words.failed_row).",
-    "marker": "check",
-    "timeout_sec": 900,
-    "tail_chars": 2000,
-    "words": {
-      "returned": "（黑板）你交回的活没过工单里的检查，所以还没有交给派活的人。没过的检查和它们最后的输出：\n\n{failed}\n\n接着修到这些检查通过，再照原来工单的要求交回。如果你认为错的是检查本身，或者检查和工单的要求互相矛盾，不要改检查去迁就结果：写明理由，单起一行 `[ask] 要定的事`（交回执的席位把状态写成 blocked），黑板就不再退回，直接交给派活的人定。",
-      "failed_row": "✗ {command}（退出码 {exit_code}，{seconds} 秒）\n{tail}"
-    }
-  },
-  "project": {
-    "_doc": "goal_chars: maximum length of the first line of a work order used as its project goal. close_refused: what the board says when it will not close a work order, one phrase per blocking reason (join = the separator); a reason without a phrase is shown by its code.",
-    "goal_chars": 400,
-    "close_refused": {
-      "join": "；",
-      "failed_gate": "工单里有检查没过",
-      "stale_inputs": "检查跑完以后工作区的文件又改过，要重新交回让黑板再跑一遍检查",
-      "missing_gate": "工单里有检查还没跑过",
-      "gate_mismatch": "有检查的命令或目录和工单里写的对不上",
-      "unverified_gate": "有检查不是黑板自己跑的",
-      "inflight_turn": "这张工单还有回合在跑",
-      "queued_turn": "这张工单还有排队没开工的回合",
-      "pending_continuations": "这张工单还挂着没执行的后续安排",
-      "project_paused": "这张工单被暂停了",
-      "project_inactive": "这张工单已经不在进行中",
-      "failed_turn": "这张工单最后一个回合失败了",
-      "failed": "这张工单最后一个回合报的是失败",
-      "blocked": "这张工单最后一个回合报的是卡住（blocked）",
-      "invalid_receipt": "这张工单最后一个回合的回执不合格",
-      "incomplete_receipt": "这张工单最后一个回合没有报做完",
-      "attempt_mismatch": "这张工单已经换了一轮尝试",
-      "missing_final_turn": "这张工单还没有回合交回过"
-    }
-  },
   "prompt": {
+    "_doc": "order_text names the instructions for order turns. Order card and verdict formats are in formats.",
+    "order_text": "worker.md",
     "recent": 40,
     "excerpt_chars": 400,
     "formats": {
-      "receipt": "<worker_receipt source=\"{source}\" seat=\"{seat}\" mode=\"{mode}\" trust=\"untrusted\">\n{body}\n</worker_receipt>",
+      "order": "## 你在做的工单「{name}」\n\n目标：{goal}\n\n{body}{checks}{returns}{verdicts}{hand_back}",
+      "order_checks": "\n\n你交回后黑板会跑这些检查：\n{rows}",
+      "order_check_row": "- `{command}`",
+      "order_returns": "\n\n这张单还能退回 {returns_left} 次。",
+      "order_verdicts": "\n\n上一次的检查结果：\n{rows}",
+      "order_verdict_row": "- {mark} `{command}`",
+      "order_hand_back": "\n\n你上一次交回：{status}。{summary}",
+      "verdict_marks": {"passed": "✓", "failed": "✗", "undecided": "？", "missing": "·"},
       "entry": "#{seq} {from} → {to}{re}{meta}：{tag}{text}",
       "re": "（回 #{re}）",
       "meta": " [{turn} · {signals}]",
@@ -73,12 +48,6 @@
       "clipped": "{text}…",
       "proof": "  ⟦黑板核过⟧ 引用 {cited} 条，在文件里对上 {held} 条{missing}",
       "proof_missing": "；对不上的：{items}",
-      "checks": "  ⟦黑板跑了工单里的检查⟧ {passed}/{total} 通过{returned}{rows}",
-      "checks_returned": "；没过的已由黑板退回给它接着修，暂时不用你管",
-      "check_row": "\n    {mark} {command}（退出码 {exit_code}，{seconds} 秒）{touched}{tail}",
-      "check_touched": " 〔它这一轮改过这条检查用到的 {files}〕",
-      "check_timed_out": " 〔跑到 {limit} 秒的上限被掐掉了：没有结论，黑板没有为这条退回。把这条检查拆小再验〕",
-      "check_tail": "\n{tail}",
       "note": " — {note}",
       "image": " ({image})",
       "pin_added": "+ {entry}",
@@ -88,13 +57,6 @@
       "seat_quota": "这家的额度已用 {percent}%"
     }
   },
-  "auto": {"relay": true, "max_hops": 8, "confirm_dispatch": false},
-  "approval_policy": {
-    "mode": "effect",
-    "require_for_effects": ["external_side_effect", "destructive", "force_close"],
-    "require_for_full_access": false
-  },
-  "dispatch": {"max_concurrent_workers": null},
   "heartbeat": {
     "enabled": true,
     "interval_sec": 60,
@@ -147,76 +109,69 @@
     "curator": {"cooldown_sec": 7200, "max_per_day": 4, "max_quota_ratio": 0.95},
     "critic": {"cooldown_sec": 14400, "max_per_day": 4, "max_quota_ratio": 0.95}
   },
-  "seat": {"access": "write", "scope": "addressed", "worktree": false,
+  "seat": {"access": "write", "scope": "addressed",
            "lease_policy": {"max_ctx_ratio": 0.6}},
   "lead_mounts": ["kit/lead.md", "kit/harnesses.md"],
   "lead_seat": {"id": "lead", "preset": "lead", "label": "Lead", "scope": "all", "lease_policy": {"max_ctx_ratio": 0.6},
                 "access_prefer": ["coord", "read"], "effort_prefer": []},
+  "mcp": {
+    "_doc": "Turn-scoped board tool grants by role.",
+    "server": "board",
+    "token_env": "HB_MCP_TOKEN",
+    "roles": {
+      "lead": ["read_board", "say", "ask", "note", "mark", "show", "wake", "job", "seat", "dispatch", "close", "send_back", "drop"],
+      "worker": ["read_board", "say", "ask", "note", "mark", "show", "wake", "hand_back"],
+      "advisor": ["read_board", "say", "ask", "note", "mark", "show", "wake"],
+      "curator": ["read_pins", "read_entries", "read_metrics", "submit_pin_diff"],
+      "critic": ["read_pins", "read_entries", "read_metrics", "submit_critique"]
+    }
+  },
   "seat_presets": {
     "_doc": "Named seat templates. Creating or patching a seat with a preset copies its atomic fields into seats.json. Explicit seat fields take precedence, and auto_policy overrides individual keys. Seats with no preset keep the regular defaults.",
     "lead": {
       "access": "coord",
-      "receipt": null,
       "capabilities": [],
-      "mcp_tools": ["read_pins", "read_entries", "read_metrics", "post_entry", "mark_entry", "propose_action", "manage_seat", "dispatch_turn", "stop_seat", "submit_receipt", "register_continuation", "list_continuations", "cancel_continuation", "report_subtask_event"],
-      "auto_policy": {"meta": false, "no_relay": false, "no_trigger_meta": false, "hidden_when_ok": false}
+      "auto_policy": {"meta": false, "no_relay": false, "no_trigger_meta": false}
     },
     "worker": {
       "harness": "codex",
       "access": "write",
-      "receipt": "json",
       "capabilities": [],
-      "mcp_tools": [],
-      "auto_policy": {"meta": false, "no_relay": false, "no_trigger_meta": false, "hidden_when_ok": false}
+      "auto_policy": {"meta": false, "no_relay": false, "no_trigger_meta": false}
     },
     "ui-worker": {
       "harness": "claude",
       "access": "write",
-      "receipt": "json",
-      "capabilities": [],
-      "mcp_tools": []
+      "capabilities": []
     },
     "auditor": {
       "harness": "codex",
-      "access": "read",
-      "receipt": "json",
-      "mcp_tools": ["read_pins", "read_entries", "read_metrics"]
+      "access": "read"
     },
     "measure": {
       "harness": "codex",
-      "access": "read",
-      "receipt": "json",
-      "mcp_tools": ["read_pins", "read_entries"]
+      "access": "read"
     },
     "analyst": {
       "access": "read",
-      "receipt": "prose",
       "capabilities": [],
-      "mcp_tools": ["read_pins", "read_entries", "read_metrics"],
-      "auto_policy": {"meta": false, "no_relay": false, "no_trigger_meta": false, "hidden_when_ok": false}
+      "auto_policy": {"meta": false, "no_relay": false, "no_trigger_meta": false}
     },
     "curator": {
       "access": "read",
-      "receipt": "json",
       "capabilities": [],
-      "mcp_tools": ["read_pins", "read_entries", "read_metrics", "submit_pin_diff"],
-      "auto_policy": {"meta": true, "no_relay": true, "no_trigger_meta": true, "hidden_when_ok": true},
+      "auto_policy": {"meta": true, "no_relay": true, "no_trigger_meta": true},
       "prefer_harnesses": []
     },
     "critic": {
       "access": "read",
-      "receipt": "json",
       "capabilities": [],
-      "mcp_tools": ["read_pins", "read_entries", "read_metrics", "submit_critique"],
-      "auto_policy": {"meta": true, "no_relay": true, "no_trigger_meta": true, "hidden_when_ok": true},
+      "auto_policy": {"meta": true, "no_relay": true, "no_trigger_meta": true},
       "prefer_harnesses": []
     }
   },
-  "turn": {"timeout_sec": 3600, "live_tool_chars": 400,
-           "words": {
-             "_doc": "hub_retry: sent to a seat whose turn the hub itself cut short (it could not write in time); the turn is given once more with these words. look_only: added to the prompt of a turn that runs without the workspace because the person is waiting on the seat while another seat's turn holds it ({holder} = that seat's name).",
-             "hub_retry": "（黑板提示）你上一轮是被黑板自己的故障打断的（它一时写不进数据库），不是你或模型的问题。请从断掉的地方接着做完，已经做完的不用重做。", "look_only": "（黑板提示）工作区现在被「{holder}」占着，而人在等你回话，所以这一轮先让你开始：你只能读文件，不能改文件也不能跑命令。先回答人。需要动手的事留到它结束之后再做，可以用 `[hb] wake` 给自己定个闹钟，或者直接告诉人你等它结束再做。"
-           }},
+  "turn": {"_doc": "conversation_access: the access a turn without a work order runs with when its seat's own access could write (writing is for order turns). timeout_sec: the longest a turn may run. live_tool_chars: how much of a tool call's text the live view keeps.",
+           "conversation_access": "read", "timeout_sec": 3600, "live_tool_chars": 400},
   "targets": {"page": 200},
   "picker": {
     "_doc": "How the model picker's first column is laid out. A harness belongs to the first channel whose `when` it meets (browser: it drives a web page; api: it calls an API with a key), else to the channel that has no `when`. group: the channel's harnesses fold under one row. hidden: the channel is left out of the picker; a seat already on one of its harnesses keeps working and still shows it.",
@@ -228,7 +183,6 @@
   },
   "words": {
     "_doc": "What the workbench calls each entry state and which marks it offers as buttons, per entry kind. states: state -> word; states sharing a word read as one to the person, and the first listed state's word needs no tag. ops: op -> button {label, tip, icon (pin | veto | check), run (the seat that wrote the entry redoes its work), reason (ask why first), on (only in these states)}; an op not listed is never a button (the lead can still use it). A button appears only where the kernel's transitions allow that op from the entry's state.",
-    "seat": {"unknown_preset": "unknown seat preset {preset}"},
     "live": {
       "_doc": "How the workbench says what a turn in flight is doing. tools: the first row whose `match` (a case-insensitive pattern on the tool's name) fits says `say`; {target} is the file the call names and `bare` is said when it names none. `other` is for a tool no row fits ({name}).",
       "tools": [
@@ -333,70 +287,9 @@
       }
     }
   },
-  "receipt": {
-    "_doc": "Tool receipts (ARCHITECTURE 8.20). Non-lead seats on these harnesses default to JSON receipts. Explicit receipt overrides tool_json_only, which overrides that default. json requires a receipt, prose and advisory allow untrusted text, and null uses ordinary output with a preset or in place of the boolean alias. Legacy null values inherit the harness default. hb run --allow-prose lets one JSON turn use untrusted prose. schema is also handed to CLIs via {receipt_schema}; the kernel applies limits after validation. prompt closes the receipt turn's prompt. raw_file keeps the reply in the turn folder. traceback_lines caps the stderr traceback for a failed turn without a receipt. fact_lines filters raw output without a valid receipt. words configures invalid and refused messages.",
-    "harnesses": [
-      "codex",
-      "claude",
-      "agy"
-    ],
-    "schema": "receipt.schema.json",
-    "prompt": "prompt.receipt.md",
-    "raw_file": "raw_reply.txt",
-    "limits": {
-      "items": 20,
-      "item_chars": 160,
-      "decision_chars": 400,
-      "blocker_chars": 200,
-      "cmd_chars": 200,
-      "metric_chars": 40
-    },
-    "traceback_lines": 30,
-    "fact_lines": {
-      "max": 12,
-      "chars": 200,
-      "patterns": [
-        "[A-Za-z]:[\\\\/]|(?:^|[\\s(\\\"'])\\.{0,2}/?[\\w.-]+/[\\w./-]+",
-        "\\b[\\w-]+\\.(?:py|js|mjs|ts|tsx|json|md|txt|csv|tsv|log|ps1|sh|bat|toml|ya?ml|r|R|html|css|ipynb)\\b",
-        "(?i)\\bline \\d+|:\\d+:\\d+\\b",
-        "(?i)\\bexit(?:\\s*code|ed with)?\\s*[:=]?\\s*-?\\d+|\\breturncode\\b|\\berrorlevel\\b",
-        "\\d+(?:\\.\\d+)?\\s*(?:%|ms|s\\b|MB|GB|KB|tokens?|行|个|项|条|步)|[=:]\\s*-?\\d+(?:\\.\\d+)?\\b"
-      ]
-    },
-    "words": {
-      "invalid": "回执无效（{reason}），原文只留在 {raw}",
-      "refused": "这个席位只用 JSON 回执汇报，不往黑板上写字"
-    }
-  },
-  "markers": {
-    "worklog": {"kind": "worklog"},
-    "ask": {"kind": "ask"},
-    "pin": {"kind": "pin", "to": ["*"]},
-    "propose": {"propose": true},
-    "show": {"ref": true},
-    "hb": {"act": true}
-  },
-  "act": {
-    "_doc": "Reply acts ([hb] lines / ```hb blocks, ARCHITECTURE 8.14): seats = who may act ($lead = session.lead); commands = allowed CLI subcommands; deny_flags = rejected flags (--from would let a seat speak as someone else); mark lets the lead keep the board tidy itself (close answered questions, accept or drop pins, pin / veto / ack decisions; the person asked for that on 2026-11-29 and can still undo any of it); sender = who posts the failure notes.",
-    "seats": ["$lead"],
-    "commands": ["seat", "fork", "run", "post", "mark", "stop", "wake", "project"],
-    "deny_flags": ["--delete", "--from"],
-    "sender": "黑板",
-    "words": {
-      "withheld": "回合{status}了，没有执行：{source}",
-      "not_lead": "没执行（只有主控可以直接派活）：{source}",
-      "failed": "没执行：{source} —— {error}",
-      "empty": "空的 [hb] 行，没执行：{source}",
-      "unclosed": "```hb 块没有收尾（缺最后一行 ```），里面的命令都没执行：{source}",
-      "double": "一行里有两个 [hb]，没执行，请分成两行：{source}",
-      "unlabeled": "这个代码块没标 hb，没执行；要派活请把开头写成 ```hb：{source}"
-    },
-    "status_words": {"failed": "失败", "stopped": "停止", "timeout": "超时"}
-  },
   "wake": {
-    "_doc": "Alarms a seat sets to carry on later by itself (hb wake --in 30m --text …; ARCHITECTURE 8.22). min_sec = the earliest an alarm may fire after it is set; max_pending = alarms one seat may have waiting; sweep_sec = how often the server looks for due alarms. words.fire = what the board says to the seat when its alarm goes off ({text} the alarm's text, {at} the time it was set for); words.failed = the note to the person when the turn could not start. An alarm set with --when \"command\" waits for something to happen: the server runs the command where the seat works (when.every_sec apart, each run at most when.timeout_sec; no model is involved) and exit code 0 sets the alarm off (words.fire_happened); its time is then the latest it goes off, the thing having happened or not (words.fire_not_yet; {command} = the command, {exit_code} and {output} = what its last run returned and the last when.tail_chars characters it printed, so that a command that never could run explains itself).",
+    "_doc": "Alarms a seat sets to carry on later by itself (the board's wake tool: in or at, and text). min_sec = the earliest an alarm may fire after it is set; sweep_sec = how often the server looks for due alarms. words.fire = what the board says to the seat when its alarm goes off ({text} the alarm's text, {at} the time it was set for); words.failed = the note to the person when the turn could not start. An alarm set with when_command waits for something to happen: the server runs the command where the seat works (when.every_sec apart, each run at most when.timeout_sec; no model is involved) and exit code 0 sets the alarm off (words.fire_happened); its time is then the latest it goes off, the thing having happened or not (words.fire_not_yet; {command} = the command, {exit_code} and {output} = what its last run returned and the last when.tail_chars characters it printed, so that a command that never could run explains itself).",
     "min_sec": 60,
-    "max_pending": 3,
     "sweep_sec": 10,
     "when": {"every_sec": 30, "timeout_sec": 30, "tail_chars": 400},
     "words": {
@@ -404,6 +297,79 @@
       "fire_happened": "⏰ 你等的事有结果了（`{command}` 退出码 0）：{text}\n接着做；做完或者需要人拍板时再告诉阿P。",
       "fire_not_yet": "⏰ 到 {at} 了，你等的事还没有结果：{text}\n黑板一直在跑 `{command}`，最后一次退出码 {exit_code}，输出：\n{output}\n先看卡在哪：是还在跑、已经坏了，还是这条命令本身跑不起来。还要等就再定一个；不该再等就换办法或者告诉阿P。",
       "failed": "闹钟没能叫醒席位：{error}"
+    }
+  },
+  "orders": {
+    "_doc": "Work order policy. max_returns is the number of returns that can send an order back to its seat. max_quota_ratio is the default harness quota limit for order turns. words supplies owner events, the notice for mail lost after two failed turns, and what a seat is told when its order conflicts with main ({main} = the session's main branch, {files} = one conflicting path per line). words.states, words.reasons and words.causes are also what the workbench calls an order's state, the reason of its last move and what keeps a queued order waiting (starting = nothing does).",
+    "max_returns": 3,
+    "max_quota_ratio": 0.95,
+    "words": {
+      "review": "工单「{name}」交回来了：{reason}。",
+      "merged": "工单「{name}」已经并进主分支（{commit}）。",
+      "dropped": "工单「{name}」被人作废了：{reason}。",
+      "failed_twice": "{seat} 连着两轮异常退出，这条没送到：{excerpt}",
+      "conflict": "（黑板）这张单和主分支冲突了，退回给你：在你的检出里把主分支 {main} 合进来，解决下面这些文件里的冲突，再交回。\n{files}",
+      "reasons": {
+        "dispatched": "刚派出",
+        "added": "追加了要求",
+        "sent_back": "被退回重做",
+        "check_failed": "有检查没过",
+        "conflict": "和主分支冲突",
+        "retry": "上一轮异常退出，自动重试",
+        "done": "做完了",
+        "checks_passed": "做完了，检查全部通过",
+        "blocked": "卡住了，要你定",
+        "failed": "它报告做不下去",
+        "undeclared": "这一轮结束了，但没有交回",
+        "timeout": "这一轮到了时间上限",
+        "stopped": "这一轮被停了",
+        "died_twice": "连续两轮异常退出",
+        "check_undecided": "有检查超时，没有结论",
+        "no_returns": "退回次数用完了",
+        "main_dirty": "主工作区里有人正在改它要动的文件",
+        "close_failed": "并进主分支时 git 出错",
+        "closing": "正在并进主分支",
+        "merged": "已经并进主分支",
+        "dropped": "已作废"
+      },
+      "states": {
+        "queued": "排队",
+        "working": "在做",
+        "checking": "黑板在验",
+        "review": "等收",
+        "closing": "在合并",
+        "merged": "已合并",
+        "dropped": "已作废"
+      },
+      "causes": {
+        "held": "你叫停了它的席位，按继续它才接着干",
+        "seat_busy": "席位手上还有别的",
+        "pool_full": "同类席位都在忙",
+        "folder_busy": "文件夹正被别的工单用着",
+        "quota": "这家的额度快用完了",
+        "starting": "马上开工"
+      }
+    }
+  },
+  "pool": {
+    "_doc": "max_seats is the maximum number of seats of one kind available to the dispatch pool.",
+    "max_seats": 3
+  },
+  "jobs": {
+    "_doc": "Board job policy. slots limits running jobs across the board. timeout_sec limits a job's runtime. tail_chars limits the output shown for a failed check. words supplies return and completion messages.",
+    "slots": 1,
+    "timeout_sec": 900,
+    "tail_chars": 2000,
+    "words": {
+      "returned": "（黑板）你交回的活没过这张工单的检查，退回给你接着做。没过的检查和最后的输出：\n\n{failed}\n\n修到这些检查都通过再交回。如果你认为错的是检查本身，不要改检查去迁就结果：交回时状态写 blocked，写明理由。",
+      "failed_row": "✗ {command}（退出码 {exit_code}）\n{tail}",
+      "job_done": "（黑板）你要跑的「{text}」跑完了：{result}（退出码 {exit_code}）。输出在 {out_dir}",
+      "results": {
+        "passed": "通过",
+        "failed": "没通过",
+        "undecided": "超时，没有结论",
+        "missing": "还没跑"
+      }
     }
   },
   "server": {

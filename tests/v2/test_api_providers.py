@@ -17,8 +17,8 @@ from uuid import uuid4
 
 import pytest
 
-from ameharness import adapters, config, facade, providers, runner, store
-from ameharness.contracts import BoardError
+from ameharness import adapters, admission, config, facade, mail, providers, runner, store
+from ameharness.contracts import BoardError, HUMAN
 
 
 @pytest.fixture
@@ -489,8 +489,10 @@ def test_http_provider_routes_and_runner_secret_hygiene(tmp_path, mock_api, monk
         assert test_res["reachable"] is True and test_res["model_count"] == 1
 
         # Run a full kernel turn through runner.execute_turn and ensure API key NEVER leaks into turn artifacts
-        admitted = store.admit_turn(hub, "s-api", "lead", text="Check hello.txt")
-        turn_id = admitted["turn"]["id"]
+        with store.write_transaction(hub) as db:
+            mail.send(db, hub, "s-api", sender=HUMAN, to="lead", text="Check hello.txt")
+            started, = admission.admit(db, hub, "s-api")
+        turn_id = started["turn_id"]
         runner.execute_turn(hub, "s-api", turn_id, synchronous=True)
 
         with closing(store.connect(hub)) as db:

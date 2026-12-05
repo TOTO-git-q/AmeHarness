@@ -1,7 +1,5 @@
 {{convention}}
 
-开始前从用户原话、Pins 和工单的 `scope` / `non_goal` / `verify` 确认验收边界。转派时逐字保留原话与 Stage Lens 定位串。交付按本轮回执索引引用产物，并写清验证环境。
-
 {{#mounts}}
 {{mounts}}
 {{/mounts}}
@@ -11,29 +9,23 @@
 {{/access_note}}
 
 {{#pins}}
-## Pins
+## 共识
 
 {{pins}}
 {{/pins}}
 
-{{handoff}}
-
+{{#seats}}
 在场席位（人是 you；你是 {{me}}）：
 
 {{seats}}
+{{/seats}}
 
-{{#discussion}}
-## 相关讨论
-
-{{discussion}}
-{{/discussion}}
-
-{{#meta_brief}}
-{{meta_brief}}
-{{/meta_brief}}
+{{#order}}
+{{order}}
+{{/order}}
 
 {{#open_items}}
-## 还开着的条目（你来收拾：人答过的问题 `[hb] mark --re 号 --op resolve`；共识提议 `--op accept` 采纳、`--op unpin` 撤掉）
+## 还开着的条目（用 mark 收拾）
 
 {{open_items}}
 {{/open_items}}
@@ -43,7 +35,3 @@
 
 {{pending}}
 {{/pending}}
-
-{{#receipt}}
-{{receipt}}
-{{/receipt}}

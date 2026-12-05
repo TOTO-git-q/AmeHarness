@@ -1,7 +1,6 @@
 """What belongs on the file rail: one rule for every view that lists a session's files.
 
-A turn's deliverables are what its reply points the reader at: the files and folders it names on `[show]` lines
-and the artifacts its receipt reports (`declared_by_turn`). Those are always listed.
+A turn's deliverables are the files and folders its reply references. Those are always listed.
 
 Everything else follows the kit's `rail` section. `ignore` names scratch that is never a deliverable (matched on
 every folder and file name inside a watched folder, so a project that itself lives under a scratch-looking path is
@@ -10,20 +9,42 @@ the caches and working copies below stay off the rail."""
 
 import fnmatch
 import json
+import os
 from pathlib import Path
+import re
 
 from . import config, workspace
+
+
+def locate(name, cwd, out_dir, roots=(), exists=Path.exists):
+    """Where a path a seat named really is: absolute, or relative to the seat's folder or its turn's out folder,
+    and only inside the folders the session may read. None when there is no such thing."""
+    try:
+        bases = [base for base in (cwd, out_dir, *roots) if base]
+        paths = [Path(name)] if os.path.isabs(name) else [Path(base) / name for base in (cwd, out_dir) if base]
+        return next((Path(os.path.normpath(path)) for path in paths
+                     if any(workspace.under(path, base) for base in bases) and exists(config.native_path(path))), None)
+    except (OSError, ValueError):
+        return None
+
+
+def shown_ref(text, cwd, out_dir, roots=()):
+    """Resolve a web address, file or folder to a ref the stage can open."""
+    name = text.strip().strip("\x60\"'<>").strip()
+    if re.match(r"https?://", name, re.I):
+        return {"url": name}
+    found = locate(name, cwd, out_dir, roots) if name else None
+    return {"path": found.as_posix()} if found else None
 
 
 def declared_by_turn(db, session_id):
     """{turn id: [path, ...]} in the order each reply gave them."""
     rows = db.execute(
-        "SELECT t.id, e.refs_json, json_extract(e.data_json, '$.receipt.artifact_paths') FROM turns t "
+        "SELECT t.id, e.refs_json FROM turns t "
         "JOIN entries e ON e.session_id=t.session_id AND e.seq=t.reply_seq WHERE t.session_id=?", (session_id,))
     declared = {}
-    for turn_id, refs, reported in rows:
+    for turn_id, refs in rows:
         paths = [ref.get("path") for ref in json.loads(refs or "[]") or [] if isinstance(ref, dict)]
-        paths += json.loads(reported or "[]") or []
         paths = list(dict.fromkeys(Path(path).as_posix() for path in paths if path))
         if paths:
             declared[turn_id] = paths

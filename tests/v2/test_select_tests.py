@@ -26,7 +26,7 @@ def run_selector(*args, cwd=ROOT, exit_code=0):
 
 @pytest.mark.parametrize(('files', 'suite'), [
     (['ameharness/adapters.py', r'ameharness\config.py', 'kit/defaults.json'], 'foundation'),
-    (['ameharness/runner.py', 'ameharness/prompt.py', 'ameharness/receipt.py', 'ameharness/markers.py'], 'runner'),
+    (['ameharness/runner.py', 'ameharness/prompt.py'], 'runner'),
     (['ameharness/mcp_bridge.py'], 'mcp'),
     (['ameharness/engine.py'], 'engine'),
     (['ameharness/browser.py', 'drivers/gemini_web.py'], 'browser_dot'),

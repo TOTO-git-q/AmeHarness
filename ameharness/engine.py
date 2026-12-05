@@ -1,22 +1,20 @@
-"""Durable project progression, deterministic heartbeat and read-only meta seats."""
+"""Deterministic heartbeat and read-only meta seats."""
 
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
-import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
-import shlex
 import signal
 import subprocess
 import threading
 import time
 from uuid import uuid4
 
-from . import adapters, config, store, workspace
-from .contracts import BoardError, HUB_RETRY, HUMAN, INFLIGHT, INFLIGHT_SQL, STEP_OUTSIDE, now_iso
+from . import adapters, admission, config, mail, store, work
+from .contracts import BoardError, HUB_RETRY, HUMAN, INFLIGHT, INFLIGHT_SQL, now_iso
 
 
 _SYSTEM = "harness-engine"
@@ -45,23 +43,11 @@ def _stamp(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="microseconds")
 
 
-def _digest(value):
-    encoded = json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(encoded.encode("ascii")).hexdigest()
-
-
 def _session(db, session_id):
     session = store._select_one(db, "SELECT * FROM sessions WHERE id=?", session_id)
     if session is None:
         raise BoardError("session not found", 404)
     return session
-
-
-def _project(db, project_id, session_id=None):
-    project = store._select_one(db, "SELECT * FROM projects WHERE id=?", project_id)
-    if project is None or session_id is not None and project["session_id"] != session_id:
-        raise BoardError("project not found", 404)
-    return project
 
 
 def _seat(db, session_id, seat_id):
@@ -80,668 +66,12 @@ def _is_meta(seat):
     return bool(seat and (seat.get("auto_policy") or {}).get("meta"))
 
 
-def create_project(hub_dir, session_id, goal, *, project_id=None, owner_seat=None, acceptance=None,
-                   stage=None, max_auto_turns=20, max_retries=5, max_quota_ratio=None, conn=None):
-    """Create a project with stable criterion IDs used by gate receipts."""
-    if not isinstance(goal, str) or not goal.strip():
-        raise BoardError("project goal is required")
-    if any(type(n) is not int or n < 0 for n in (max_auto_turns, max_retries)):
-        raise BoardError("project budgets must be nonnegative integers")
-    if max_quota_ratio is not None and (type(max_quota_ratio) not in (float, int) or not 0 <= max_quota_ratio <= 1):
-        raise BoardError("max_quota_ratio must be between zero and one")
-    if acceptance is not None and not isinstance(acceptance, (list, tuple)):
-        raise BoardError("acceptance must be a list of criteria")
-    criteria = [_criterion(value) for value in acceptance or ()]
-    if len({item["id"] for item in criteria}) != len(criteria):
-        raise BoardError("duplicate acceptance criterion")
-    with store.write_transaction(hub_dir, conn=conn) as db:
-        session = _session(db, session_id)
-        if session["status"] != "active":
-            raise BoardError("session archived", 409)
-        if project_id is not None and db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
-            raise BoardError("project ID already exists", 409)
-        owner_seat = owner_seat or session["lead_seat"]
-        if _is_meta(_seat(db, session_id, owner_seat)):
-            raise BoardError("meta seats cannot own projects", 403)
-        return store.create_project(hub_dir, session_id, goal, project_id=project_id, owner_seat=owner_seat,
-                                    acceptance=criteria, stage=stage, max_auto_turns=max_auto_turns,
-                                    max_retries=max_retries, max_quota_ratio=max_quota_ratio, conn=db)
-
-
-def _criterion(value):
-    if isinstance(value, str):
-        value = {"id": value}
-    if isinstance(value, dict):
-        key = value.get("id") or value.get("criterion_id")
-        if isinstance(key, str) and key.strip():
-            return {**value, "id": key}
-    raise BoardError("acceptance criterion requires an ID")
-
-
-def get_project(hub_dir, project_id, *, session_id=None, conn=None):
-    if conn is None:
-        _probe_project(hub_dir, project_id, session_id)
-    with store._read_snapshot(hub_dir, conn) as db:
-        project = _project(db, project_id, session_id)
-        gates = _project_gates(db, project)
-        final = _final_turn(db, project)
-        fingerprints = {}
-        views = [_gate_view(db, gate, fingerprints) for gate in gates]
-    latest = {gate["criterion_id"]: gate for gate in views if gate["attempt_id"] == (final or {}).get("attempt_id")}
-    project["gate_evidence"] = views
-    project["stale"] = any(gate["stale"] for gate in latest.values())
-    if project["checkpoint"] is not None:
-        project["checkpoint"]["gate_evidence"] = views
-        project["checkpoint"]["stale"] = project["stale"]
-    return project
-
-
-def _set_paused(hub_dir, project_id, paused, session_id, conn):
-    with store.write_transaction(hub_dir, conn=conn) as db:
-        project = _project(db, project_id, session_id)
-        if project["status"] != "active":
-            raise BoardError("project is not active", 409)
-        if project["paused"] != paused:
-            reason = "project_paused" if paused else None
-            db.execute("UPDATE projects SET paused=?, blocked_reason=?, updated_at=? WHERE id=?",
-                       (paused, reason, now_iso(), project_id))
-            db.execute("UPDATE turn_queue SET blocked_reason=? WHERE project_id=?", (reason, project_id))
-            db.execute("UPDATE wakes SET blocked_reason=? WHERE project_id=? AND status='pending'", (reason, project_id))
-            store._defer_projection(db, hub_dir, project["session_id"])
-        return _project(db, project_id)
-
-
-def pause_project(hub_dir, project_id, *, session_id=None, conn=None):
-    return _set_paused(hub_dir, project_id, True, session_id, conn)
-
-
-def resume_project(hub_dir, project_id, *, session_id=None, conn=None):
-    """Unpause the project and reclaim queued work on idle seats."""
-    with store.write_transaction(hub_dir, conn=conn) as db:
-        project = _set_paused(hub_dir, project_id, False, session_id, db)
-        sid = project["session_id"]
-        promoted = reconcile_paused_queues(hub_dir, sid, project_id=project_id, conn=db)
-        project = _project(db, project_id, sid)
-    if conn is None and promoted:
-        from . import runner
-
-        for admission in promoted:
-            runner.spawn_admitted(hub_dir, sid, admission)
-    return {**project, "promoted": promoted}
-
-
-def reconcile_paused_queues(root, sid, *, project_id=None, conn=None) -> list[dict]:
-    """Reclaim idle project queues in FIFO order without replaying a delivery."""
-    with store.write_transaction(root, conn=conn) as db:
-        if project_id is not None:
-            _project(db, project_id, sid)
-        if _session(db, sid)["status"] != "active":
-            return []
-        queues = store._queue_by_seat(db, sid)
-        promoted = []
-        for seat, items in queues.items():
-            head = items[0]["project_id"]
-            if head is not None and (project_id is None or head == project_id):
-                admission = store.promote_queue(root, sid, seat, conn=db, project_id=head)
-                if admission:
-                    promoted.append(admission)
-        return promoted
-
-
-def record_checkpoint(hub_dir, project_id, checkpoint, *, stage=None, owner_seat=None,
-                      expected_version=None, session_id=None, conn=None):
-    """Merge progress fields into the current checkpoint using optional compare-and-swap."""
-    if not isinstance(checkpoint, dict):
-        raise BoardError("checkpoint must be an object")
-    with store.write_transaction(hub_dir, conn=conn) as db:
-        project = _project(db, project_id, session_id)
-        if expected_version is not None and project["checkpoint_version"] != expected_version:
-            raise BoardError("checkpoint version changed", 409, checkpoint_version=project["checkpoint_version"])
-        if owner_seat is not None:
-            seat = _seat(db, project["session_id"], owner_seat)
-            if seat is None or _is_meta(seat):
-                raise BoardError("project owner must be an ordinary session seat")
-        previous = project["checkpoint"] or {}
-        content = {**previous, **checkpoint, "goal": project["goal"],
-                   "acceptance": project["acceptance"], "stage": project["stage"] if stage is None else stage,
-                   "owner_seat": project["owner_seat"] if owner_seat is None else owner_seat}
-        gates = store._select_all(db, "SELECT id, criterion_id, attempt_id, command, cwd, exit_code, passed, "
-                                  "content_sha256, verified_execution, checkpoint_version, stale FROM gate_evidence "
-                                  "WHERE project_id=? ORDER BY created_at, rowid", project_id)
-        content["gate_evidence"] = gates
-        last = content.get("last_turn")
-        attempt = last.get("attempt_id") if isinstance(last, dict) else None
-        latest = {gate["criterion_id"]: gate for gate in gates if gate["attempt_id"] == attempt}
-        content["gate_summary"] = [
-            {"criterion_id": gate["criterion_id"], "passed": bool(gate["passed"]), "verified_execution": True}
-            for gate in latest.values() if gate["verified_execution"]
-        ]
-        if content == previous:
-            return project
-        metadata = {"gate_evidence", "gate_summary"}
-        changed = any(key not in previous or previous[key] != content[key] for key in content.keys() - metadata)
-        db.execute("UPDATE projects SET checkpoint_version=checkpoint_version+?, checkpoint_json=?, "
-                   "stage=?, owner_seat=?, updated_at=? WHERE id=?",
-                   (int(changed), store.dumps(content), content["stage"], content["owner_seat"], now_iso(), project_id))
-        return _project(db, project_id)
-
-
-def _gate_cwd(cwd):
-    path = Path(cwd).resolve()
-    if not config.native_path(path).is_dir():
-        raise BoardError("gate workspace is unavailable", 409)
-    return str(path)
-
-
-def _probe_gate_workspace(hub_dir, sid, watch):
-    result = workspace.probe(hub_dir, sid, cause=STEP_OUTSIDE, watch=watch)
-    if result and result.get("stale"):
-        raise BoardError("workspace manifest changed during probe", 409)
-
-
-def _probe_project(hub_dir, pid, sid):
-    with store._read_snapshot(hub_dir) as db:
-        sid = _project(db, pid, sid)["session_id"]
-        paths = [row[0] for row in db.execute(
-            "SELECT DISTINCT cwd FROM gate_evidence WHERE session_id=? AND project_id=? AND cwd IS NOT NULL", (sid, pid))]
-    _probe_gate_workspace(hub_dir, sid, paths)
-
-
-def _gate_fingerprint(db, sid, cwd, fingerprints):
-    if cwd not in fingerprints:
-        base = workspace._lexical_key(cwd)
-        files = db.execute("SELECT step_n,path FROM step_files WHERE session_id=? AND provenance IS NOT 'private_out' "
-                           "ORDER BY step_n DESC", (sid,))
-        # The probe already records canonical paths. Reading steps needs no filesystem walk.
-        step = next((n for n, path in files if workspace._under_key(workspace._lexical_key(path), base)), -1)
-        manifest = {"cwd": cwd, "step": step}
-        fingerprints[cwd] = manifest, _digest(manifest)
-    return fingerprints[cwd]
-
-
-def record_gate_evidence(hub_dir, project_id, criterion_id, command, exit_code, cwd, *,
-                         evidence_id=None, attempt_id=None, output_tail="", passed=None,
-                         input_manifest=None, content_sha256=None, session_id=None):
-    """Insert immutable evidence against the board's current workspace step."""
-    if (type(exit_code) is not int or not isinstance(command, str) or not command.strip()
-            or not isinstance(criterion_id, str) or not criterion_id.strip()):
-        raise BoardError("gate evidence requires a command and integer exit code")
-    if passed is not None and type(passed) is not bool:
-        raise BoardError("gate passed must be a boolean")
-    cwd = _gate_cwd(cwd)
-    with store._read_snapshot(hub_dir) as db:
-        sid = _project(db, project_id, session_id)["session_id"]
-    _probe_gate_workspace(hub_dir, sid, [cwd])
-    with store.write_transaction(hub_dir) as db:
-        project = _project(db, project_id, sid)
-        fingerprint = _gate_fingerprint(db, sid, cwd, {})
-        manifest, digest = fingerprint
-        if (input_manifest is not None and input_manifest != manifest
-                or content_sha256 is not None and content_sha256 != digest):
-            raise BoardError("gate inputs changed since verification", 409)
-        return _save_gate(db, project, criterion_id, command, fingerprint, exit_code, output_tail,
-                          evidence_id=evidence_id, attempt_id=attempt_id, passed=exit_code == 0 and passed is not False)
-
-
-def _save_gate(db, project, criterion_id, command, fingerprint, exit_code, output_tail, *, evidence_id=None,
-               attempt_id=None, passed=False, verified=False, turn_id=None):
-    evidence_id = evidence_id or f"gate-{uuid4().hex}"
-    manifest, digest = fingerprint
-    row = {"id": evidence_id, "project_id": project["id"], "session_id": project["session_id"],
-           "attempt_id": attempt_id, "criterion_id": criterion_id, "command": command, "exit_code": exit_code,
-           "cwd": manifest["cwd"], "input_manifest_json": store.dumps(manifest), "content_sha256": digest,
-           "passed": int(passed), "verified_execution": int(verified),
-           "checkpoint_version": project["checkpoint_version"] if verified else None, "stale": 0,
-           "turn_id": turn_id, "output_tail": str(output_tail)[-_HOOK_OUTPUT_LIMIT:]}
-    prior = db.execute("SELECT * FROM gate_evidence WHERE id=?", (evidence_id,)).fetchone()
-    if prior is None:
-        store._insert(db, "gate_evidence", {**row, "created_at": now_iso()})
-    elif any(prior[key] != value for key, value in row.items()):
-        raise BoardError("gate evidence is immutable", 409)
-    saved = store._select_one(db, "SELECT * FROM gate_evidence WHERE id=?", evidence_id)
-    return {**saved, "verified_execution": bool(saved["verified_execution"])}
-
-
-def run_project_gate(root, sid, pid, *, criterion_id, command, cwd, timeout_sec=300) -> dict:
-    """Execute a gate and bind its result to the workspace step after the command."""
-    shell = isinstance(command, str)
-    if shell and command.strip() and "\0" not in command:
-        command_text = command
-    elif (isinstance(command, (list, tuple)) and command
-          and all(isinstance(arg, str) and "\0" not in arg for arg in command) and command[0].strip()):
-        command_text = (subprocess.list2cmdline if os.name == "nt" else shlex.join)(command)
-    else:
-        raise BoardError("gate command must be nonempty text or argv")
-    if type(timeout_sec) not in (float, int) or not math.isfinite(timeout_sec) or timeout_sec <= 0:
-        raise BoardError("gate timeout must be positive and finite")
-    if not isinstance(criterion_id, str) or not criterion_id.strip():
-        raise BoardError("gate criterion ID is required")
-    with store._read_snapshot(root) as db:
-        project = _project(db, pid, sid)
-        if project["status"] != "active" or project["paused"] or _session(db, sid)["status"] != "active":
-            raise BoardError("gate requires an active, unpaused project", 409)
-        if criterion_id not in {_criterion(item)["id"] for item in project["acceptance"] or []}:
-            raise BoardError(f"unknown acceptance criterion {criterion_id!r}", 404)
-        final = _final_turn(db, project) or {}
-        if final.get("status") in INFLIGHT:
-            raise BoardError("wait for the project turn to finish before running a gate", 409)
-    cwd = _gate_cwd(cwd)
-    run = _run_gate(command, cwd, timeout_sec)
-    _probe_gate_workspace(root, sid, [cwd])
-    with store.write_transaction(root) as db:
-        _project(db, pid, sid)
-        row = _save_verified_gate(db, project, final, criterion_id, command_text, run, {})
-    return {**row, "stale": False, "passed": run["passed"], "timed_out": run["timed_out"]}
-
-
 def _run_gate(command, cwd, timeout_sec, *, env=None):
     began = time.monotonic()
     result = _run_local_command(command, cwd, timeout_sec, env=env, shell=isinstance(command, str), tail=True)
     return {"cwd": cwd, "passed": result["ok"], "exit_code": result["exit_code"],
             "output": result.get("error") or result["output"], "timed_out": result["timed_out"],
             "seconds": round(time.monotonic() - began, 1)}
-
-
-def _save_verified_gate(db, project, turn, criterion_id, command, run, fingerprints):
-    fingerprint = _gate_fingerprint(db, project["session_id"], run["cwd"], fingerprints)
-    return _save_gate(db, project, criterion_id, command, fingerprint, run["exit_code"], run["output"],
-                      attempt_id=turn.get("attempt_id"), passed=run["passed"], verified=run["exit_code"] is not None,
-                      turn_id=turn.get("id"))
-
-
-def _gate_inputs_current(db, evidence, fingerprints):
-    if evidence["stale"] or not evidence["input_manifest"] or not evidence["cwd"]:
-        return False
-    return _gate_fingerprint(db, evidence["session_id"], evidence["cwd"], fingerprints) == (
-        evidence["input_manifest"], evidence["content_sha256"])
-
-
-def _gate_view(db, gate, fingerprints):
-    # A check stays true until a file under its folder changes; later turns and notes do not age it.
-    return {**gate, "stale": not _gate_inputs_current(db, gate, fingerprints),
-            "verified_execution": bool(gate["verified_execution"])}
-
-
-def _project_gates(db, project):
-    return store._select_all(db, "SELECT * FROM gate_evidence WHERE project_id=? AND session_id=? "
-                             "ORDER BY created_at, rowid", project["id"], project["session_id"])
-
-
-def _final_turn(db, project):
-    return store._select_one(db, "SELECT * FROM turns WHERE session_id=? AND project_id=? "
-                                 "ORDER BY turn_num DESC LIMIT 1", project["session_id"], project["id"])
-
-
-def is_gate_valid(hub_dir, evidence_id, *, project_id=None, session_id=None):
-    with store._read_snapshot(hub_dir) as db:
-        evidence = store._select_one(db, "SELECT * FROM gate_evidence WHERE id=?", evidence_id)
-    if (not evidence or project_id is not None and evidence["project_id"] != project_id
-            or session_id is not None and evidence["session_id"] != session_id):
-        return False
-    _probe_gate_workspace(hub_dir, evidence["session_id"], [evidence["cwd"]] if evidence["cwd"] else [])
-    with store._read_snapshot(hub_dir) as db:
-        return bool(evidence["passed"] and evidence["exit_code"] == 0 and _gate_inputs_current(db, evidence, {}))
-
-
-def _receipt_status(turn, entry=None):
-    outcome = turn.get("frozen_outcome") or {}
-    data = (entry or {}).get("data") or {}
-    for source in (outcome, data, turn):
-        if source.get("receipt_status"):
-            return source["receipt_status"]
-        receipt = source.get("receipt")
-        if isinstance(receipt, dict) and receipt.get("status"):
-            return receipt["status"]
-    if turn["status"] in {"blocked", "invalid_receipt", "failed"}:
-        return turn["status"]
-    return turn.get("delivery_status")
-
-
-def _turn_result(turn, entry=None):
-    outcome = turn.get("frozen_outcome") or {}
-    return {"turn_id": turn["id"], "turn_num": turn["turn_num"], "seat_id": turn["seat_id"],
-            "attempt_id": turn["attempt_id"], "cwd": turn["cwd"], "status": turn["status"],
-            "exit_code": turn["exit_code"] if turn["exit_code"] is not None else outcome.get("exit_code", outcome.get("rc")),
-            "receipt_status": _receipt_status(turn, entry), "error": turn["error_text"]}
-
-
-def can_close_project(hub_dir, project_id, *, session_id=None, attempt_id=None, conn=None, details=False):
-    """Check the current final receipt and the latest verified evidence for every criterion."""
-    if conn is None:
-        _probe_project(hub_dir, project_id, session_id)
-    with store._read_snapshot(hub_dir, conn) as db:
-        project = _project(db, project_id, session_id)
-        sid = project["session_id"]
-        session = _session(db, sid)
-        reasons = []
-        gates = []
-        if project["paused"]:
-            reasons.append("project_paused")
-        if project["status"] != "active" or session["status"] != "active":
-            reasons.append("project_inactive")
-        if db.execute("SELECT 1 FROM continuations WHERE project_id=? AND status='pending'", (project_id,)).fetchone():
-            reasons.append("pending_continuations")
-        if db.execute("SELECT 1 FROM turn_queue WHERE project_id=? AND session_id=?", (project_id, sid)).fetchone():
-            reasons.append("queued_turn")
-        if db.execute(f"SELECT 1 FROM turns WHERE project_id=? AND session_id=? AND status IN ({INFLIGHT_SQL})",
-                      (project_id, sid, *INFLIGHT)).fetchone():
-            reasons.append("inflight_turn")
-        final = _final_turn(db, project)
-        evidence = _project_gates(db, project)
-        if final:
-            if attempt_id is not None and final["attempt_id"] != attempt_id:
-                reasons.append("attempt_mismatch")
-            if attempt_id is None:
-                attempt_id = final["attempt_id"]
-            if final["status"] not in INFLIGHT:
-                entry = store._select_one(db, "SELECT * FROM entries WHERE session_id=? AND seq=?", sid, final["reply_seq"])
-                result = _turn_result(final, entry)
-                if result["exit_code"] != 0 or result["status"] not in _SUCCESS:
-                    reasons.append("failed_turn")
-                elif result["receipt_status"] != "done":
-                    reasons.append(result["receipt_status"] if result["receipt_status"] in
-                                   {"blocked", "invalid_receipt", "failed"} else "incomplete_receipt")
-        seat = _seat(db, sid, project["owner_seat"])
-        fallback_cwd = (seat or {}).get("worktree_dir") or (seat or {}).get("cwd") or session["cwd"]
-        criteria = [_criterion(item) for item in project["acceptance"] or ()]
-        if not criteria and not final:
-            reasons.append("missing_final_turn")
-        fingerprints = {}
-        for criterion in criteria:
-            gate = next((row for row in reversed(evidence) if row["criterion_id"] == criterion["id"]
-                         and (final is None and attempt_id is None or row["attempt_id"] == attempt_id)), None)
-            base = final["cwd"] if final and final["cwd"] else fallback_cwd
-            expected_cwd = Path(base, criterion.get("cwd") or ".").resolve()
-            if gate is None:
-                reason = "missing_gate"
-            elif (criterion.get("command", gate["command"]) != gate["command"]
-                  or workspace.ws_key(expected_cwd) != workspace.ws_key(gate["cwd"])):
-                reason = "gate_mismatch"
-            elif not _gate_inputs_current(db, gate, fingerprints):
-                reason = "stale_inputs"
-            elif not gate["verified_execution"]:
-                reason = "unverified_gate"
-            elif not gate["passed"] or gate["exit_code"] != 0:
-                reason = "failed_gate"
-            else:
-                continue
-            reasons.append(reason)
-            gates.append({"criterion_id": criterion["id"], "evidence_id": gate["id"] if gate else None, "reason": reason})
-    reasons = list(dict.fromkeys(reasons))
-    return {"can_close": not reasons, "blocking_reasons": reasons, "gates": gates} if details else not reasons
-
-
-def close_project(root, sid, pid, *, force=False, conn=None) -> dict:
-    """Transition to completed only when the project closure checks pass or are overridden."""
-    if type(force) is not bool:
-        raise BoardError("force must be a boolean")
-    if conn is None:
-        _probe_project(root, pid, sid)
-    with store.write_transaction(root, conn=conn) as db:
-        project = _project(db, pid, sid)
-        if project["status"] == "completed":
-            closure = project["closure"] or {"can_close": True, "blocking_reasons": [], "gates": [], "forced": False}
-            return {"ok": True, "closed": True, "status": "completed", "project": project, **closure}
-        check = can_close_project(root, pid, session_id=sid, conn=db, details=True)
-        closed = check["can_close"] or force
-        decision = {**check, "forced": force and not check["can_close"]}
-        if closed:
-            stamp = now_iso()
-            decision.update(closed_at=stamp, checkpoint_version=project["checkpoint_version"])
-            db.execute("UPDATE projects SET status='completed', paused=0, blocked_reason=NULL, closure_json=?, "
-                       "updated_at=? WHERE id=?", (store.dumps(decision), stamp, pid))
-            project = _project(db, pid, sid)
-        return {"ok": closed, "closed": closed, "status": project["status"], "project": project, **decision}
-
-
-def _condition(kind, value):
-    if not isinstance(value, dict):
-        raise BoardError("continuation condition must be an object")
-    value = dict(value)
-    if kind == "time":
-        try:
-            value["fire_at"] = _epoch(value["fire_at"])
-        except (KeyError, TypeError, ValueError, OverflowError):
-            raise BoardError("time continuation requires a valid fire_at") from None
-    elif kind in {"after_turn", "external_event"}:
-        key = "turn_id" if kind == "after_turn" else "event"
-        if not isinstance(value.get(key), str) or not value[key]:
-            raise BoardError(f"{kind} continuation requires {key}")
-        if kind == "external_event" and ("event_id" in value and
-                                        (not isinstance(value["event_id"], str) or not value["event_id"])):
-            raise BoardError("external event ID must be a nonempty string")
-    else:
-        raise BoardError("unsupported continuation kind")
-    if value.get("retry_of") is not None and not isinstance(value["retry_of"], str):
-        raise BoardError("retry_of must identify a project turn")
-    if {"received_event", "blocked_reason"} & value.keys():
-        raise BoardError("reserved continuation condition field")
-    return value
-
-
-def register_continuation(hub_dir, project_id, seat_id, kind, condition, prompt_text, *,
-                          continuation_id=None, attempt_id=None, session_id=None, actor=HUMAN, conn=None):
-    """Register a time, after_turn or external_event condition. A seat can register for itself."""
-    if not isinstance(kind, str):
-        raise BoardError("continuation kind must be text")
-    kind = {"at": "time", "turn_finished": "after_turn", "event": "external_event"}.get(kind, kind)
-    condition = _condition(kind, condition)
-    if not isinstance(prompt_text, str) or not prompt_text.strip():
-        raise BoardError("continuation prompt is required")
-    continuation_id = continuation_id or f"c-{uuid4().hex}"
-    if not isinstance(continuation_id, str) or not continuation_id.strip():
-        raise BoardError("invalid continuation ID")
-    delivery_id = f"continuation:{continuation_id}"
-    with store.write_transaction(hub_dir, conn=conn) as db:
-        project = _project(db, project_id, session_id)
-        sid = project["session_id"]
-        session, seat = _session(db, sid), _seat(db, sid, seat_id)
-        if not seat:
-            raise BoardError("seat not found", 404)
-        if _is_meta(seat) or actor not in {HUMAN, seat_id, session["lead_seat"]}:
-            raise BoardError("cannot register a continuation for this seat", 403)
-        if (actor not in {HUMAN, session["lead_seat"], project["owner_seat"]}
-                and not db.execute("SELECT 1 FROM turns WHERE session_id=? AND project_id=? AND seat_id=? "
-                                   "LIMIT 1", (sid, project_id, seat_id)).fetchone()):
-            raise BoardError("this seat is not assigned to the project", 403)
-        for field in ("turn_id", "retry_of"):
-            if field not in condition or condition[field] is None:
-                continue
-            turn = store.get_turn(hub_dir, sid, condition[field], conn=db)
-            if _is_meta(_seat(db, sid, turn["seat_id"])) or turn.get("no_trigger_meta"):
-                raise BoardError("continuations require an ordinary turn", 409)
-            if field == "retry_of" and turn["project_id"] != project_id:
-                raise BoardError("retry must reference a turn in the same project", 409)
-        row = {"id": continuation_id, "project_id": project_id, "session_id": sid, "seat_id": seat_id,
-               "attempt_id": attempt_id, "kind": kind, "condition_json": store.dumps(condition),
-               "prompt_text": prompt_text, "delivery_id": delivery_id}
-        prior = store._select_one(db, "SELECT * FROM continuations WHERE id=?", continuation_id)
-        if prior:
-            prior_condition = {key: val for key, val in prior["condition"].items()
-                               if key not in {"received_event", "blocked_reason"}}
-            if (prior_condition != condition
-                    or any(prior[key] != value for key, value in row.items() if key != "condition_json")):
-                raise BoardError("continuation ID already has a different registration", 409)
-            return prior
-        if project["status"] != "active" or session["status"] != "active":
-            raise BoardError("project or session is not active", 409)
-        if kind == "external_event" and condition.get("event_id"):
-            event_id = condition["event_id"]
-            prior_event = store._select_one(db, "SELECT kind, result_json FROM deliveries WHERE session_id=? "
-                                             "AND delivery_id=?", sid, _event_key(event_id))
-            if prior_event and prior_event["kind"] == "external_event":
-                payload = prior_event["result"]
-                if payload["event"] == condition["event"] and payload["project_id"] in {None, project_id}:
-                    row["condition_json"] = store.dumps({**condition, "received_event": event_id})
-        store._insert(db, "continuations", {**row, "created_at": now_iso()})
-        return store._select_one(db, "SELECT * FROM continuations WHERE id=?", continuation_id)
-
-
-def list_continuations(hub_dir, project_id, *, session_id=None, status=None, conn=None):
-    with store._read_snapshot(hub_dir, conn) as db:
-        _project(db, project_id, session_id)
-        return store._select_all(db, "SELECT * FROM continuations WHERE project_id=? "
-                                 "AND (? IS NULL OR status=?) ORDER BY created_at, id", project_id, status, status)
-
-
-def _continuation_receipt(db, row):
-    receipt = store._select_one(db, "SELECT * FROM deliveries WHERE session_id=? AND delivery_id=?",
-                                row["session_id"], row["delivery_id"])
-    if receipt is None:
-        return None
-    if (receipt["project_id"] != row["project_id"] or receipt["attempt_id"] != row["attempt_id"]
-            or receipt["kind"] != "dispatch"):
-        raise BoardError("continuation delivery ID has conflicting provenance", 409)
-    result = receipt["result"] or {}
-    bound = result.get("turn") or result.get("queued_item") or {}
-    if bound and (bound.get("seat_id") != row["seat_id"] or bound.get("project_id") != row["project_id"]):
-        raise BoardError("continuation receipt identifies a different turn or queue", 409)
-    return receipt
-
-
-def _received(receipt):
-    return bool(receipt and (receipt["target_turn_id"] is not None or receipt["target_queue_id"] is not None)
-                and receipt["status"] not in {"approval_pending", "rejected", "cancelled"})
-
-
-def _mark_fired(db, row, stamp):
-    condition = {key: value for key, value in row["condition"].items() if key != "blocked_reason"}
-    db.execute("UPDATE continuations SET status='fired', fired_at=?, condition_json=? WHERE id=?",
-               (stamp, store.dumps(condition), row["id"]))
-
-
-def cancel_continuation(hub_dir, project_id, continuation_id, *, session_id=None, actor=HUMAN, conn=None):
-    with store.write_transaction(hub_dir, conn=conn) as db:
-        project = _project(db, project_id, session_id)
-        row = store._select_one(db, "SELECT * FROM continuations WHERE project_id=? AND id=?",
-                                project_id, continuation_id)
-        if row is None:
-            raise BoardError("continuation not found", 404)
-        if actor not in {HUMAN, row["seat_id"], _session(db, project["session_id"])["lead_seat"]}:
-            raise BoardError("cannot cancel this continuation", 403)
-        if row["status"] == "pending":
-            if _received(_continuation_receipt(db, row)):
-                _mark_fired(db, row, now_iso())
-            else:
-                db.execute("UPDATE continuations SET status='cancelled' WHERE id=?", (continuation_id,))
-        return store._select_one(db, "SELECT * FROM continuations WHERE id=?", continuation_id)
-
-
-def _continuation_due(db, row, now):
-    condition = row["condition"]
-    if row["kind"] == "time":
-        return condition["fire_at"] <= now
-    if row["kind"] == "external_event":
-        return "received_event" in condition
-    turn = store._select_one(db, "SELECT status FROM turns WHERE session_id=? AND id=?",
-                             row["session_id"], condition["turn_id"])
-    return bool(turn and turn["status"] not in INFLIGHT)
-
-
-def _project_blocked(db, project, session, seat, retry_of, now):
-    if session["status"] != "active":
-        return "session_inactive"
-    if not seat or _is_meta(seat):
-        return "continuation seat is unavailable"
-    reason = store.project_dispatch_block(db, project, session, seat, automatic=True, now=now)
-    if reason:
-        return reason
-    # Queue items consume their budget on claim. Reserve the remaining headroom here.
-    queued = store._select_all(db, "SELECT q.from_seat, d.result_json FROM turn_queue q LEFT JOIN deliveries d "
-                               "ON d.session_id=q.session_id AND d.target_queue_id=q.id "
-                               "WHERE q.session_id=? AND q.project_id=?", session["id"], project["id"])
-    options = [(row["from_seat"], (row["result"] or {}).get("queued_item") or {}) for row in queued]
-    if retry_of and project["retries_used"] + sum(bool(item.get("retry_of")) for _, item in options) >= project["max_retries"]:
-        return "project retry budget exhausted"
-    if project["auto_turns_used"] + sum(sender != HUMAN or item.get("relay", False)
-                                        for sender, item in options) >= project["max_auto_turns"]:
-        return "project automatic turn budget exhausted"
-    return None
-
-
-def _record_continuation_block(hub_dir, db, row, session, reason):
-    if row["condition"].get("blocked_reason") != reason:
-        condition = {**row["condition"], "blocked_reason": reason}
-        db.execute("UPDATE continuations SET condition_json=? WHERE id=?", (store.dumps(condition), row["id"]))
-        if "budget" in reason or "quota" in reason:
-            store.append_entry(hub_dir, session["id"], kind="note", from_seat=_SYSTEM, to=[session["lead_seat"]],
-                               text=reason, data={"project_id": row["project_id"], "continuation_id": row["id"]}, conn=db)
-
-
-def _fire_continuation(hub_dir, db, row, now):
-    receipt = _continuation_receipt(db, row)
-    if _received(receipt):
-        _mark_fired(db, row, _stamp(now))
-        return {**receipt["result"], "continuation_id": row["id"], "dedup": True}
-    if receipt is not None or not _continuation_due(db, row, now):
-        return None
-    sid = row["session_id"]
-    session, project = _session(db, sid), _project(db, row["project_id"], sid)
-    seat = _seat(db, sid, row["seat_id"])
-    retry_of = row["condition"].get("retry_of")
-    reason = _project_blocked(db, project, session, seat, retry_of, now)
-    if reason:
-        _record_continuation_block(hub_dir, db, row, session, reason)
-        return None
-    result = store.admit_turn(hub_dir, sid, row["seat_id"], text=row["prompt_text"], from_seat=_SYSTEM,
-                              project_id=project["id"], attempt_id=row["attempt_id"], retry_of=retry_of,
-                              delivery_id=row["delivery_id"], separate=True, conn=db, now=now)
-    if _received(_continuation_receipt(db, row)):
-        _mark_fired(db, row, _stamp(now))
-        return {**result, "continuation_id": row["id"]}
-    return None
-
-
-def fire_due_continuations(hub_dir, session_id, now=None, *, conn=None):
-    """Sweep due subscriptions and commit admission and acknowledgement together."""
-    now = _epoch(now)
-    fired = reconcile_paused_queues(hub_dir, session_id, conn=conn)
-    with store._read_snapshot(hub_dir, conn) as db:
-        _session(db, session_id)
-        ids = [row[0] for row in db.execute("SELECT id FROM continuations WHERE session_id=? "
-                                           "AND status='pending' ORDER BY created_at, id", (session_id,))]
-    for cid in ids:
-        with store.write_transaction(hub_dir, conn=conn) as db:
-            row = store._select_one(db, "SELECT * FROM continuations WHERE id=? AND status='pending'", cid)
-            if row:
-                result = _fire_continuation(hub_dir, db, row, now)
-                if result:
-                    fired.append(result)
-    return fired
-
-
-def emit_external_event(hub_dir, session_id, event, event_id, *, project_id=None, data=None, now=None, conn=None):
-    """Persist an external event and latch matching subscriptions, even during pause."""
-    if any(not isinstance(value, str) or not value.strip() for value in (event, event_id)):
-        raise BoardError("external event requires a name and stable ID")
-    now = _epoch(now)
-    key = _event_key(event_id)
-    payload = {"event": event, "event_id": event_id, "project_id": project_id, "data": data}
-    with store.write_transaction(hub_dir, conn=conn) as db:
-        _session(db, session_id)
-        if project_id is not None:
-            _project(db, project_id, session_id)
-        prior = store._select_one(db, "SELECT * FROM deliveries WHERE session_id=? AND delivery_id=?", session_id, key)
-        if prior and (prior["kind"] != "external_event" or prior["result"] != payload):
-            raise BoardError("external event ID already has another payload", 409)
-        if not prior:
-            store._insert(db, "deliveries", {"session_id": session_id, "delivery_id": key, "kind": "external_event",
-                                            "project_id": project_id, "status": "recorded",
-                                            "result_json": store.dumps(payload), "created_at": _stamp(now)})
-            rows = store._select_all(db, "SELECT * FROM continuations WHERE session_id=? AND kind='external_event' "
-                                     "AND status='pending' AND (? IS NULL OR project_id=?)",
-                                     session_id, project_id, project_id)
-            for row in rows:
-                condition = row["condition"]
-                if ("received_event" not in condition and condition["event"] == event
-                        and condition.get("event_id", event_id) == event_id):
-                    condition["received_event"] = event_id
-                    db.execute("UPDATE continuations SET condition_json=? WHERE id=?", (store.dumps(condition), row["id"]))
-    return {"dedup": bool(prior), "fired": fire_due_continuations(hub_dir, session_id, now, conn=conn)}
-
-
-def _event_key(event_id):
-    return "external-event:" + _digest(event_id)
 
 
 def _hook_paths(hub_dir):
@@ -806,6 +136,25 @@ def set_health_hooks(hub_dir, hooks, *, actor):
     return hooks
 
 
+def _JobLimits():
+    """JOBOBJECT_EXTENDED_LIMIT_INFORMATION (Windows)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):
+        _fields_ = [("process_time", ctypes.c_longlong), ("job_time", ctypes.c_longlong),
+                    ("flags", wintypes.DWORD), ("min_ws", ctypes.c_size_t), ("max_ws", ctypes.c_size_t),
+                    ("active_processes", wintypes.DWORD), ("affinity", ctypes.c_size_t),
+                    ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD)]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [("basic", Basic), ("io_counters", ctypes.c_ulonglong * 6),
+                    ("process_memory", ctypes.c_size_t), ("job_memory", ctypes.c_size_t),
+                    ("peak_process_memory", ctypes.c_size_t), ("peak_job_memory", ctypes.c_size_t)]
+
+    return Extended()
+
+
 class _HookProcessTree:
     """Own the exact process group on POSIX and an assigned job on Windows."""
 
@@ -834,6 +183,15 @@ class _HookProcessTree:
         self.job = kernel.CreateJobObjectW(None, None)
         if not self.job:
             raise ctypes.WinError(ctypes.get_last_error())
+        # The tree dies with the handle: if the process that runs the command is killed (a job process, the server),
+        # its command and everything the command started go too. Only this command is in the job, not its owner.
+        limits = _JobLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        if not kernel.SetInformationJobObject(self.job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            error = ctypes.get_last_error()
+            self._close_job(self.job)
+            raise ctypes.WinError(error)
         try:
             self.process = subprocess.Popen(argv, creationflags=0x00000004 | subprocess.CREATE_NO_WINDOW, **kwargs)
             handle = int(self.process._handle)
@@ -991,7 +349,7 @@ def _consensus(entries):
             or (entry["kind"] == "worklog" and entry["state"] == "pinned")]
 
 
-def _collect_turns(turns, latest_live, entries, now):
+def _collect_turns(turns, latest_live, now):
     active, terminal = [], []
     token_count = 0
     for turn in turns:
@@ -1019,9 +377,8 @@ def _collect_turns(turns, latest_live, entries, now):
                     if isinstance(value := usage.get(key), (float, int)))
     failures = []
     for _, _, turn in sorted(terminal, reverse=True):
-        receipt = _receipt_status(turn, entries.get(turn["reply_seq"]))
         if (turn["status"] in {"failed", "timeout", "timed_out", "error", "orphaned", "invalid_receipt", "blocked"}
-                or receipt in {"failed", "invalid_receipt", "blocked"} or turn["exit_code"] not in (None, 0)):
+                or turn["exit_code"] not in (None, 0)):
             failures.append(turn)
         else:
             break
@@ -1063,14 +420,14 @@ def _failure_streak(failures, entries, definitions, rule):
     vendor = family(latest)
     count = 0
     for turn in failures:
-        if family(turn) != vendor or turn["project_id"] != latest["project_id"]:
+        if family(turn) != vendor or turn["order_name"] != latest["order_name"]:
             break
         count += 1
     trigger = entries.get(latest["trigger_seq"], {})
     tags = store.dumps([latest.get("task_kind"), latest.get("category"), latest.get("profile"),
                         trigger.get("text"), trigger.get("data")])
     return {"count": count, "threshold": _stop_loss_at(rule, latest, tags), "family": vendor,
-            "turn_id": latest["id"], "project_id": latest["project_id"]}
+            "turn_id": latest["id"], "order_name": latest["order_name"]}
 
 
 def collect(hub_dir, session_id, now=None, *, cfg=None):
@@ -1089,7 +446,7 @@ def collect(hub_dir, session_id, now=None, *, cfg=None):
                                       (session_id,)).fetchall())
         pools = adapters.get_quotas(hub_dir, conn=db)
     by_seq = {entry["seq"]: entry for entry in entries}
-    active, token_count, failures = _collect_turns(turns, latest_live, by_seq, now)
+    active, token_count, failures = _collect_turns(turns, latest_live, now)
     counts = Counter(" ".join(entry["text"].casefold().split()) for entry in _consensus(entries) if entry["text"].strip())
     total = sum(counts.values())
     entropy = -sum((count / total) * math.log2(count / total) for count in counts.values())
@@ -1157,7 +514,7 @@ def rules(metrics, cfg=None):
         add("turn_failures", count=metrics["consecutive_failures"])
     streak = metrics.get("fail_streak", {})
     if on("fail_streak") and streak and streak["count"] >= streak["threshold"]:
-        add("fail_streak", scope=f"{streak['project_id'] or metrics['session_id']}:{streak['family']}",
+        add("fail_streak", scope=f"{streak['order_name'] or metrics['session_id']}:{streak['family']}",
             family=streak["family"], count=streak["count"])
     active_vendors = metrics.get("session_quota_vendors")
     for vendor, quota in metrics["quotas"].items():
@@ -1244,7 +601,7 @@ def build_meta_turn_prompt(root, sid, turn, *, conn=None):
     return entry["text"] + "\n", entry["seq"], [], []
 
 
-def _wake_meta(hub_dir, db, session, role, metrics, events, now, cfg, template, definitions, candidates, preset):
+def _wake_meta(hub_dir, db, session, role, metrics, events, now, cfg, template, definitions, candidates, preset, started):
     sid = session["id"]
     guard = _guard(db, sid, role)
     day = _stamp(now)[:10]
@@ -1263,10 +620,10 @@ def _wake_meta(hub_dir, db, session, role, metrics, events, now, cfg, template, 
         if ratio is not None and ratio > min(0.95, role_cfg.get("max_quota_ratio", 0.95)):
             over_limit.add(harness)
     if existing:
-        if (existing["harness"] in over_limit or existing["running_turn"]
+        if (existing["harness"] in over_limit or existing["running_turn"] or existing["held"]
                 or db.execute(f"SELECT 1 FROM turns WHERE session_id=? AND seat_id=? AND status IN ({INFLIGHT_SQL})",
                               (sid, existing["id"], *INFLIGHT)).fetchone()
-                or db.execute("SELECT 1 FROM turn_queue WHERE session_id=? AND seat_id=?",
+                or db.execute("SELECT 1 FROM turn_queue WHERE session_id=? AND seat_id=? AND taken_by IS NULL",
                               (sid, existing["id"])).fetchone()):
             return None
         policy = existing.get("auto_policy") or {}
@@ -1281,25 +638,23 @@ def _wake_meta(hub_dir, db, session, role, metrics, events, now, cfg, template, 
         occupied = {seat["id"] for seat in seats}
         seat_id = role if role not in occupied else f"meta-{role}-{uuid4().hex[:8]}"
         store.add_seat(hub_dir, sid, seat_id, harness, conn=db, access="read", scope="addressed",
-                       preset=role, meta_role=role, receipt_override=preset.get("receipt", "json"),
-                       capabilities=[], mcp_tools=preset.get("mcp_tools", []),
+                       preset=role, meta_role=role, role="advisor",
+                       capabilities=[],
                        auto_policy={**preset.get("auto_policy", {}), "meta": True,
                                     "no_relay": True, "no_trigger_meta": True})
-    if existing and not existing["mcp_tools"] and preset.get("mcp_tools"):
-        db.execute("UPDATE seats SET mcp_tools_json=? WHERE session_id=? AND id=?",
-                   (store.dumps(preset["mcp_tools"]), sid, seat_id))
     delivery_id = f"heartbeat:{role}:{_stamp(now)}"
     text = _meta_prompt(role, template, hub_dir, db, sid, metrics, events)
-    result = store.admit_turn(hub_dir, sid, seat_id, from_seat=_SYSTEM, text=text, fresh=True,
-                              timeout_sec=300, allow_prose=True, relay=False, delivery_id=delivery_id, conn=db)
-    turn = result.get("turn")
-    if turn:
+    seq = mail.send(db, hub_dir, sid, sender=_SYSTEM, to=seat_id, text=text, fresh=True, delivery_id=delivery_id)
+    admitted = admission.admit(db, hub_dir, sid, now=now)
+    started.extend(admitted)
+    wake = next((item for item in admitted if item["seat_id"] == seat_id and seq in item["seqs"]), None)
+    if wake:
         flags = {"meta_role": role, "no_relay": True, "no_trigger_meta": True}
-        db.execute("UPDATE turns SET extra_json=json_patch(extra_json,?) WHERE session_id=? AND id=?",
-                   (store.dumps(flags), sid, turn["id"]))
+        db.execute("UPDATE turns SET extra_json=json_patch(COALESCE(extra_json, '{}'),?) WHERE session_id=? AND id=?",
+                   (store.dumps(flags), sid, wake["turn_id"]))
         db.execute("UPDATE meta_guards SET last_run_at=?, day_str=?, day_count=? WHERE session_id=? AND seat_role=?",
                    (now, day, count + 1, sid, role))
-        return {"role": role, "seat_id": seat_id, "turn": {**turn, **flags}}
+        return {"role": role, "seat_id": seat_id, "turn": store.get_turn(hub_dir, sid, wake["turn_id"], conn=db)}
     return None
 
 
@@ -1326,7 +681,7 @@ def run_heartbeat_once(hub_dir, session_id, now=None, *, cfg=None):
             candidates = dict.fromkeys([*preferred, *available])
             template = (config.KIT / f"prompt.{role}.md").read_text(encoding="utf-8").strip()
             prepared[role] = (template, definitions, candidates, preset)
-    notices, wakes = [], []
+    notices, wakes, started = [], [], []
     with store.write_transaction(hub_dir) as db:
         session = _session(db, session_id)
         log = store._insert(db, "heartbeat_log", {"session_id": session_id, "ts": _stamp(now),
@@ -1368,9 +723,12 @@ def run_heartbeat_once(hub_dir, session_id, now=None, *, cfg=None):
         live_wake = live_auto.get("auto_wake", (live_auto.get("heartbeat") or {}).get("auto_wake"))
         if "auto_wake" in (cfg or {}) or live_wake is not False:
             for role, selected in role_events.items():
-                wake = _wake_meta(hub_dir, db, session, role, metrics, selected, now, settings, *prepared[role])
+                wake = _wake_meta(hub_dir, db, session, role, metrics, selected, now, settings, *prepared[role], started)
                 if wake:
                     wakes.append(wake)
+    if started:
+        work.launch(hub_dir, session_id, started)
+        work.start_jobs(hub_dir)
     return {"id": log, "metrics": metrics, "events": events, "notices": notices, "wakes": wakes}
 
 
@@ -1590,23 +948,21 @@ def _meta_reply(turn, entry, output):
     return output
 
 
-def on_turn_finished(hub_dir, session_id, turn_id, *, output=None, now=None, conn=None):
-    """Settle engine effects once a terminal turn is durable, then reevaluate subscriptions."""
+def on_turn_finished(hub_dir, session_id, turn_id, *, output=None, conn=None):
+    """Settle meta effects once a terminal turn is durable."""
     with store.write_transaction(hub_dir, conn=conn) as db:
         turn = store.get_turn(hub_dir, session_id, turn_id, conn=db)
         if turn["status"] in INFLIGHT:
-            return {"fired": [], "meta_report": None}
+            return {"meta_report": None}
         seat = _seat(db, session_id, turn["seat_id"])
         role = _meta_role(seat)
-        meta = _is_meta(seat) or turn.get("no_trigger_meta")
         keys = (session_id, turn_id, "engine:finished")
         prior = store._select_one(db, "SELECT result_json FROM settle_effects "
                                     "WHERE session_id=? AND turn_id=? AND effect_key=?", *keys)
         effect = prior["result"] if prior else {}
         if prior is None:
             entry = store._select_one(db, "SELECT * FROM entries WHERE session_id=? AND seq=?", session_id, turn["reply_seq"])
-            result = _turn_result(turn, entry)
-            if role and result["exit_code"] == 0 and result["status"] in _SUCCESS:
+            if role and turn["exit_code"] == 0 and turn["status"] in _SUCCESS:
                 try:
                     submission = _meta_tool_submission(db, turn, role)
                     if submission is not None and role == "curator":
@@ -1627,30 +983,9 @@ def on_turn_finished(hub_dir, session_id, turn_id, *, output=None, now=None, con
                         hub_dir, session_id, kind="note", from_seat=_SYSTEM, to=[HUMAN, session["lead_seat"]],
                         re=turn["reply_seq"], text=f"{role.title()} turn {turn_id}: {error}",
                         data={"turn": turn_id, **effect["error"], "no_trigger_meta": True}, conn=db)
-            if turn["project_id"] and not meta:
-                project = _project(db, turn["project_id"], session_id)
-                previous = project["checkpoint"] or {}
-                failures = previous.get("failed_attempts") or []
-                failed = (result["exit_code"] != 0 or result["status"] not in _SUCCESS
-                          or result["receipt_status"] in {"failed", "blocked", "invalid_receipt"})
-                if failed:
-                    failures = [*failures, result]
-                last = previous.get("last_turn") or {}
-                checkpoint = {"failed_attempts": failures}
-                if result["turn_num"] >= last.get("turn_num", 0):
-                    checkpoint.update(last_turn=result, workspace=result["cwd"],
-                                      git_capsule=workspace.git_state_capsule(result["cwd"]))
-                current = record_checkpoint(hub_dir, project["id"], checkpoint, session_id=session_id, conn=db)
-                effect["checkpoint_version"] = current["checkpoint_version"]
-                if batch := (turn["frozen_outcome"] or {}).get("gate_run"):
-                    fingerprints = {}
-                    for run in batch["runs"]:
-                        _save_verified_gate(db, current, turn, run["criterion_id"], run["command"], run, fingerprints)
-                    record_checkpoint(hub_dir, project["id"], {}, session_id=session_id, conn=db)
             db.execute("INSERT INTO settle_effects (session_id, turn_id, effect_key, step_name, status, result_json, created_at) "
                        "VALUES (?, ?, ?, 'engine', 'done', ?, ?)", (*keys, store.dumps(effect), now_iso()))
-    fired = [] if meta else fire_due_continuations(hub_dir, session_id, now, conn=conn)
-    return {"meta_report": None, **effect, "fired": fired, "dedup": bool(prior)}
+    return {"meta_report": None, **effect, "dedup": bool(prior)}
 
 
 def run_meta(hub_dir, session_id, role):
@@ -1672,12 +1007,16 @@ def run_meta(hub_dir, session_id, role):
     template = (config.KIT / f"prompt.{role}.md").read_text(encoding="utf-8").strip()
     now = _epoch()
     metrics = collect(hub_dir, session_id, now)
+    started = []
     with store.write_transaction(hub_dir) as db:
         session = _session(db, session_id)
         if session["status"] != "active":
             raise BoardError("session archived", 409)
         wake = _wake_meta(hub_dir, db, session, role, metrics, [], now, settings, template, definitions,
-                          candidates, preset)
+                          candidates, preset, started)
+    if started:
+        work.launch(hub_dir, session_id, started)
+        work.start_jobs(hub_dir)
     if not wake:
         raise BoardError("meta seat unavailable, busy, or rate limited", 409)
     return wake

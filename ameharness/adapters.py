@@ -506,15 +506,6 @@ def seat_args(ad, seat):
     return [*(profile.get('args') or []), *(seat.get('extra_args') or [])]
 
 
-def needs_ws_lock(ad, seat) -> bool:
-    try:
-        access = seat_access(ad, seat.get('access'), legacy=True)
-        capabilities = ((ad.get('dispatch') or {}).get('access') or {}).get(access) or ()
-        return bool({'local-write', 'local-shell'}.intersection(capabilities)) or access_spec(ad, seat).get('lock') != 'shared'
-    except BoardError:
-        return True  # old invalid seats stay inspectable; starting one reports the configuration error
-
-
 def get_adapter(name, hub_dir=None) -> dict:
     ad = load_adapters(hub_dir).get(name)
     if not ad:

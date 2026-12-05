@@ -1,26 +1,22 @@
 """Turn-scoped Harness Board tools over MCP JSON-RPC 2.0."""
 
-import argparse
 from dataclasses import dataclass
-from functools import partial
 from inspect import signature
 import json
 import logging
 import math
 import os
+from pathlib import Path
+import re
 import secrets
-import sys
-from uuid import uuid4
-from urllib.parse import quote, unquote
 
-from . import browser, config, engine, receipt as receipts, store
+from . import adapters, admission, browser, config, jobs, mail, orders, rail, store
 from .contracts import BoardError, HUMAN, INFLIGHT, PROPOSE_OPS, TRANSITIONS, now_iso
 
 
 log = logging.getLogger(__name__)
 _LIVE = tuple(status for status in INFLIGHT if status != "settling")
 _LIVE_SQL = ", ".join(f"'{status}'" for status in _LIVE)
-_RECEIPT_SCHEMA = receipts.submission_schema(config.read_json(config.KIT / "receipt.schema.json"))
 _PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 
 
@@ -37,27 +33,17 @@ def _live(row):
             and not row["stop_requested"] and not row["ended_at"])
 
 
-def _preset(defaults, name):
-    preset = defaults.get("seat_presets", {}).get(name)
-    return preset if isinstance(preset, dict) else {}
-
-
-def _grants(explicit, preset):
-    names = preset.get("mcp_tools", []) if explicit is None else explicit
-    return [name for name in _TOOLS if name in names] if isinstance(names, list) else []
-
-
 def issue_turn_token(hub_dir, session_id, seat_id, turn_id, attempt_id=None, *, conn=None):
     """Issue one credential per live turn binding, freezing configured grants on first issue.
 
     Omit attempt_id to use the attempt already recorded by admission.
     """
     root = config.hub(hub_dir)
-    defaults = config.load_defaults(root)
+    roles = config.dflt("mcp", "roles", hub_dir=root)
     with store.write_transaction(root, conn=conn) as db:
         row = store._select_one(db, """
             SELECT t.attempt_id, t.status, t.stop_requested, t.ended_at,
-                   s.status AS session_status, seat.preset, seat.mcp_tools_json
+                   s.status AS session_status, s.lead_seat, seat.id, seat.preset, seat.role
             FROM turns t JOIN sessions s ON s.id=t.session_id
             JOIN seats seat ON seat.session_id=t.session_id AND seat.id=t.seat_id
             WHERE t.session_id=? AND t.id=? AND t.seat_id=?
@@ -96,7 +82,8 @@ def issue_turn_token(hub_dir, session_id, seat_id, turn_id, attempt_id=None, *, 
             END
             """)
         token = "hbt_" + secrets.token_hex(24)
-        allowed = _grants(row["mcp_tools"], _preset(defaults, row["preset"]))
+        role = row["preset"] if row["preset"] in roles else admission.role(row, row)
+        allowed = list(dict.fromkeys(name for name in roles.get(role, ()) if name in _TOOLS))
         store._insert(db, "turn_tokens", {
             "token": token, "hub_id": _hub_id(root), "session_id": session_id, "seat_id": seat_id,
             "turn_id": turn_id, "attempt_id": attempt_id, "allowed_tools_json": store.dumps(allowed),
@@ -114,8 +101,7 @@ def verify_turn_token(hub_dir, turn_token, *, tool=None, conn=None):
         row = store._select_one(db, """
             SELECT k.hub_id, k.session_id, k.seat_id, k.turn_id, k.attempt_id,
                    k.allowed_tools_json, t.status, t.stop_requested, t.ended_at,
-                   t.project_id, t.receipt_mode, t.allow_prose, t.harness,
-                   s.status AS session_status, s.lead_seat, seat.preset, seat.tool_json_only
+                   t.project_id, t.order_name, t.cwd, s.status AS session_status, s.lead_seat
             FROM turn_tokens k
             JOIN turns t ON t.session_id=k.session_id AND t.id=k.turn_id
                 AND t.seat_id=k.seat_id AND t.attempt_id IS k.attempt_id
@@ -126,7 +112,7 @@ def verify_turn_token(hub_dir, turn_token, *, tool=None, conn=None):
         if not _live(row):
             raise _TokenError("invalid or expired turn token", 401)
         if tool is not None and tool not in row["allowed_tools"]:
-            raise _TokenError("tool is outside this turn's grants", 403)
+            raise BoardError("tool is outside this turn's grants", 403)
         return row
 
 
@@ -142,6 +128,54 @@ def revoke_turn_token(hub_dir, turn_token=None, *, session_id=None, turn_id=None
     with store.write_transaction(root, conn=conn) as db:
         return db.execute(f"UPDATE turn_tokens SET revoked=1, revoked_at=? WHERE hub_id=? AND revoked=0 AND {where}",
                           (now_iso(), _hub_id(root), *args)).rowcount
+
+
+def turn_config(root, sid, turn, seat, adapter, td, base_url):
+    """The argv pieces and environment that connect this turn's CLI to the board, from the adapter's `mcp` entry,
+    and `values` the runner fills into the seat's access profile once: `mcp_allowed` is the granted tools as
+    ",<tool>,<tool>…" (empty without MCP), for a CLI whose own allow-list names tools one by one."""
+    settings = adapter.get("mcp")
+    if not settings:
+        return {"args": [], "env": {}, "values": {"mcp_allowed": ""}}
+
+    root = config.hub(root)
+    kit = config.dflt("mcp", hub_dir=root)
+    token = issue_turn_token(root, sid, seat["id"], turn["id"])
+    url_base = base_url.rstrip("/") + "/api/mcp"
+    values = {"url": f"{url_base}/{token}", "url_base": url_base, "token": token,
+              "server": kit["server"], "token_env": kit["token_env"],
+              "home": str(config.session_dir(root, sid) / "seats" / config.path_component(seat["id"]) / "home")}
+
+    def render(value):
+        if isinstance(value, str):
+            return re.sub(r"\{(\w+)\}", lambda match: values.get(match[1], match[0]), value)
+        if isinstance(value, dict):
+            return {render(key): render(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [render(item) for item in value]
+        return value
+
+    if home_template := settings.get("home"):
+        values["home"] = render(home_template)
+        config.native_path(values["home"]).mkdir(parents=True, exist_ok=True)
+    values["mcp_allowed"] = ""
+    # What the seat's access level forbids, for a CLI whose read-only level is a deny list in the same settings as
+    # its tool grants (agy's plan mode cannot call tools at all).
+    values["cwd"] = str(turn.get("cwd") or "")
+    profile = (adapter.get("access") or {}).get(adapters.seat_access(adapter, seat.get("access"), legacy=True)) or {}
+    values["access_deny"] = store.dumps(render(profile.get("deny") or []))
+    if permission := settings.get("permission"):
+        grants = verify_turn_token(root, token)["allowed_tools"]
+        allowed = adapters.expand_args([permission], {**values, "tool": grants})
+        values.update(mcp_allow=store.dumps(allowed), mcp_allowed="".join("," + tool for tool in allowed))
+
+    if file := settings.get("file"):
+        path = Path(td) / render(file["path"])
+        values["file"] = str(path)
+        config.atomic_write(path, store.dumps(render(file["content"])).encode("utf-8"))
+
+    return {"args": adapters.expand_args(settings.get("args", []), values), "env": render(settings.get("env", {})),
+            "values": {"mcp_allowed": values["mcp_allowed"]}}
 
 
 def _number(value):
@@ -188,10 +222,8 @@ _ID = {"type": "string", "minLength": 1}
 _SEQ = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
 _OFFSET = {**_SEQ, "minimum": 0}
 _LIMIT = {**_SEQ, "maximum": 1000}
-_NUMBER = {"type": "number", "minimum": 0}
 _BOOL = {"type": "boolean"}
 _OBJECT = {"type": "object"}
-_ARRAY = {"type": "array"}
 
 
 def _array(items):
@@ -233,8 +265,6 @@ class _Call:
     root: object
     db: object
     auth: dict
-    defaults: dict
-    after_commit: list
 
     @property
     def sid(self):
@@ -255,11 +285,11 @@ class _Call:
         return (not (entry.get("data") or {}).get("untrusted") or entry["from"] == self.seat
                 or self.seat in (entry["to"] or []))
 
-    def entry(self, seq):
+    def entry(self, seq, *, visible=True):
         row = store._select_one(self.db, "SELECT * FROM entries WHERE session_id=? AND seq=?", self.sid, seq)
         if row is not None:
             entry = store._entry_view(row)
-            if self.can_read(entry):
+            if not visible or self.can_read(entry):
                 return entry
         raise BoardError(f"entry #{seq} not found", 404)
 
@@ -299,218 +329,198 @@ def read_metrics(call, seat_id=None):
     return {"seats": {row["id"]: row["metrics"] for row in rows}, "heartbeat": heartbeat}
 
 
-def _prose_mode(call):
-    auth = call.auth
-    mode = auth["receipt_mode"]
-    if mode is None:
-        preset = _preset(call.defaults, auth["preset"])
-        if "receipt" in preset:
-            mode = preset["receipt"]
-        elif auth["tool_json_only"] is not None:
-            mode = "json" if auth["tool_json_only"] else None
-        elif auth["seat_id"] != auth["lead_seat"]:
-            if auth["harness"] in call.defaults.get("receipt", {}).get("harnesses", []):
-                mode = "json"
-    if mode == "json" and not auth["allow_prose"]:
-        raise BoardError("this turn accepts only a structured receipt", 403)
-    return mode in ("json", "prose", "advisory") or bool(auth["allow_prose"])
+@_tool("Read board pins, the current order, addressed messages, or the lead's order list.",
+       required={"what": _choices("pins", "order", "messages", "orders")}, optional={"since": _OFFSET},
+       read_only=True)
+def read_board(call, what, since=0):
+    if what == "pins":
+        return {"pins": [entry for entry in read_pins(call)["pins"] if entry["seq"] > since]}
+    if what == "order":
+        name = call.auth["order_name"]
+        return {"order": orders.view(call.db, call.root, call.sid, name) if name else None}
+    if what == "orders":
+        if call.seat != call.auth["lead_seat"]:
+            raise BoardError("only the lead can list orders", 403)
+        return {"orders": orders.list_orders(call.db, call.root, call.sid)}
+    rows = store._select_all(call.db, """
+        SELECT e.* FROM entries e
+        WHERE e.session_id=? AND e.seq>? AND e.kind IN ('msg', 'ask', 'event')
+          AND EXISTS (SELECT 1 FROM json_each(e.to_json) WHERE value=?)
+        ORDER BY e.seq
+        """, call.sid, since, call.seat)
+    return {"messages": [store._entry_view(row) for row in rows]}
 
 
-@_tool("Post an entry and optionally cite the entries it supersedes.", required={"text": _STRING},
-       optional={"kind": _choices("msg", "pin", "ask", "worklog", "note"), "to": _array(_ID),
-                 "re_seq": _SEQ, "refs": _ARRAY, "supersedes": _array(_SEQ)})
-def post_entry(call, text, kind="msg", to=None, re_seq=None, refs=None, supersedes=None):
-    untrusted = _prose_mode(call)
-    for seq in [*([re_seq] if re_seq is not None else []), *(supersedes or [])]:
-        call.entry(seq)
-    data = {"turn": call.tid}
-    if supersedes is not None:
-        data["supersedes"] = list(dict.fromkeys(supersedes))
-    if untrusted:
-        data["untrusted"] = True
-    return call.append(kind=kind, text=text, to=to, re_seq=re_seq, refs=refs, data=data)
+def _check_recipient(call, recipient, **extra):
+    if recipient != HUMAN and not call.db.execute(
+        "SELECT 1 FROM seats WHERE session_id=? AND id=?", (call.sid, recipient)
+    ).fetchone():
+        raise BoardError(f"there is no seat named {recipient!r}", 404, **extra)
+
+
+def _send(call, to, text, kind):
+    return {"seq": mail.send(call.db, call.root, call.sid, sender=call.seat, to=to, text=text,
+                             kind=kind, data={"turn": call.tid})}
+
+
+@_tool("Send a message to a seat or the person.",
+       required={"to": {"type": ["string", "array"], "items": _ID, "minLength": 1}, "text": _STRING})
+def say(call, to, text):
+    recipients = store._recipients(to)
+    if not recipients:
+        raise BoardError("say needs a recipient")
+    for recipient in recipients:
+        _check_recipient(call, recipient)
+    return _send(call, recipients, text, "msg")
+
+
+@_tool("Ask the person a question.", required={"text": _STRING})
+def ask(call, text):
+    return _send(call, [HUMAN], text, "ask")
+
+
+@_tool("Record a decision or a pin.", required={"kind": _choices("decision", "pin"), "text": _STRING})
+def note(call, kind, text):
+    return _send(call, [], text, "worklog" if kind == "decision" else "pin")
 
 
 @_tool("Apply an allowed mark to an existing entry.", required={"seq": _SEQ, "op": _ID},
        optional={"text": _STRING})
-def mark_entry(call, seq, op, text=None):
-    entry = call.entry(seq)
+def mark(call, seq, op, text=None):
+    lead = call.seat == call.auth["lead_seat"]
+    entry = call.entry(seq, visible=not lead)
+    if not lead and entry["from"] != call.seat:
+        raise BoardError("only the lead can mark another seat's entry", 403, state=entry["state"])
     transition = TRANSITIONS.get(entry["kind"], {}).get(op)
     proposal_op = entry.get("propose_state") == "open" and op in PROPOSE_OPS
     if not proposal_op and (transition is None or entry["state"] not in transition[0]):
-        raise BoardError(f"mark {op!r} is unavailable on entry #{seq} in its current state", 409)
-    if text and _prose_mode(call):
-        return call.append(kind="mark", re_seq=seq, text=text, to=[entry["from"]],
-                           data={"op": op, "untrusted": True})
+        raise BoardError(f"mark {op!r} is unavailable on entry #{seq} in its current state", 409, state=entry["state"])
     return store.mark_entry(call.root, call.sid, seq, op, from_seat=call.seat, text=text, conn=call.db)
+
+
+@_tool("Show files or folders to the person.", required={"paths": _array(_ID)})
+def show(call, paths):
+    session = store._select_one(call.db, "SELECT cwd, roots_json FROM sessions WHERE id=?", call.sid)
+    directory = config.session_dir(call.root, call.sid)
+    out = config.turn_dir(call.root, call.sid, call.tid) / "out"
+    cwd = call.auth["cwd"] or session["cwd"]
+    roots = [*(session["roots"] or []), directory]
+    refs = []
+    for path in paths:
+        ref = rail.shown_ref(path, cwd, out, roots)
+        if ref is None:
+            raise BoardError(f"path not found: {path!r}", 404)
+        refs.append(ref)
+    raw, = call.db.execute("SELECT extra_json FROM turns WHERE session_id=? AND id=?", (call.sid, call.tid)).fetchone()
+    extra = json.loads(raw or "{}")
+    shown = extra.setdefault("shown", [])
+    for ref in refs:
+        if ref not in shown:
+            shown.append(ref)
+    call.db.execute("UPDATE turns SET extra_json=? WHERE session_id=? AND id=?",
+                    (store.dumps(extra), call.sid, call.tid))
+    return {"shown": shown}
+
+
+@_tool("Set an alarm for this seat.", required={"text": _ID},
+       optional={"at": _ID, "in": _ID, "when_command": _ID})
+def wake(call, text, at=None, when_command=None, **fields):
+    from . import facade
+
+    with facade.hub_pinned(call.root):
+        return facade.schedule_wake(call.sid, {"text": text, "at": at, "in": fields.get("in"), "when": when_command},
+                                    conn=call.db, caller=call.seat)
+
+
+@_tool("Queue a board job in the main workspace.", required={"command": _ID, "text": _STRING})
+def job(call, command, text):
+    session = store._select_one(call.db, "SELECT cwd FROM sessions WHERE id=?", call.sid)
+    return {"job_id": jobs.enqueue_job(call.db, call.sid, seat_id=call.seat, command=command,
+                                       cwd=session["cwd"], text=text)}
+
+
+@_tool("Add, update, or remove a session seat.",
+       required={"op": _choices("add", "update", "remove"), "id": _ID},
+       optional={"harness": _ID, "model": _STRING, "effort": _STRING, "access": _ID,
+                 "role": _choices("lead", "worker", "advisor"), "label": _STRING})
+def seat(call, op, id, harness=None, **fields):
+    config.path_component(id)
+    if id == HUMAN:
+        raise BoardError("the human identity is reserved", 403)
+    current = store._select_one(call.db, "SELECT * FROM seats WHERE session_id=? AND id=?", call.sid, id)
+    if op == "add" and current:
+        raise BoardError("seat already exists", 409)
+    if op != "add" and not current:
+        raise BoardError("seat not found", 404)
+    lead = id == call.auth["lead_seat"]
+    if op == "remove":
+        if fields or harness is not None:
+            raise BoardError("remove accepts only op and id")
+        pending_order = call.db.execute(
+            "SELECT 1 FROM orders WHERE session_id=? AND (assignee=? OR like_seat=?) AND state NOT IN (?, ?)",
+            (call.sid, id, id, *orders.FINAL)).fetchone()
+        if lead or current["running_turn"] or pending_order or mail.waiting(call.db, call.sid, seat_id=id):
+            raise BoardError("cannot remove the lead or a seat with pending work", 409)
+        call.db.execute("DELETE FROM seats WHERE session_id=? AND id=?", (call.sid, id))
+        store._defer_projection(call.db, call.root, call.sid)
+        return {"removed": id}
+
+    if "role" in fields and (fields["role"] == "lead") != lead:
+        raise BoardError("the session has one lead", 409)
+    if op == "add":
+        if harness is None:
+            raise BoardError("harness is required when adding a seat")
+        result = store.add_seat(call.root, call.sid, id, harness, conn=call.db, **fields)
+    else:
+        if harness is not None:
+            if current["running_turn"]:
+                raise BoardError("cannot change harness while the seat has a running turn", 409)
+            fields["harness"] = harness
+        if fields:
+            setters = ", ".join(f"{key}=?" for key in fields)
+            call.db.execute(f"UPDATE seats SET {setters} WHERE session_id=? AND id=?",
+                            (*fields.values(), call.sid, id))
+            store._defer_projection(call.db, call.root, call.sid)
+        result = store._select_one(call.db, "SELECT * FROM seats WHERE session_id=? AND id=?", call.sid, id)
+    return {"seat": {key: result[key] for key in ("id", "harness", "label", "access", "preset", "model", "effort", "role")}}
+
+
+@_tool("Dispatch a work order or add to an existing one.", required={"name": _ID, "goal": _STRING},
+       optional={"body": _STRING, "checks": _array(_ID), "to": _ID, "like": _ID, "fresh": _BOOL})
+def dispatch(call, name, goal, to=None, like=None, **fields):
+    for recipient in (to, like):
+        if recipient is not None:
+            order = store._select_one(call.db, "SELECT state FROM orders WHERE session_id=? AND name=?", call.sid, name)
+            _check_recipient(call, recipient, state=order["state"] if order else None)
+    return orders.dispatch(call.db, call.root, call.sid, owner=call.seat, name=name, goal=goal,
+                           to=to, like=like, **fields)
+
+
+@_tool("Close a work order.", required={"name": _ID})
+def close(call, name):
+    return orders.close(call.db, call.root, call.sid, actor=call.seat, name=name)
+
+
+@_tool("Send a work order back to its seat.", required={"name": _ID, "text": _STRING})
+def send_back(call, name, text):
+    return orders.send_back(call.db, call.root, call.sid, actor=call.seat, name=name, text=text)
+
+
+@_tool("Drop a work order.", required={"name": _ID, "reason": _STRING})
+def drop(call, name, reason):
+    return orders.drop(call.db, call.root, call.sid, actor=call.seat, name=name, reason=reason)
+
+
+@_tool("Report the work of this order turn.", required={"status": _choices("done", "blocked", "failed"), "summary": _STRING},
+       optional={"decisions": _array(_STRING), "artifacts": _array(_STRING),
+                 "unverified": _array(_STRING), "question": _STRING})
+def hand_back(call, **payload):
+    return orders.record_hand_back(call.db, call.root, call.sid, turn_id=call.tid, payload=payload)
 
 
 def _proposal(kind, label, method, path, body, payload):
     return {"kind": kind, "label": label, "action": {"method": method, "path": path, "body": body},
             "payload": payload}
-
-
-@_tool("Record an action proposal for human review.",
-       required={"action": {"type": ["string", "object"], "required": ["path"],
-                             "properties": {"method": _ID, "path": _ID, "body": _OBJECT},
-                             "additionalProperties": False}},
-       optional={"label": _STRING, "payload": _OBJECT, "re_seq": _SEQ})
-def propose_action(call, action, label=None, payload=None, re_seq=None):
-    if re_seq is not None:
-        call.entry(re_seq)
-    payload = payload or {}
-    if isinstance(action, dict):
-        kind = "http"
-        method, path, body = action.get("method", "POST").upper(), action["path"], action.get("body", payload)
-    elif action in ("dispatch", "dispatch_turn", "run"):
-        kind = action
-        seat = config.path_component(payload.get("seat_id") or payload.get("seat"))
-        method, path = "POST", f"/seats/{quote(seat, safe='')}/run"
-        body = {key: value for key, value in payload.items() if key not in ("seat_id", "seat")}
-    else:
-        kind = action
-        method, path, body = payload.get("method", "POST"), payload.get("path", action), payload.get("body", {})
-    if (method not in ("POST", "PUT", "PATCH", "DELETE") or not isinstance(body, dict)
-            or not isinstance(path, str) or not path.startswith("/") or path.startswith("//")
-            or "\\" in unquote(path) or any(part in (".", "..") for part in unquote(path).split("?")[0].split("/"))):
-        raise BoardError("proposal needs a session-relative HTTP action")
-    proposal = _proposal(kind, label or kind, method, path, body, payload)
-    return call.append(kind="msg", text=proposal["label"], to=[HUMAN], re_seq=re_seq,
-                       data={"turn": call.tid, "propose": proposal})
-
-
-_SEAT_FIELDS = {"label": _STRING, "access": _ID, "model": _STRING, "effort": _STRING,
-                "scope": _choices("all", "addressed"), "mcp_tools": _array(_ID),
-                "receipt": {"type": ["string", "null"]}}
-
-
-@_tool("Add, update, or remove a session seat.",
-       required={"op": _choices("add", "update", "remove"), "seat_id": _ID},
-       optional={"harness": _ID, "preset": _ID, **_SEAT_FIELDS})
-def manage_seat(call, op, seat_id, harness=None, preset=None, **fields):
-    config.path_component(seat_id)
-    if seat_id == HUMAN:
-        raise BoardError("the human identity is reserved", 403)
-    seat = store._select_one(call.db, "SELECT * FROM seats WHERE session_id=? AND id=?", call.sid, seat_id)
-    if op == "add" and seat:
-        raise BoardError("seat already exists", 409)
-    if op != "add" and not seat:
-        raise BoardError("seat not found", 404)
-    if op == "remove":
-        if fields or harness is not None or preset is not None:
-            raise BoardError("remove accepts only op and seat_id")
-        if seat_id == call.auth["lead_seat"] or seat["running_turn"] or store.get_queue(
-                call.root, call.sid, seat_id, conn=call.db):
-            raise BoardError("cannot remove the lead or a seat with pending work", 409)
-        call.db.execute("DELETE FROM seats WHERE session_id=? AND id=?", (call.sid, seat_id))
-        store._defer_projection(call.db, call.root, call.sid)
-        return {"removed": seat_id}
-
-    if preset is not None:
-        template = _preset(call.defaults, preset)
-        if not template:
-            raise BoardError("unknown seat preset")
-        fields = {**{key: template[key] for key in _SEAT_FIELDS if key in template}, **fields, "preset": preset}
-        for key in ("capabilities", "auto_policy", "prefer_harnesses"):
-            if key in template:
-                fields[key] = template[key]
-    old_grants = _grants(seat["mcp_tools"], _preset(call.defaults, seat["preset"])) if seat else []
-    new_grants = fields.get("mcp_tools", old_grants)
-    if set(new_grants) - set(old_grants) - set(call.auth["allowed_tools"]):
-        raise BoardError("cannot grant tools outside this turn's grants", 403)
-    if "receipt" in fields:
-        mode = fields.pop("receipt")
-        if mode not in (None, "json", "prose", "advisory"):
-            raise BoardError("receipt must be json, prose, advisory, or null")
-        fields["receipt_override"] = mode
-    if op == "add":
-        if harness is None:
-            raise BoardError("harness is required when adding a seat")
-        result = store.add_seat(call.root, call.sid, seat_id, harness, conn=call.db, **fields)
-    else:
-        if harness is not None:
-            if seat["running_turn"]:
-                raise BoardError("cannot change harness while the seat has a running turn", 409)
-            fields["harness"] = harness
-        json_fields = {"mcp_tools", "capabilities", "auto_policy"}
-        if "prefer_harnesses" in fields:
-            extra = json.loads(call.db.execute("SELECT extra_json FROM seats WHERE session_id=? AND id=?",
-                                              (call.sid, seat_id)).fetchone()[0] or "{}")
-            extra["prefer_harnesses"] = fields.pop("prefer_harnesses")
-            fields["extra_json"] = store.dumps(extra)
-        columns = {key + "_json" if key in json_fields else key: store.dumps(value) if key in json_fields else value
-                   for key, value in fields.items()}
-        if columns:
-            setters = ", ".join(f"{key}=?" for key in columns)
-            call.db.execute(f"UPDATE seats SET {setters} WHERE session_id=? AND id=?",
-                            (*columns.values(), call.sid, seat_id))
-            store._defer_projection(call.db, call.root, call.sid)
-        result = store._select_one(call.db, "SELECT * FROM seats WHERE session_id=? AND id=?", call.sid, seat_id)
-    # Seat configurations may carry environment variables and local lease handles.
-    return {"seat": {key: result[key] for key in ("id", "harness", "label", "access", "preset", "model", "effort")}}
-
-
-@_tool("Dispatch a turn through session admission, including any human approval gate.", required={"seat_id": _ID},
-       optional={"text": _STRING, "refs": _ARRAY, "re_seq": _SEQ, "model": _STRING, "effort": _STRING,
-                 "fresh": _BOOL, "timeout_sec": _NUMBER, "eta_min": _NUMBER, "allow_prose": _BOOL,
-                 "project_id": _ID, "attempt_id": _ID, "delivery_id": _ID, "separate": _BOOL})
-def dispatch_turn(call, seat_id, **options):
-    parent = store.get_turn(call.root, call.sid, call.tid, conn=call.db)
-    options.setdefault("project_id", parent["project_id"])
-    options.setdefault("attempt_id", parent["attempt_id"])
-    if any(value is not None and not value.strip() for value in (options["project_id"], options["attempt_id"])):
-        raise BoardError("project_id and attempt_id must be nonblank")
-    if options["project_id"] is not None:
-        project = engine.get_project(call.root, options["project_id"], session_id=call.sid, conn=call.db)
-        if project["status"] not in ("active", "paused"):
-            raise BoardError("project is not active", 409)
-    if "re_seq" in options:
-        call.entry(options["re_seq"])
-    delivery_id = options.get("delivery_id")
-    if delivery_id is not None:
-        if call.db.execute("SELECT 1 FROM continuations WHERE session_id=? AND delivery_id=?",
-                           (call.sid, delivery_id)).fetchone():
-            raise BoardError("delivery ID is reserved for a continuation", 409)
-        prior = store._select_one(call.db, "SELECT result_json FROM deliveries WHERE session_id=? AND delivery_id=?",
-                                  call.sid, delivery_id)
-        if prior:
-            result = prior["result"]
-            owner = ((result.get("turn") or {}).get("trigger_from")
-                     or (result.get("queued_item") or {}).get("from_seat"))
-            if owner is None:
-                approval = store._select_one(call.db, "SELECT requester_seat FROM approvals WHERE session_id=? "
-                                             "AND delivery_id=?", call.sid, delivery_id)
-                owner = approval["requester_seat"] if approval else None
-            if owner != call.seat:
-                raise BoardError("delivery ID is already in use", 409)
-    result = store.admit_turn(call.root, call.sid, seat_id, from_seat=call.seat, parent_turn=call.tid,
-                              hop=parent["hop"] + 1, conn=call.db, **options)
-    if result.get("turn") and not result.get("queued") and not result.get("approval_pending"):
-        from . import runner
-
-        call.after_commit.append(partial(runner.spawn_admitted, call.root, call.sid, result))
-    return result
-
-
-@_tool("Request a stop for this seat's in-flight turns.", required={"seat_id": _ID})
-def stop_seat(call, seat_id):
-    from . import runner
-
-    seat = store._select_one(call.db, "SELECT running_turn FROM seats WHERE session_id=? AND id=?", call.sid, seat_id)
-    if seat is None:
-        raise BoardError("seat not found", 404)
-    result = {"stop_requested": []}
-    if tid := seat["running_turn"]:
-        def stop_turn():
-            stopped = runner.stop(call.root, call.sid, seat_id=seat_id, turn_id=tid)
-            result["stop_requested"] = stopped["stopped"]
-        call.after_commit.append(stop_turn)
-    return result
-
-
-@_tool("Validate and pin one structured receipt for this turn attempt.", required={"receipt": _RECEIPT_SCHEMA})
-def submit_receipt(call, receipt):
-    return receipts.pin_receipt(call.root, call.sid, call.tid, receipt, attempt_id=call.auth["attempt_id"], conn=call.db)
 
 
 @_tool("Propose additions and removals to the active pins for review.",
@@ -543,93 +553,6 @@ def submit_critique(call, text, re_seq=None):
         call.entry(re_seq)
     return call.append(kind="note", text=text, to=[call.auth["lead_seat"]], re_seq=re_seq,
                        data={"turn": call.tid, "critique": True, "untrusted": True})
-
-
-def _own_project(call, project_id):
-    linked = call.auth["project_id"]
-    selected = project_id or linked
-    if not selected:
-        raise BoardError("project_id is required for a turn without a project")
-    if linked is not None and selected != linked:
-        raise BoardError("continuations are scoped to this turn's project", 403)
-    project = store._select_one(call.db, "SELECT owner_seat, status FROM projects WHERE session_id=? AND id=?",
-                                call.sid, selected)
-    if project is None:
-        raise BoardError("project not found", 404)
-    if linked is None and project["owner_seat"] != call.seat:
-        raise BoardError("continuations are scoped to this seat's projects", 403)
-    return selected, project
-
-
-@_tool("Register a continuation for a time, turn ending, or external event.",
-       required={"kind": _choices("time", "after_turn", "turn_end", "turn_finished", "external_event"),
-                 "condition": _OBJECT, "prompt_text": _ID},
-       optional={"project_id": _ID, "continuation_id": _ID, "delivery_id": _ID, "retry_of": _ID})
-def register_continuation(call, kind, condition, prompt_text, project_id=None, continuation_id=None,
-                          delivery_id=None, retry_of=None):
-    project_id, _ = _own_project(call, project_id)
-    kind = {"turn_end": "after_turn", "turn_finished": "after_turn"}.get(kind, kind)
-    if retry_of is not None:
-        if condition.get("retry_of") not in (None, retry_of):
-            raise BoardError("retry_of conflicts with the continuation condition")
-        condition = {**condition, "retry_of": retry_of}
-    condition = engine._condition(kind, condition)
-    payload = {"project_id": project_id, "session_id": call.sid, "seat_id": call.seat,
-               "attempt_id": call.auth["attempt_id"], "kind": kind, "prompt_text": prompt_text}
-    prior = store._select_one(call.db, """
-        SELECT * FROM continuations WHERE id=? OR (session_id=? AND delivery_id=?)
-        ORDER BY id LIMIT 1
-        """, continuation_id, call.sid, delivery_id)
-    if prior:
-        prior_condition = {key: value for key, value in prior["condition"].items()
-                           if key not in ("received_event", "blocked_reason")}
-        prior["kind"] = {"turn_end": "after_turn", "turn_finished": "after_turn"}.get(prior["kind"], prior["kind"])
-        if (any(prior[k] != value for k, value in payload.items())
-                or prior_condition != condition
-                or continuation_id is not None and prior["id"] != continuation_id
-                or delivery_id is not None and prior["delivery_id"] != delivery_id):
-            raise BoardError("continuation or delivery ID is already in use", 409)
-        return {"continuation": prior, "dedup": True}
-    continuation_id = continuation_id or f"c-{uuid4().hex}"
-    default_delivery = f"continuation:{continuation_id}"
-    delivery_id = delivery_id or default_delivery
-    if call.db.execute("SELECT 1 FROM continuations WHERE session_id=? AND delivery_id IN (?,?) "
-                       "UNION ALL SELECT 1 FROM deliveries WHERE session_id=? AND delivery_id IN (?,?)",
-                       (call.sid, delivery_id, default_delivery, call.sid, delivery_id, default_delivery)).fetchone():
-        raise BoardError("continuation delivery ID is already in use", 409)
-    row = engine.register_continuation(call.root, project_id, call.seat, kind, condition, prompt_text,
-                                       continuation_id=continuation_id, attempt_id=call.auth["attempt_id"],
-                                       session_id=call.sid, actor=call.seat, conn=call.db)
-    if delivery_id != default_delivery:
-        call.db.execute("UPDATE continuations SET delivery_id=? WHERE id=?", (delivery_id, continuation_id))
-        row["delivery_id"] = delivery_id
-    return {"continuation": row, "dedup": False}
-
-
-@_tool("List this seat's continuations for its project.", read_only=True, optional={"project_id": _ID})
-def list_continuations(call, project_id=None):
-    project_id, _ = _own_project(call, project_id)
-    rows = store._select_all(call.db, "SELECT * FROM continuations WHERE session_id=? AND project_id=? AND seat_id=? "
-                            "ORDER BY created_at, id", call.sid, project_id, call.seat)
-    return {"continuations": rows}
-
-
-@_tool("Cancel a pending continuation registered by this seat.", required={"continuation_id": _ID},
-       optional={"project_id": _ID})
-def cancel_continuation(call, continuation_id, project_id=None):
-    project_id, _ = _own_project(call, project_id)
-    row = store._select_one(call.db, "SELECT * FROM continuations WHERE session_id=? AND project_id=? "
-                            "AND seat_id=? AND id=?", call.sid, project_id, call.seat, continuation_id)
-    if row is None:
-        raise BoardError("continuation not found", 404)
-    if row["status"] == "cancelled":
-        return {"continuation": row, "dedup": True}
-    delivered = call.db.execute("SELECT 1 FROM deliveries WHERE session_id=? AND delivery_id=?",
-                                (call.sid, row["delivery_id"])).fetchone()
-    if row["status"] != "pending" or delivered:
-        raise BoardError("continuation has already been claimed or delivered", 409)
-    call.db.execute("UPDATE continuations SET status='cancelled' WHERE id=?", (continuation_id,))
-    return {"continuation": {**row, "status": "cancelled"}, "dedup": False}
 
 
 _EVENT_FIELDS = {"producer_seq": _OFFSET, "action_id": _ID, "source": _ID, "target_summary": _STRING,
@@ -681,46 +604,6 @@ def report_subtask_event(call, task_id, event_id, parent_turn_id=None, attempt_i
     return {**result, "ok": False} if result.get("conflict") else result
 
 
-def decide_approval(hub_dir, session_id, approval_id, decision, decided_by):
-    """Resolve a pending dispatch as the authenticated human, atomically with admission."""
-    if decided_by != HUMAN:
-        raise BoardError("only the human can decide dispatch approvals", 403)
-    if decision in ("approve", "approved"):
-        status = "approved"
-    elif decision in ("reject", "rejected"):
-        status = "rejected"
-    else:
-        raise BoardError("decision must be approve or reject")
-    with store.write_transaction(hub_dir) as db:
-        approval = store._select_one(db, "SELECT * FROM approvals WHERE session_id=? AND id=?",
-                                     session_id, approval_id)
-        if approval is None or approval["action"] != "dispatch":
-            raise BoardError("dispatch approval not found", 404)
-        delivery_id = approval["delivery_id"]
-        if approval["status"] == status:
-            delivery = store._select_one(db, "SELECT result_json FROM deliveries WHERE session_id=? AND delivery_id=?",
-                                         session_id, delivery_id)
-            return {**(delivery or {}).get("result", {}), "approval": approval, "dedup": True}
-        if approval["status"] != "pending":
-            raise BoardError("approval has already been decided", 409)
-        removed = db.execute("DELETE FROM deliveries WHERE session_id=? AND delivery_id=? AND status='approval_pending'",
-                             (session_id, delivery_id)).rowcount
-        if not removed:
-            raise BoardError("approval has no pending delivery", 409)
-        payload = approval["payload"]
-        if status == "approved":
-            result = store.admit_turn(hub_dir, session_id, conn=db, allow_approval_bypass=True, **payload)
-        else:
-            result = {"ok": True, "approval_pending": False, "rejected": True}
-            store._record_delivery(db, session_id, delivery_id, approval["project_id"], payload["attempt_id"],
-                                   status, result)
-        db.execute("UPDATE approvals SET status=?, decided_by=?, decided_at=? WHERE session_id=? AND id=?",
-                   (status, decided_by, now_iso(), session_id, approval_id))
-        approval = store._select_one(db, "SELECT * FROM approvals WHERE session_id=? AND id=?",
-                                     session_id, approval_id)
-        return {**result, "approval": approval}
-
-
 def _rpc_error(request_id, code, message, **data):
     error = {"code": code, "message": message}
     if data:
@@ -739,26 +622,25 @@ def _rpc_method(root, token, method, params):
             raise BoardError("tools/call requires a tool name")
         tool = _TOOLS.get(name)
         transaction = store.write_transaction if tool and not tool.read_only else store._read_snapshot
-        defaults = config.load_defaults(root) if name in ("post_entry", "mark_entry", "manage_seat") else {}
         try:
             with transaction(root) as db:
                 auth = verify_turn_token(root, token, tool=name, conn=db)
                 if tool is None:
-                    raise _TokenError("tool is outside this turn's grants", 403)
+                    raise BoardError("tool is outside this turn's grants", 403)
                 arguments = params.get("arguments", {})
-                schema = tool.schema
-                if name == "submit_receipt":
-                    schema = {**schema, "properties": {"receipt": receipts.submission_schema(
-                        receipts.load_schema(root)[1])}}
-                _validate(arguments, schema, "$")
-                deferred = []
-                body = tool.handler(_Call(root, db, auth, defaults, deferred), **arguments)
-            for effect in deferred:
-                effect()
+                _validate(arguments, tool.schema, "$")
+                body = tool.handler(_Call(root, db, auth), **arguments)
         except _TokenError:
             raise
         except BoardError as exc:
             return _tool_result({"message": str(exc), "status": exc.status, **exc.extra}, error=True)
+        if not tool.read_only:
+            from . import work
+
+            sid = auth["session_id"]
+            work.admit_and_launch(root, sid)
+            if name == "close":
+                work.spawn_close(root, sid, arguments["name"])
         return _tool_result(body, error=body.get("ok") is False)
 
     auth = verify_turn_token(root, token)
@@ -770,12 +652,7 @@ def _rpc_method(root, token, method, params):
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "ameharness", "version": "2"}}
     if method == "tools/list":
-        tools = [_TOOLS[name].descriptor(name) for name in auth["allowed_tools"] if name in _TOOLS]
-        for tool in tools:
-            if tool["name"] == "submit_receipt":
-                tool["inputSchema"] = {**tool["inputSchema"], "properties": {"receipt": receipts.submission_schema(
-                    receipts.load_schema(root)[1])}}
-        return {"tools": tools}
+        return {"tools": [_TOOLS[name].descriptor(name) for name in auth["allowed_tools"] if name in _TOOLS]}
     if method in ("ping", "notifications/initialized", "notifications/cancelled"):
         return {}
     raise BoardError("method not found", 404)
@@ -837,23 +714,3 @@ def handle_http_rpc(hub_dir, turn_token, body):
         responses = [_request(root, turn_token, item) for item in body]
         return [response for response in responses if response is not None] or None
     return _request(root, turn_token, body)
-
-
-def serve_stdio(hub_dir=None, turn_token=None, *, stdin=None, stdout=None):
-    """Read and write one UTF-8 JSON-RPC message per line until EOF."""
-    root = config.hub(hub_dir)
-    token = turn_token if turn_token is not None else (os.environ.get("HARNESS_MCP_TOKEN") or
-                                                       os.environ.get("HARNESS_MCP_TURN_TOKEN"))
-    reader = stdin if stdin is not None else sys.stdin.buffer
-    writer = stdout if stdout is not None else sys.stdout
-    for line in reader:
-        response = handle_http_rpc(root, token, line)
-        if response is not None:
-            writer.write(json.dumps(response, ensure_ascii=True, separators=(",", ":"), allow_nan=False) + "\n")
-            writer.flush()
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Serve Harness Board MCP over stdio")
-    parser.add_argument("--hub-dir")
-    serve_stdio(parser.parse_args().hub_dir)

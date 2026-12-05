@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
-from ameharness import adapters, browser, config, engine, facade as B, files, inbox, mcp_bridge, providers, runner, store
+from ameharness import adapters, browser, config, engine, facade as B, files, inbox, mcp_bridge, providers, store, work
 
 LOOPBACK = {'127.0.0.1', 'localhost', '::1', '[::1]'}
 WRITE_METHODS = {'POST', 'PUT', 'PATCH', 'DELETE'}
@@ -99,7 +99,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, code, body: bytes, ctype, extra=None):
         self.send_response(code)
-        self.send_header('Content-Type', ctype)
+        if ctype is not None:
+            self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         if self.close_connection:
@@ -302,10 +303,26 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'ok': True, **res})
         if path == '/api/quota' and method == 'GET':
             return self._json({'ok': True, 'quotas': B.quotas(q.get('refresh') == '1')})
-        mcp = re.fullmatch(r'/api/mcp/([A-Za-z0-9_-]+)', path)
-        if mcp and method == 'POST':
-            response = mcp_bridge.handle_http_rpc(B.hub(), mcp[1], self._raw())
-            return self._json(response) if response is not None else self._send(204, b'', 'application/json')
+        mcp = re.fullmatch(r'/api/mcp(?:/([A-Za-z0-9_-]+))?', path)
+        if mcp:
+            if method == 'DELETE':
+                return self._send(200, b'', None)
+            if method != 'POST':
+                return self._send(405, b'', None, {'Allow': 'POST, DELETE'})
+            scheme, _, bearer = self.headers.get('Authorization', '').partition(' ')
+            token = mcp[1] or (bearer if scheme.lower() == 'bearer' else None)
+            root = B.hub()
+            try:
+                binding = mcp_bridge.verify_turn_token(root, token)
+            except B.BoardError as ex:
+                if ex.status != 401:
+                    raise
+                return self._send(401, b'{"error":"token"}', 'application/json')
+            response = mcp_bridge.handle_http_rpc(root, token, self._raw())
+            if response is None:
+                return self._send(202, b'', None)
+            return self._send(200, json.dumps(response, ensure_ascii=False).encode('utf-8'), 'application/json',
+                              {'Mcp-Session-Id': binding['turn_id']})
         if path.startswith('/api/browser/'):
             return self._browser(method, path.removeprefix('/api/browser/'), q)
         if path == '/api/kit' and method == 'GET':
@@ -392,12 +409,11 @@ class Handler(BaseHTTPRequestHandler):
         if rest in ('', '/') and method == 'DELETE':
             return J({'ok': True, **B.delete_session(sid, q.get('confirm'))})
         rest = rest if rest not in ('', '/') else '/state'
-        if ((rest in ('/run', '/fork', '/release') and method == 'POST') or
+        if ((rest in ('/run', '/fork') and method == 'POST') or
                 (rest == '/queue' and method == 'DELETE')):
             seat = config.path_component(q.get('seat') or self._body().get('seat'))
             rest = f'/seats/{seat}{rest}'
-        if rest == '/events/external' or rest.split('/')[1] in (
-                'projects', 'continuations', 'health-hooks', 'heartbeat', 'meta', 'approvals', 'subtasks'):
+        if rest.split('/')[1] in ('orders', 'health-hooks', 'heartbeat', 'meta', 'subtasks'):
             return self._v2_session(method, sid, rest, q)
         if rest == '/wakes':
             if method == 'GET':
@@ -445,8 +461,8 @@ class Handler(BaseHTTPRequestHandler):
             if rest == '/entries':
                 return J({'ok': True, 'entry': B.post_entry(sid, b)})
             if rest == '/say':
-                return J({'ok': True, **B.say(sid, {**b, 'detach': True})})
-            return J({'ok': True, **B.mark(sid, {**b, 'detach': True})})
+                return J({'ok': True, **B.say(sid, b)})
+            return J({'ok': True, **B.mark(sid, b)})
         if rest == '/seats':
             if method == 'GET':
                 return J({'ok': True, 'seats': B.get_state(sid)['seats']})
@@ -455,7 +471,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(body, dict):
                     raise B.BoardError('seat body must be a JSON object')
                 return J({'ok': True, 'seat': B.add_seat(sid, body)})
-        m = re.match(r'^/seats/([^/]+)(?:/(run|stop|release|preview|fork|queue|worktree(?:/merge)?))?$', rest)
+        m = re.match(r'^/seats/([^/]+)(?:/(run|stop|carry-on|preview|fork|queue))?$', rest)
         if m:
             seat, act = m.group(1), m.group(2)
             if act == 'queue' and method == 'DELETE':
@@ -463,35 +479,23 @@ class Handler(BaseHTTPRequestHandler):
             if act is None and method == 'PATCH':
                 return J({'ok': True, 'seat': B.patch_seat(sid, seat, self._body())})
             if act is None and method == 'DELETE':
-                force = q.get('force') in ('1', 'true')
-                return J({'ok': True, **B.delete_seat(sid, seat, force=force)})
+                return J({'ok': True, **B.delete_seat(sid, seat)})
             if act is None and method == 'GET':
                 return J({'ok': True, 'seat': B.get_seat(sid, seat)})
-            if act == 'worktree' and method == 'GET':
-                return J({'ok': True, **B.worktree_status(sid, seat)})
             if act == 'preview' and method == 'GET':
                 return J({'ok': True, **B.preview(sid, seat, q.get('text'), q.get('fresh') in ('1', 'true'))})
             if method == 'POST':
                 b = self._body()
-                if act == 'worktree/merge':
-                    return J({'ok': True, **B.worktree_merge(sid, seat)})
                 if act == 'run':
-                    trigger = b.get('trigger')
-                    t = B.start_turn(sid, seat, text=b.get('text'), model=b.get('model'), effort=b.get('effort'),
-                                     fresh=bool(b.get('fresh')), refs=b.get('refs'), detach=True,
-                                     timeout=b.get('timeout_sec'), re_=b.get('re'), trigger=trigger,
-                                     allow_prose=bool(b.get('allow_prose')), project_id=b.get('project_id', b.get('project')),
-                                     attempt_id=b.get('attempt_id'), separate=bool(b.get('separate')),
-                                     delivery_id=b.get('delivery_id'))
-                    if t.get('queued') or t.get('approval_pending'):
-                        return J({'ok': True, **t, 'turn': None})
-                    return J({'ok': True, 'turn': t})
+                    return J({'ok': True, **B.start_turn(sid, seat, text=b.get('text'), refs=b.get('refs'),
+                                                        fresh=bool(b.get('fresh')), re_=b.get('re'),
+                                                        trigger=b.get('trigger'), delivery_id=b.get('delivery_id'))})
                 if act == 'fork':
                     return J({'ok': True, 'seat': B.fork_seat(sid, seat, b)})
                 if act == 'stop':
                     return J({'ok': True, **B.stop(sid, seat, b.get('turn'))})
-                if act == 'release':
-                    return J({'ok': True, 'seat': B.release(sid, seat, b.get('reason') or 'manual')})
+                if act == 'carry-on':
+                    return J({'ok': True, 'seat': B.carry_on(sid, seat)})
         if rest == '/steps':
             if method == 'GET':
                 after = int(q.get('after') if q.get('after') not in (None, '') else -1)
@@ -525,33 +529,13 @@ class Handler(BaseHTTPRequestHandler):
 
         parts = rest.strip('/').split('/')
         resource = parts[0]
-        if resource == 'projects':
-            if len(parts) == 1:
-                if method == 'GET':
-                    return send(projects=B.list_projects(sid))
-                if method == 'POST':
-                    return send(project=B.project_action(sid, 'create', body=self._body()))
+        if resource == 'orders':
+            if len(parts) == 1 and method == 'GET':
+                return send(orders=B.list_orders(sid))
             if len(parts) == 2 and method == 'GET':
-                return send(project=B.project_action(sid, 'show', parts[1]))
-            if parts[2:] == ['gate', 'run'] and method == 'POST':
-                return send(evidence=B.project_action(sid, 'gate-run', parts[1], self._body()))
-            if len(parts) == 3:
-                _, pid, action = parts
-                if action == 'continuations' and method == 'GET':
-                    return send(continuations=B.project_action(sid, action, pid, select('status')))
-                if action == 'continuations' and method == 'POST':
-                    return send(continuation=engine.register_continuation(
-                        B.hub(), pid, session_id=sid, **self._body()))
-                if action == 'close' and method == 'POST':
-                    return send(**B.project_action(sid, action, pid, self._body()))
-                if method == 'POST' and action in ('pause', 'resume', 'checkpoint', 'gate'):
-                    result = B.project_action(sid, action, pid, self._body())
-                    return send(**{'evidence' if action == 'gate' else 'project': result})
-        elif resource == 'continuations' and len(parts) == 3 and parts[2] == 'cancel' and method == 'POST':
-            return send(continuation=B.project_action(sid, 'cancel-continuation', body={'continuation_id': parts[1]}))
-        elif parts == ['events', 'external'] and method == 'POST':
-            body = self._body()
-            return send(**B.project_action(sid, 'event', body.pop('project_id', None), body))
+                return send(order=B.get_order(sid, parts[1]))
+            if len(parts) == 3 and method == 'POST':
+                return send(order=B.order_action(sid, parts[1], parts[2].replace('-', '_'), self._body()))
         elif parts == ['health-hooks'] and method in ('GET', 'POST'):
             return send(**B.health_hooks(sid, self._body() if method == 'POST' else None))
         elif resource == 'heartbeat':
@@ -561,11 +545,6 @@ class Handler(BaseHTTPRequestHandler):
                 return send(**B.heartbeat_once(sid))
         elif resource == 'meta' and len(parts) == 2 and method == 'POST':
             return send(**B.run_meta(sid, parts[1]))
-        elif resource == 'approvals':
-            if len(parts) == 1 and method == 'GET':
-                return send(approvals=B.list_approvals(sid, q.get('status')))
-            if len(parts) == 3 and parts[2] == 'decide' and method == 'POST':
-                return send(**B.decide_approval(sid, parts[1], self._body().get('decision')))
         elif resource == 'subtasks':
             if len(parts) == 1 and method == 'GET':
                 return send(**B.subtask_action(sid, 'list', select('task_id', 'parent_turn_id', 'project_id')))
@@ -689,14 +668,13 @@ class Handler(BaseHTTPRequestHandler):
 
         def revisions(db, session):
             view = B._session_view(session)
-            fields = ('id', 'title', 'lead_seat', 'auto', 'relay', 'archived', 'status', 'archived_at')
-            approvals = store._select_all(db, 'SELECT * FROM approvals WHERE session_id=? ORDER BY created_at,id', sid)
+            fields = ('id', 'title', 'lead_seat', 'auto', 'archived', 'status', 'archived_at')
             subtasks = store._select_all(db, 'SELECT * FROM subtasks WHERE session_id=? ORDER BY task_id,attempt', sid)
-            projects = store._select_all(db, 'SELECT * FROM projects WHERE session_id=? ORDER BY created_at,id', sid)
+            orders = store._select_all(db, 'SELECT * FROM orders WHERE session_id=? ORDER BY created_at,name', sid)
             browsers = store._select_all(db, 'SELECT * FROM browser_bindings WHERE session_id=? ORDER BY id', sid)
-            return ({key: view.get(key) for key in fields}, {row['id']: row for row in approvals},
+            return ({key: view.get(key) for key in fields},
                     {(row['task_id'], row['attempt']): row for row in subtasks},
-                    {row['id']: row for row in projects}, {row['id']: row for row in browsers})
+                    {row['name']: row for row in orders}, {row['id']: row for row in browsers})
 
         with store._read_snapshot(root) as db:
             head = db.execute('SELECT COALESCE(MAX(seq),0) FROM entries WHERE session_id=?', (sid,)).fetchone()[0]
@@ -704,7 +682,7 @@ class Handler(BaseHTTPRequestHandler):
             step = db.execute('SELECT COALESCE(MAX(n),-1) FROM steps WHERE session_id=?', (sid,)).fetchone()[0]
             subtask_seq = db.execute('SELECT COALESCE(MAX(hub_seq),0) FROM subtask_events WHERE session_id=?',
                                      (sid,)).fetchone()[0]
-            session_sig, approvals_sig, subtasks_sig, projects_sig, browsers_sig = revisions(db, B._session(db, sid))
+            session_sig, subtasks_sig, orders_sig, browsers_sig = revisions(db, B._session(db, sid))
         session_rev = 0
         seq = int(after) if after not in (None, '') else head
         lens_every = float(config.dflt('server', 'lens_scan_sec', 10, hub_dir=root) or 10)
@@ -740,7 +718,7 @@ class Handler(BaseHTTPRequestHandler):
                     entries = store.get_log(root, sid, seq, conn=db)
                     events = store._select_all(db, 'SELECT * FROM turn_live_events WHERE session_id=? AND id>? '
                                               'ORDER BY id', sid, live)
-                    updated, approvals, subtasks, projects, browsers = revisions(db, session)
+                    updated, subtasks, orders, browsers = revisions(db, session)
                     subtask_events = store._select_all(db, 'SELECT * FROM subtask_events WHERE session_id=? '
                                                        'AND hub_seq>? ORDER BY hub_seq', sid, subtask_seq)
                 for entry in entries:
@@ -754,12 +732,9 @@ class Handler(BaseHTTPRequestHandler):
                     session_sig = updated
                     session_rev += 1
                     emit('session', {'rev': session_rev, 'session': updated}, seq)
-                for key, row in approvals.items():
-                    if approvals_sig.get(key) != row:
-                        emit('approval', row, seq)
-                for key, row in projects.items():
-                    if projects_sig.get(key) != row:
-                        emit('project', row, seq)
+                for key, row in orders.items():
+                    if orders_sig.get(key) != row:
+                        emit('order', row, seq)
                 for key, row in browsers.items():
                     if browsers_sig.get(key) != row:
                         emit('browser', row, seq)
@@ -774,7 +749,7 @@ class Handler(BaseHTTPRequestHandler):
                 for key, row in subtasks.items():
                     if key not in changed_tasks and subtasks_sig.get(key) != row:
                         emit('subtask', row, seq)
-                approvals_sig, subtasks_sig, projects_sig, browsers_sig = approvals, subtasks, projects, browsers
+                subtasks_sig, orders_sig, browsers_sig = subtasks, orders, browsers
                 for item in files.load_steps(sid, step):
                     step = item['n']
                     emit('step', item, seq)
@@ -809,6 +784,14 @@ class Server(ThreadingHTTPServer):
     def shutdown(self):
         self.stopping = True
         super().shutdown()
+        self.stop_browsers()
+
+    def stop_browsers(self):
+        """The browsers this server's managers started go with the server."""
+        with self.browser_lock:
+            managers = list(self.browsers.values())
+        for manager in managers:
+            manager.stop_own()
 
     def browser_manager(self):
         root = B.hub()
@@ -861,10 +844,7 @@ def _background(srv):
                 if session['status'] != 'active':
                     continue
                 if sweep:
-                    run(f'recover {sid}', B.recover, sid)
-                    fired = run(f'continuations {sid}', engine.fire_due_continuations, root, sid)
-                    for admission in fired or []:
-                        run(f'launch continuation {sid}', runner.spawn_admitted, root, sid, admission)
+                    run(f'sweep {sid}', work.sweep, root, sid)
                     run(f'wake {sid}', B.fire_due_wakes, sid)
                 if inbox.inbox_has_work(config.session_dir(root, sid)):
                     run(f'inbox {sid}', inbox.ingest_inbox, root, sid)
@@ -907,6 +887,7 @@ def serve(port=47800):
     finally:
         srv.stopping = True
         srv.server_close()
+        srv.stop_browsers()
         path = B.hub() / 'server.json'
         if (B.read_json(path, {}) or {}).get('pid') == os.getpid():
             with contextlib.suppress(OSError):

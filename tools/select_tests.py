@@ -17,7 +17,7 @@ import tokenize
 
 SUITES = {
     **dict.fromkeys(('ameharness/adapters.py', 'ameharness/config.py', 'kit/defaults.json', 'defaults.json'), 'foundation'),
-    **dict.fromkeys(('ameharness/runner.py', 'ameharness/prompt.py', 'ameharness/receipt.py', 'ameharness/markers.py'), 'runner'),
+    **dict.fromkeys(('ameharness/runner.py', 'ameharness/prompt.py'), 'runner'),
     'ameharness/mcp_bridge.py': 'mcp',
     'ameharness/engine.py': 'engine',
     'ameharness/browser.py': 'browser_dot',

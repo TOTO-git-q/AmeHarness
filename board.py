@@ -9,15 +9,14 @@ import os
 from pathlib import Path
 import sys
 import time
-import uuid
 
-from ameharness import browser, facade, mcp_bridge, runner
-from ameharness.contracts import BoardError, INFLIGHT, entry_seq
+from ameharness import browser, facade, runner
+from ameharness.contracts import BoardError, entry_seq
 from ameharness.facade import (
-    ROOT, add_seat, archive_session, cancel_wake, clear_queue, create_session, delete_seat, delete_session,
+    ROOT, add_seat, archive_session, cancel_wake, carry_on, clear_queue, create_session, delete_seat, delete_session,
     fork_seat, get_log, get_seat, get_state, get_turn, hub, hub_info, inline_baseline, list_sessions,
-    load_session, mark, patch_seat, post_entry, preview, recover, release, schedule_wake, session_ref,
-    set_hub_dir, start_turn, stop, stop_all, topology, turn_delivery_status, unarchive_session, wait_for_delivery,
+    load_session, mark, patch_seat, post_entry, preview, recover, schedule_wake, session_ref,
+    set_hub_dir, start_turn, stop, stop_all, topology, unarchive_session, wait_for_delivery,
 )
 from ameharness.files import fs_locate, load_steps, manual_step, resolve, restore, targets, upload
 
@@ -35,16 +34,12 @@ def _json_arg(s, cwd=None):
     return json.loads(s)
 
 
-SEAT_CLI_FIELDS = ('harness', 'model', 'effort', 'cwd', 'access', 'scope', 'label', 'preset', 'worktree', 'receipt')
+SEAT_CLI_FIELDS = ('harness', 'model', 'effort', 'cwd', 'access', 'scope', 'label', 'preset')
 
 
 def _add_seat_fields(parser):
     for key in SEAT_CLI_FIELDS:
-        if key == 'worktree':
-            parser.add_argument('--worktree', action=argparse.BooleanOptionalAction, default=None,
-                                help='use an isolated Git worktree for the seat')
-        else:
-            parser.add_argument('--' + key)
+        parser.add_argument('--' + key)
 
 
 def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
@@ -82,9 +77,8 @@ def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
     _add_seat_fields(p)
     p.add_argument('--json', help='JSON patch object or @file')
     actions = p.add_mutually_exclusive_group()
-    actions.add_argument('--delete', action='store_true', help='remove the seat and its Git worktree')
+    actions.add_argument('--delete', action='store_true')
     actions.add_argument('--clear-queue', action='store_true')
-    p.add_argument('--force', action='store_true', help='allow deletion of an unmerged worktree')
     p.add_argument('--seat', dest='src', help='legacy spelling of `fork --seat <src> --id <new>`')
     p.add_argument('--id', dest='new_id')
     p = sub.add_parser('fork', parents=[common], help='new seat continuing <src>\'s native conversation')
@@ -97,16 +91,16 @@ def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
     p.add_argument('--text', default=argparse.SUPPRESS)
     p.add_argument('--re', type=entry_seq)
     p.add_argument('--refs', help='JSON list or @file')
-    p.add_argument('--model')
-    p.add_argument('--effort')
     p.add_argument('--fresh', action='store_true')
-    p.add_argument('--timeout', type=float)
     wait_mode = p.add_mutually_exclusive_group()
     wait_mode.add_argument('--detach', action='store_true')
     wait_mode.add_argument('--wait', action='store_true')
     p.add_argument('--full', action='store_true')
-    p.add_argument('--allow-prose', action='store_true',
-                   help='a receipt seat (8.20) may answer this turn in free text, marked untrusted')
+    p = sub.add_parser('say', parents=[common])
+    p.add_argument('--to', nargs='+')
+    p.add_argument('--text', default=argparse.SUPPRESS)
+    p.add_argument('--re', type=entry_seq)
+    p.add_argument('--refs', help='JSON list or @file')
     p = sub.add_parser('wake', parents=[common], help='an alarm: the seat (default: you, or the lead) carries on later')
     p.add_argument('--seat')
     timing = p.add_mutually_exclusive_group()
@@ -116,20 +110,15 @@ def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
     p.add_argument('--when', help='a command that tells by exit code 0 that what the seat waits for has happened: '
                                   'the alarm goes off then, and at its time at the latest')
     p.add_argument('--text', default=argparse.SUPPRESS, help='what to pick up when it fires')
-    for command in ('run', 'wake'):
-        sub.choices[command].add_argument('--project', '--project-id', dest='project_id')
-        sub.choices[command].add_argument('--attempt-id')
+    timing.add_argument('--on-job', type=int)
+    timing.add_argument('--on-order', nargs=2, metavar=('NAME', 'STATE'))
     p = sub.add_parser('hub')
     p.add_argument('--set', dest='hub_dir')
     p.add_argument('--migrate', action='store_true')
     p = sub.add_parser('stop', parents=[common])
     p.add_argument('--seat')
     p.add_argument('--turn')
-    p = sub.add_parser('release', parents=[common])
-    p.add_argument('--seat', required=True)
-    p.add_argument('--reason', default='manual')
-    p = sub.add_parser('merge', parents=[common],
-                       help="bring what a worktree seat did into the main workspace, as uncommitted changes")
+    p = sub.add_parser('carry-on', parents=[common])
     p.add_argument('--seat', required=True)
     p = sub.add_parser('step', parents=[common])
     p.add_argument('--label', default='')
@@ -160,7 +149,7 @@ def build_parser(parser_class=argparse.ArgumentParser, session_type=None):
     p = sub.add_parser('_inline')
     p.add_argument('sid')
     p.add_argument('n', type=int)
-    for cmd in ('post', 'mark', 'run', 'wake'):
+    for cmd in ('post', 'mark', 'run', 'say', 'wake'):
         sub.choices[cmd].add_argument('--text-file', help='read the complete UTF-8 message from this file')
     _add_v2_commands(sub, common)
     return ap
@@ -203,9 +192,6 @@ def _execute_cli(a, emit=out, sid=None, cwd=None):
         if a.cmd == 'hub':
             emit({'ok': True, **(set_hub_dir(a.hub_dir, a.migrate) if a.hub_dir else hub_info())})
             return 0
-        if a.cmd == '_mcp':
-            mcp_bridge.serve_stdio(hub(), a.token or os.environ.get('HARNESS_MCP_TOKEN'))
-            return 0
         if a.cmd == 'quota':
             emit({'ok': True, 'quotas': facade.quotas(a.refresh)})
             return 0
@@ -233,7 +219,8 @@ def _execute_cli(a, emit=out, sid=None, cwd=None):
     elif a.cmd == 'mark':
         emit({'ok': True, **mark(sid, {'re': a.re, 'op': a.op, 'text': getattr(a, 'text', ''), 'run': a.run})})
     elif a.cmd == 'wake':
-        options = {'seat': a.seat, 'project_id': a.project_id, 'attempt_id': a.attempt_id, 'when': a.when}
+        on_order = dict(zip(('name', 'state'), a.on_order)) if a.on_order else None
+        options = {'seat': a.seat, 'when': a.when, 'on_job': a.on_job, 'on_order': on_order}
         if a.cancel is not None:
             if hasattr(a, 'text') or any(options.values()):
                 raise BoardError('--cancel cannot be combined with wake scheduling options')
@@ -247,8 +234,6 @@ def _execute_cli(a, emit=out, sid=None, cwd=None):
         body['id'] = a.new_id
         emit({'ok': True, 'seat': fork_seat(sid, a.src, body)})
     elif a.cmd == 'seat':
-        if a.force and not a.delete:
-            raise BoardError('--force requires --delete')
         if (a.delete or a.clear_queue) and not a.id:
             raise BoardError('a seat id is required')
         if not a.id:
@@ -256,48 +241,34 @@ def _execute_cli(a, emit=out, sid=None, cwd=None):
         elif a.clear_queue:
             emit({'ok': True, **clear_queue(sid, a.id)})
         elif a.delete:
-            emit({'ok': True, **delete_seat(sid, a.id, force=a.force)})
+            emit({'ok': True, **delete_seat(sid, a.id)})
         else:
             patch = _cli_seat_patch(a, cwd)
             exists = any(seat['id'] == a.id for seat in get_state(sid)['seats'])
             seat = patch_seat(sid, a.id, patch) if exists else add_seat(sid, {'id': a.id, **patch})
             emit({'ok': True, 'seat': seat})
+    elif a.cmd == 'say':
+        emit({'ok': True, **facade.say(sid, {'to': a.to, 'text': getattr(a, 'text', None),
+                                             're': a.re, 'refs': _json_arg(a.refs, cwd)})})
     elif a.cmd == 'run':
-        detach = bool(not a.wait and (a.detach or os.environ.get('HARNESS_BOARD_TURN')))
-        delivery_id = f'cli:{uuid.uuid4().hex}' if a.wait else None
-        t = start_turn(sid, a.seat, text=getattr(a, 'text', None), model=a.model, effort=a.effort, fresh=a.fresh,
-                       detach=detach, timeout=a.timeout, refs=_json_arg(a.refs, cwd), re_=a.re,
-                       allow_prose=bool(getattr(a, 'allow_prose', False)),
-                       delivery_id=delivery_id, project_id=a.project_id, attempt_id=a.attempt_id)
-        if t.get('approval_pending'):
-            result = {**t, 'ok': False, **facade.delivery_verdict({'status': 'approval_pending'})} if a.wait else t
+        result = start_turn(sid, a.seat, text=getattr(a, 'text', None), refs=_json_arg(a.refs, cwd),
+                            re_=a.re, fresh=a.fresh)
+        if a.wait:
+            turn = wait_for_delivery(sid, a.seat, result['seq'])
+            rows = get_log(sid, turn['reply_seq'] - 1, 1) if turn['reply_seq'] else []
+            ok = turn['status'] == 'done'
+            emit({'ok': ok, 'seq': result['seq'], 'turn': turn, 'reply': rows[0]['text'] if rows else None})
+            return 0 if ok else 1
+        if a.full:
+            emit({'ok': True, **result})
         else:
-            if a.wait and (t.get('queued') or t.get('status') in INFLIGHT):
-                t = wait_for_delivery(sid, a.seat, {**t, 'delivery_id': delivery_id})
-            verdict = facade.delivery_verdict(t) if a.wait else {}
-            if t.get('queued'):
-                result = {**t, 'ok': not a.wait, 'turn': None, **verdict}
-            else:
-                outcome = turn_delivery_status(t)
-                ok = outcome == 'done' and verdict['process_exit_code'] == 0 if a.wait else outcome in (*INFLIGHT, 'done')
-                result = {'ok': ok, 'turn': t, **({'delivery_status': outcome, **verdict} if a.wait else {})}
-        if not a.wait and not a.full:
-            queued = bool(result.get('queued'))
-            pending = result.get('approval_pending')
-            row = result.get('turn') or result.get('queued_item') or result.get('approval') or {}
-            status = 'approval_pending' if pending else 'queued' if queued else row['status']
-            emit({'ok': result.get('ok', True), 'turn': (result.get('turn') or {}).get('id'), 'queued': queued, 'seat': a.seat,
-                  'status': status, 'project': row.get('project_id'), **({'approval_pending': True} if pending else {})})
-        else:
-            emit(result)
-        # a dispatch held for approval went out as far as it can: it is not a failure of the command
-        return 0 if result.get('ok', True) else 1
+            turn = result['turn'] or {}
+            emit({'ok': True, 'turn': turn.get('id'), 'seq': result['seq'], 'queued': result['queued'],
+                  'seat': a.seat, 'status': turn.get('status', 'queued')})
     elif a.cmd == 'stop':
         emit({'ok': True, **stop(sid, a.seat, a.turn)})
-    elif a.cmd == 'release':
-        emit({'ok': True, 'seat': release(sid, a.seat, a.reason)})
-    elif a.cmd == 'merge':
-        emit({'ok': True, **facade.worktree_merge(sid, a.seat)})
+    elif a.cmd == 'carry-on':
+        emit({'ok': True, 'seat': carry_on(sid, a.seat)})
     elif a.cmd == 'step':
         emit({'ok': True, 'step': manual_step(sid, a.label)})
     elif a.cmd == 'restore':
@@ -344,70 +315,21 @@ def _add_v2_commands(sub, common):
             parsers[action] = child
         return parsers
 
-    sub.add_parser('_mcp', help='serve turn-scoped MCP over stdio').add_argument('--token')
     sub.add_parser('quota', help='show observed Anthropic, OpenAI and Google quotas').add_argument(
         '--refresh', action='store_true', help='request fresh quota telemetry from AGY')
     sub.add_parser('heartbeat', parents=[common], help='show the latest session heartbeat').add_argument(
         '--once', action='store_true', help='evaluate one session heartbeat now')
     group('meta', 'run board curation or critique', {'run': 'dispatch the selected meta role'})['run'].add_argument(
         'role', choices=('curator', 'critic'))
-    session = sub.add_parser('session', parents=[common], help='show or set the session lead and dispatch confirmation')
+    session = sub.add_parser('session', parents=[common])
     session.add_argument('--lead', '--lead-seat', dest='lead_seat')
-    session.add_argument('--confirm-dispatch', action=argparse.BooleanOptionalAction, default=None,
-                         help='require human confirmation for delegated dispatch')
     sub.add_parser('health-hooks', parents=[common], help='list or replace local hub health hooks').add_argument(
         '--json', '--set', help='replace hooks with a JSON array or an object containing hooks, or @file')
 
-    project = group('project', 'manage projects, verification gates and continuations', {
-        'create': 'create a project with a goal and acceptance criteria',
-        'show': 'show project state and closure evidence',
-        'pause': 'pause project automation',
-        'resume': 'resume project automation',
-        'checkpoint': 'record the current project checkpoint',
-        'gate': 'record a gate observation supplied by the caller',
-        'gate-run': 'execute a gate and record independently verified evidence',
-        'close': 'close a project after checking its delivery and gates',
-        'continuations': 'list project continuations',
-        'cancel-continuation': 'cancel a pending continuation',
-        'event': 'publish a deduplicated external event',
-    })
-    for name, child in project.items():
-        if name != 'create':
-            child.add_argument('project_id', nargs='?')
-        child.add_argument('--id', '--project', '--project-id', dest='id')
-        if name in ('create', 'checkpoint', 'gate'):
-            child.add_argument('--json', '--data', help='JSON object or @file')
-    project['create'].add_argument('--goal')
-    project['create'].add_argument('--acceptance')
-    for name in ('create', 'checkpoint'):
-        project[name].add_argument('--owner-seat')
-        project[name].add_argument('--stage')
-    project['checkpoint'].add_argument('--checkpoint')
-    project['checkpoint'].add_argument('--expected-version', type=int)
-    project['gate'].add_argument('--criterion-id')
-    project['gate'].add_argument('--command')
-    project['gate'].add_argument('--exit-code', type=int)
-    project['gate'].add_argument('--cwd')
-    project['gate'].add_argument('--attempt-id')
-    project['gate-run'].add_argument('--criterion-id', required=True)
-    project['gate-run'].add_argument('--command', required=True, help='local shell command to execute')
-    project['gate-run'].add_argument('--cwd', help='defaults to the session workspace')
-    project['gate-run'].add_argument('--timeout-sec', type=float)
-    project['close'].add_argument('--force', action='store_true', help='override failed closure checks')
-    project['continuations'].add_argument('--status')
-    project['cancel-continuation'].add_argument('continuation_id', nargs='?')
-    project['cancel-continuation'].add_argument('--continuation-id', dest='cid')
-    project['event'].add_argument('--event', required=True)
-    project['event'].add_argument('--event-id', required=True)
-    project['event'].add_argument('--data', help='JSON event payload or @file')
-
-    approval = group('approval', 'inspect or decide dispatch approvals', {
-        'list': 'list dispatch approvals', 'approve': 'authorize a pending dispatch', 'reject': 'reject a pending dispatch',
-    })
-    approval['list'].add_argument('--status')
-    for action in ('approve', 'reject'):
-        approval[action].add_argument('approval_id', nargs='?')
-        approval[action].add_argument('--id', '--approval-id', dest='id')
+    order = group('order', None, dict.fromkeys(('list', 'show', 'close', 'send-back', 'drop')))
+    for action in ('show', 'close', 'send-back', 'drop'):
+        order[action].add_argument('name')
+        order[action].add_argument('--text')
 
     subtasks = group('subtask', 'track external subtask work and evidence', {
         'register': 'register a subtask attempt', 'event': 'ingest a subtask event',
@@ -441,24 +363,13 @@ def _add_v2_commands(sub, common):
     browsers['abandon-takeover'].add_argument('--reason', default='operator_abandoned')
 
 
-def _identifier(positional, option, label, *, required=True):
-    if positional and option:
-        raise BoardError(f'give {label} only once')
-    value = positional or option
-    if required and not value:
-        raise BoardError(f'{label} is required')
-    return value
-
-
 def _v2_command(a, sid, cwd):
     if a.cmd == 'session':
         patch = {}
         if a.lead_seat is not None:
             patch['lead_seat'] = a.lead_seat
-        if a.confirm_dispatch is not None:
-            patch['auto'] = {'confirm_dispatch': a.confirm_dispatch}
         session = facade.patch_session(sid, patch) if patch else load_session(sid)
-        return {'session': session, 'lead_seat': session['lead_seat'], 'confirm_dispatch': session['confirm_dispatch']}
+        return {'session': session, 'lead_seat': session['lead_seat']}
     if a.cmd == 'health-hooks':
         body = _json_arg(a.json, cwd)
         return facade.health_hooks(sid, body if isinstance(body, dict) else {'hooks': body} if a.json else None)
@@ -469,44 +380,23 @@ def _v2_command(a, sid, cwd):
         return facade.heartbeat_once(sid) if a.once else facade.heartbeat_status(sid)
     if a.cmd == 'meta':
         return facade.run_meta(sid, a.role)
-    if a.cmd == 'approval':
+    if a.cmd == 'order':
         if a.action == 'list':
-            return {'approvals': facade.list_approvals(sid, a.status)}
-        return facade.decide_approval(sid, _identifier(a.approval_id, a.id, 'approval id'), a.action)
-    if a.cmd == 'project' and a.action == 'event':
-        pid = _identifier(a.project_id, a.id, 'project id', required=False)
-        return facade.project_action(sid, a.action, pid, {'event': a.event, 'event_id': a.event_id,
-                                                          'data': _json_arg(a.data, cwd)})
+            return {'orders': facade.list_orders(sid)}
+        if a.action == 'show':
+            return {'order': facade.get_order(sid, a.name)}
+        return {'order': facade.order_action(sid, a.name, a.action.replace('-', '_'), {'text': a.text or ''})}
     body = _json_arg(getattr(a, 'json', None), cwd) or {}
     if not isinstance(body, dict):
         raise BoardError('expected a JSON object')
-    for key in ('goal', 'owner_seat', 'stage', 'criterion_id', 'command', 'exit_code', 'cwd', 'attempt_id',
-                'expected_version', 'task_id', 'attempt', 'parent_turn_id', 'after_hub_seq', 'force', 'status',
-                'timeout_sec'):
+    for key in ('task_id', 'attempt', 'parent_turn_id', 'after_hub_seq'):
         value = getattr(a, key, None)
         if value is not None:
             body[key] = value
-    for key in ('acceptance', 'checkpoint', 'event', 'summaries'):
+    for key in ('event', 'summaries'):
         value = getattr(a, key, None)
         if value is not None:
             body[key] = _json_arg(value, cwd)
-    if a.cmd == 'project':
-        if a.action == 'create' and a.id:
-            body['project_id'] = a.id
-        positional = getattr(a, 'project_id', None)
-        if a.action == 'cancel-continuation':
-            cid = _identifier(a.continuation_id, a.cid, 'continuation id', required=False)
-            if cid is None:
-                cid, positional = positional, None
-            pid = _identifier(positional, a.id, 'project id', required=False)
-            return {'continuation': facade.project_action(sid, a.action, pid, {
-                'continuation_id': _identifier(cid, None, 'continuation id')})}
-        pid = _identifier(positional, a.id, 'project id', required=a.action != 'create')
-        result = facade.project_action(sid, a.action, pid, body)
-        if a.action == 'close':
-            return result
-        key = {'gate': 'evidence', 'gate-run': 'evidence', 'continuations': 'continuations'}.get(a.action, 'project')
-        return {key: result}
     if getattr(a, 'project_id', None):
         body['project_id'] = a.project_id
     return facade.subtask_action(sid, a.action, body)
@@ -520,12 +410,10 @@ def main(argv=None):
         compact = args.cmd == 'run' and not args.wait and not args.full
         return _execute_cli(args, emit=lambda obj: out(obj, compact=compact))
     except BoardError as error:
-        verdict = facade.delivery_verdict({}) if args.cmd == 'run' and args.wait else {}
-        out({'ok': False, 'error': str(error), 'status': error.status, **verdict, **error.extra})
+        out({'ok': False, 'error': str(error), 'status': error.status, **error.extra})
         return 2
     except (OSError, TypeError, ValueError) as error:
-        verdict = facade.delivery_verdict({}) if args.cmd == 'run' and args.wait else {}
-        out({'ok': False, 'error': str(error), 'status': 400, **verdict})
+        out({'ok': False, 'error': str(error), 'status': 400})
         return 2
     except KeyboardInterrupt:
         return 130

@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import pytest
 
-from ameharness import adapters, config, contracts, evidence, facade, files, inbox, markers, store, workspace
+from ameharness import adapters, admission, config, contracts, evidence, facade, files, inbox, mail, store, workspace
 
 
 @pytest.fixture
@@ -60,10 +60,10 @@ def test_journal_policy(version, mode):
 
 def test_schema_and_runtime_pragmas(tmp_path):
     expected = set("""
-        schema_migrations sessions seats entries turns settle_effects turn_queue deliveries wakes inbox_requests
-        workspace_locks workspace_waiters steps step_files file_manifest projects continuations gate_evidence quotas
-        cli_caps heartbeat_log meta_guards turn_tokens approvals browser_instances browser_bindings subtasks
-        subtask_events subtask_conflicts turn_live_events turn_api_calls
+        schema_migrations sessions seats entries turns settle_effects turn_queue wakes inbox_requests
+        steps step_files file_manifest quotas cli_caps heartbeat_log meta_guards
+        turn_tokens browser_instances browser_bindings subtasks
+        subtask_events subtask_conflicts turn_live_events turn_api_calls orders verdicts jobs
     """.split())
     with closing(store.connect(tmp_path)) as conn:
         assert conn.isolation_level is None
@@ -76,7 +76,7 @@ def test_schema_and_runtime_pragmas(tmp_path):
         assert {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index' "
                                            "AND name LIKE 'idx_%'")} == {
             "idx_turns_inflight", "idx_queue_delivery", "idx_wakes_due", "idx_subtask_event_dedup", "idx_live_seq",
-            "idx_step_files_path", "idx_step_files_step"}
+            "idx_step_files_path", "idx_step_files_step", "idx_orders_state", "idx_jobs_status", "idx_jobs_key"}
         assert {r[1] for r in conn.execute("PRAGMA table_info(file_manifest)")} == {
             "session_id", "path", "size", "mtime_ns", "sha", "hash_digest", "generation"}
         assert [row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")] == [
@@ -122,16 +122,18 @@ def test_simultaneous_process_bootstrap(tmp_path):
     assert len(rows(tmp_path, "SELECT * FROM schema_migrations")) == len(store._MIGRATIONS)
 
 
-def test_v1_migration_preserves_existing_gate_without_verifying_it(tmp_path):
+def test_v1_migration_drops_old_tables_and_keeps_sessions(tmp_path):
     path = tmp_path / store.DB_NAME
     with closing(sqlite3.connect(path)) as db:
         db.executescript(store._SCHEMA_V1)
         db.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT)")
         db.execute("INSERT INTO schema_migrations VALUES (1, ?)", (contracts.now_iso(),))
         db.execute("INSERT INTO gate_evidence (id,command,exit_code,passed) VALUES ('legacy','pytest',0,1)")
+        db.execute("INSERT INTO sessions (id,title) VALUES ('existing','Existing session')")
         db.commit()
-    assert rows(tmp_path, "SELECT id,command,verified_execution,checkpoint_version FROM gate_evidence") == [
-        {"id": "legacy", "command": "pytest", "verified_execution": 0, "checkpoint_version": None}]
+    assert rows(tmp_path, "SELECT id, title FROM sessions") == [{"id": "existing", "title": "Existing session"}]
+    retired = {"projects", "continuations", "gate_evidence", "approvals", "workspace_locks", "workspace_waiters", "deliveries"}
+    assert retired.isdisjoint(row["name"] for row in rows(tmp_path, "SELECT name FROM sqlite_master"))
 
 
 def test_wal_and_online_backup(tmp_path, monkeypatch):
@@ -151,17 +153,16 @@ def test_wal_and_online_backup(tmp_path, monkeypatch):
 
 def test_defaults_and_adapter_overrides(tmp_path, monkeypatch):
     monkeypatch.setenv("HARNESS_HUB_DIR", str(tmp_path))
-    (tmp_path / "defaults.json").write_text('{"auto":{"max_hops":3},"probe":{"ignore":null}}', encoding="utf-8-sig")
+    (tmp_path / "defaults.json").write_text('{"turn":{"timeout_sec":3},"probe":{"ignore":null}}', encoding="utf-8-sig")
     (tmp_path / "adapters.json").write_text('{"agy":{"label":"local","timeout_sec":null}}', encoding="utf-8")
     assert config.hub() == tmp_path
-    assert config.load_defaults()["auto"] == {"relay": True, "max_hops": 3}
+    turn = config.load_defaults()["turn"]
+    assert turn["timeout_sec"] == 3 and turn["conversation_access"] == "read"
     assert "ignore" not in config.load_defaults()["probe"]
     load = adapters.load_adapters()
     assert load["agy"]["label"] == "local"
     assert "timeout_sec" not in load["agy"]
     assert load["agy"]["parser"] == "agy-stream"
-    assert adapters.needs_ws_lock(load["claude"], {"access": "coord"})
-    assert not adapters.needs_ws_lock(load["codex"], {"access": "read"})
 
 
 def test_post_commit_projection_rollback_and_repair(foundation):
@@ -200,13 +201,18 @@ def test_concurrent_log_projection_and_admission(foundation):
 
     def admit(index):
         barrier.wait(timeout=10)
-        return store.admit_turn(hub, sid, "worker", text=f"request {index}", delivery_id=f"d-{index // 2}")
+        with store.write_transaction(hub) as db:
+            seq = mail.send(db, hub, sid, sender=store.HUMAN, to="worker", text=f"request {index}",
+                            delivery_id=f"d-{index // 2}")
+            admission.admit(db, hub, sid)
+            return seq
 
     with ThreadPoolExecutor(max_workers=8) as tasks:
         results = list(tasks.map(admit, range(8)))
-    assert sum(result.get("dedup", False) for result in results) == 4
+    assert sorted(results) == [1, 1, 2, 2, 3, 3, 4, 4]
     assert len(rows(hub, "SELECT * FROM turns")) == 1
-    assert len(store.get_queue(hub, sid, "worker")) == 3
+    with store._read_snapshot(hub) as db:
+        assert len(mail.waiting(db, sid, seat_id="worker")) == 3
     log = config.session_dir(hub, sid) / "log.jsonl"
     assert [json.loads(line)["seq"] for line in log.read_bytes().splitlines()] == [1, 2, 3, 4]
     state = store.get_state(hub, sid)
@@ -214,143 +220,8 @@ def test_concurrent_log_projection_and_admission(foundation):
     assert store.topology(hub, sid)["edges"][0]["count"] == 4
 
 
-def test_project_pause_budget_approval_and_atomic_rollback(foundation):
-    hub, _, sid = foundation
-    store.create_project(hub, sid, "Ship", project_id="ship", max_auto_turns=1, max_retries=1)
-    with store.write_transaction(hub) as db:
-        db.execute("UPDATE sessions SET auto_cfg_json=? WHERE id=?", ('{"confirm_dispatch":true}', sid))
-        db.execute("UPDATE projects SET paused=1 WHERE id='ship'")
-    with pytest.raises(contracts.BoardError, match="project paused") as error:
-        store.admit_turn(hub, sid, "worker", from_seat="lead", project_id="ship", text="ignored")
-    assert error.value.status == 409
-    with store.write_transaction(hub) as db:
-        db.execute("UPDATE projects SET paused=0")
-    request = dict(project_id="ship", attempt_id="v1", delivery_id="request", from_seat="lead", text="中文")
-    pending = store.admit_turn(hub, sid, "worker", **request)
-    assert pending["approval_pending"]
-    assert pending["approval"]["payload"]["attempt_id"] == "v1"
-    assert store.admit_turn(hub, sid, "worker", **request)["dedup"]
-    assert not store.get_log(hub, sid)
-    assert not rows(hub, "SELECT * FROM turns")
-    start = {**request, "delivery_id": "approved", "allow_approval_bypass": True}
-    with pytest.raises(RuntimeError), store.write_transaction(hub) as db:
-        store.admit_turn(hub, sid, "worker", **start, conn=db)
-        raise RuntimeError("rollback all admission facts")
-    assert not store.get_log(hub, sid)
-    assert rows(hub, "SELECT auto_turns_used FROM projects") == [{"auto_turns_used": 0}]
-    assert store.admit_turn(hub, sid, "worker", **start)["turn"]["project_id"] == "ship"
-    with pytest.raises(contracts.BoardError, match="project budget exhausted"):
-        store.admit_turn(hub, sid, "worker", **{**start, "delivery_id": "second"})
-    assert store.admit_turn(hub, sid, "worker", project_id="ship", retry_of="t-1")["queued"]
-    assert rows(hub, "SELECT auto_turns_used,retries_used FROM projects") == [
-        {"auto_turns_used": 1, "retries_used": 0}]
-    with store.write_transaction(hub) as db:
-        db.execute("UPDATE turns SET status='done'")
-        db.execute("UPDATE seats SET running_turn=NULL")
-    assert store.admit_turn(hub, sid, "worker", project_id="ship", retry_of="t-1")["turn"]["retry_of"] == "t-1"
-    with pytest.raises(contracts.BoardError, match="project budget exhausted"):
-        store.admit_turn(hub, sid, "worker", project_id="ship", retry_of="t-1")
-    with store.write_transaction(hub) as db:
-        db.execute("UPDATE sessions SET status='archived'")
-    assert store.admit_turn(hub, sid, "worker", **start)["dedup"]
-    with pytest.raises(contracts.BoardError, match="session archived"):
-        store.admit_turn(hub, sid, "worker")
-
-
-def test_settling_turn_and_queue_metadata(foundation):
-    hub, _, sid = foundation
-    project = store.create_project(hub, sid, "Test queue")
-    first = store.admit_turn(hub, sid, "worker", refs=[{"path": "attachment"}])
-    assert first["turn"]["model"] == "default"
-    with store.write_transaction(hub) as db:
-        db.execute("UPDATE seats SET running_turn=NULL")
-        db.execute("UPDATE turns SET status='settling'")
-    queued = store.admit_turn(hub, sid, "worker", text="next", project_id=project["id"], attempt_id="a1",
-                              delivery_id="next", separate=True, timeout_sec=17, fresh=True, allow_prose=True,
-                              model="chosen", effort="high", retry_of="t-1", eta_min=0.5, reply_to=["lead"])
-    assert queued["queued"]
-    item, = store.get_queue(hub, sid, "worker")
-    for key, expected in dict(project_id=project["id"], attempt_id="a1", delivery_id="next", separate=1,
-                              timeout_sec=17, fresh=1, allow_prose=1, model="chosen", effort="high",
-                              retry_of="t-1", eta_min=0.5, reply_to=["lead"]).items():
-        assert item[key] == expected
-    assert store.get_log(hub, sid)[0]["refs"] == [{"path": "attachment"}]
-
-
-@pytest.mark.parametrize("change", [
-    {"project_id": "other"}, {"attempt_id": "changed"}, {"separate": 1}, {"timeout_sec": 0},
-    {"allow_prose": 1}, {"fresh": 1}, {"model": "other"}, {"effort": "high"}, {"retry_of": "t-0"},
-])
-def test_queue_coalescing_stops_at_first_barrier(change):
-    item = {"project_id": "p", "attempt_id": "a", "seat_id": "worker", "model": "m", "effort": "low"}
-    barrier = {**item, **change}
-    assert contracts.can_coalesce(item, item)
-    assert not contracts.can_coalesce(item, barrier)
-    assert not contracts.can_coalesce(barrier, item)
-    assert contracts.coalescible_prefix([item, item, barrier, item]) == [item, item]
-
-
-def test_workspace_locks_are_atomic_across_sessions(foundation, tmp_path):
-    hub, tree, sid = foundation
-    child = tree / "child"
-    child.mkdir()
-    separate = tmp_path / "separate"
-    separate.mkdir()
-    sibling = tmp_path / "project-copy"
-    sibling.mkdir()
-    locks = threading.Barrier(2)
-
-    def claim(owner, path, dirs):
-        locks.wait(timeout=10)
-        return workspace.acquire_workspace_lock(hub, owner, "t-1", "worker", path, dirs)
-
-    with ThreadPoolExecutor(max_workers=2) as tasks:
-        parent = tasks.submit(claim, sid, tree, [])
-        nested = tasks.submit(claim, "other", separate, [child])
-        first, second = parent.result(), nested.result()
-    assert first["acquired"] != second["acquired"]
-    assert {r["session_id"] for r in rows(hub, "SELECT * FROM workspace_locks")} == {
-        sid if first["acquired"] else "other"}
-    holder = (second if first["acquired"] else first)["waiting_on"]
-    assert holder["session_id"] == (sid if first["acquired"] else "other")
-    assert workspace.acquire_workspace_lock(hub, "independent", "t-1", "w", sibling)["acquired"]
-    assert workspace.release_workspace_lock(hub, holder["session_id"], "t-1") > 0
-    assert workspace.acquire_workspace_lock(hub, "next", "t-1", "w", child)["acquired"]
-
-
-def test_a_lock_outlives_its_runner_while_the_cli_it_started_still_runs(foundation):
-    hub, tree, sid = foundation
-    turn = store.admit_turn(hub, sid, "worker", text="work")["turn"]
-    # the runner is gone (no process started at that instant); the CLI it started is this very process
-    assert workspace.acquire_workspace_lock(hub, sid, turn["id"], "worker", tree, pid=os.getpid(), pid_ctime=1)["ok"]
-    with store.write_transaction(hub) as db:
-        db.execute("UPDATE turns SET harness_pid=?, harness_ctime=? WHERE id=?",
-                   (os.getpid(), workspace.process_create_time(os.getpid()), turn["id"]))
-    assert workspace.acquire_workspace_lock(hub, sid, "other", "w", tree)["waiting_on"]["turn_id"] == turn["id"]
-    with store.write_transaction(hub) as db:
-        db.execute("UPDATE turns SET harness_pid=NULL WHERE id=?", (turn["id"],))
-    assert workspace.acquire_workspace_lock(hub, sid, "other", "w", tree)["acquired"]
-
-
-def test_a_change_seen_while_another_turn_holds_the_folder_is_that_turns_work(foundation):
-    hub, tree, sid = foundation
-    worker = store.admit_turn(hub, sid, "worker", text="work")["turn"]["id"]
-    workspace.probe(hub, sid)
-    assert workspace.acquire_workspace_lock(hub, sid, worker, "worker", tree)["ok"]
-    (tree / "made.txt").write_text("by the worker", encoding="utf-8")
-    # another seat's turn starts meanwhile and looks at the folder before it runs
-    seen = workspace.probe(hub, sid, cause=contracts.STEP_OUTSIDE)
-    assert [(f["provenance"], f["observed_turn"]) for f in seen["candidate_files"]] == [("observed_candidate", worker)]
-    assert not seen["unknown_files"]
-    from ameharness import receipt
-    assert [f["path"] for f in receipt.turn_files(hub, sid, worker, tree)[1]] == ["made.txt"]
-
-
-def test_reused_pid_and_windows_canonical_path(foundation):
-    hub, tree, sid = foundation
-    assert workspace.acquire_workspace_lock(hub, sid, "old", "w", tree, pid=os.getpid(), pid_ctime=1)["ok"]
-    assert workspace.acquire_workspace_lock(hub, sid, "new", "w", tree / ".", [tree])["ok"]
-    assert len(rows(hub, "SELECT * FROM workspace_locks")) == 1
+def test_workspace_paths_are_canonical(foundation):
+    _, tree, _ = foundation
     if os.name == "nt":
         assert workspace.ws_key(tree) == workspace.ws_key(str(tree).upper())
     assert workspace.under(tree / "child", tree)
@@ -359,7 +230,10 @@ def test_reused_pid_and_windows_canonical_path(foundation):
 
 def test_layered_probe_and_same_size_mtime_overwrite(foundation, tmp_path):
     hub, tree, sid = foundation
-    tid = store.admit_turn(hub, sid, "worker")["turn"]["id"]
+    with store.write_transaction(hub) as db:
+        mail.send(db, hub, sid, sender=store.HUMAN, to="worker", text="Scan the workspace")
+        started, = admission.admit(db, hub, sid)
+    tid = started["turn_id"]
     shared = tmp_path / "other"
     shared.mkdir()
     verified, candidate, external = [tree / p for p in ("verified.txt", "candidate.txt", "external.txt")]
@@ -425,7 +299,10 @@ def test_first_inventory_stays_off_the_rail_but_later_outside_changes_show(tmp_p
 
 def test_file_event_digest_mismatch_and_deletion(foundation):
     hub, tree, sid = foundation
-    tid = store.admit_turn(hub, sid, "worker")["turn"]["id"]
+    with store.write_transaction(hub) as db:
+        mail.send(db, hub, sid, sender=store.HUMAN, to="worker", text="Scan the workspace")
+        started, = admission.admit(db, hub, sid)
+    tid = started["turn_id"]
     target = tree / "file"
     target.write_bytes(b"abc")
     evidence = dict([workspace.turn_file_evidence(target, tree, tree)])
@@ -577,14 +454,6 @@ def test_citations_in_a_reply_and_in_what_it_shows_are_checked_against_the_files
     assert [(row["in"], row["at"], row["why"]) for row in proof["missing"]] == [
         ("report.md", "code.js:2", "text not on that line"), ("report.md", "gone.js:1", "no such file")]
     assert evidence.check("nothing is cited here", [], [tmp_path], policy) == {}
-
-
-def test_a_session_keeps_only_its_own_marker_changes_and_reads_the_rest_from_the_kit():
-    kit = markers.marker_specs({}, include_acts=True)
-    assert "show" in kit
-    older = {"markers": {"worklog": kit["worklog"]}}        # a session created before the kit had `show`
-    assert "show" in markers.marker_specs(older, include_acts=True)
-    assert "show" not in markers.marker_specs({"markers": {"show": None}}, include_acts=True)
 
 
 def test_a_claude_call_inside_a_sub_agent_is_marked_so_its_size_is_not_the_conversations():
@@ -789,20 +658,20 @@ def test_adapter_fork_uses_source_handle_and_calibrated_cache_ttls(tmp_path, mon
         "argv": ["codex"], "optional_unavailable": {"fork": {}, "new": {}}, "signals": []})
     command = adapters.prepare_cli_argv(tmp_path, "codex", "fork", {
         "handle": "source-handle", "new_handle": "unused", "model": "sol", "effort": None, "cwd": "project",
-        "add_dir": ["scratch", "out"], "image": [], "receipt_schema": "receipt.json",
+        "add_dir": ["scratch", "out"], "image": [],
         "mcp_args": [], "extra_args": [],
     }, access="write", adapter=codex)["argv"]
     assert command == [
         "codex", "exec", "-s", "workspace-write", "-C", "project", "--add-dir", "scratch", "--add-dir", "out",
         "fork", "source-handle", "-m", "sol", "-c", "approval_policy=never",
         "-c", "windows.sandbox=unelevated", "--skip-git-repo-check", "--json", "--ignore-user-config",
-        "--output-schema", "receipt.json", "-"]
+        "-"]
     max_codex = adapters.prepare_cli_argv(tmp_path, "codex", "new", {
         "model": "sol", "effort": None, "cwd": "project", "add_dir": ["scratch"], "image": [],
-        "receipt_schema": "", "mcp_args": [], "extra_args": []}, access="max", adapter=codex)["argv"]
+        "mcp_args": [], "extra_args": []}, access="max", adapter=codex)["argv"]
     assert "--ignore-user-config" not in max_codex and "danger-full-access" in max_codex
     claude = ads["claude"]
-    assert "--safe-mode" in adapters.prepare_cli_argv(tmp_path, "claude", "new", {
+    assert "--safe-mode" not in adapters.prepare_cli_argv(tmp_path, "claude", "new", {
         "new_handle": "h-1", "model": "opus", "effort": None, "cwd": "project", "add_dir": [], "image_dir": [],
         "mcp_args": [], "extra_args": []}, access="read", adapter=claude)["argv"]
     assert "WebSearch,WebFetch" in ",".join(adapters.access_spec(claude, {"access": "read"})["args"])

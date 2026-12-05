@@ -3,21 +3,17 @@
 from collections import defaultdict
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
-from hashlib import sha256
 import json
 import logging
 import os
 from pathlib import Path
 import random
-import re
 import sqlite3
 import time
 from uuid import uuid4
 
 from . import config
-from .contracts import (BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, PROPOSE_OPS, STEP_INVENTORY, TRANSITIONS,
-                        can_coalesce, coalescible_prefix, now_iso)
-from .markers import MarkerScanner
+from .contracts import (BoardError, HUMAN, INFLIGHT, INFLIGHT_SQL, PROPOSE_OPS, STEP_INVENTORY, TRANSITIONS, now_iso)
 from .rail import declared_by_turn, rail_filter
 
 DB_NAME = "harness.db"
@@ -589,6 +585,96 @@ ALTER TABLE wakes ADD COLUMN when_json TEXT;
 -- time. A step of 12,666 files took 127 s inside a read snapshot, and every writer waited for it.
 CREATE INDEX IF NOT EXISTS idx_step_files_path ON step_files(session_id, path, step_n);
 CREATE INDEX IF NOT EXISTS idx_step_files_step ON step_files(session_id, step_n);
+"""), (9, """
+CREATE TABLE orders (
+    session_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    body TEXT,
+    checks_json TEXT NOT NULL DEFAULT '[]',
+    owner_seat TEXT NOT NULL,
+    assignee TEXT,
+    like_seat TEXT,
+    fresh INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL,
+    reason TEXT,
+    returns_left INTEGER NOT NULL,
+    retried INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL DEFAULT 0,
+    queued_at TEXT,
+    turn_id TEXT,
+    checkout TEXT,
+    branch TEXT,
+    base TEXT,
+    candidate TEXT,
+    candidate_tree TEXT,
+    expected_main TEXT,
+    publish_commit TEXT,
+    hand_back_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, name),
+    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+CREATE INDEX idx_orders_state ON orders(session_id, state, queued_at);
+
+CREATE TABLE verdicts (
+    session_id TEXT NOT NULL,
+    command TEXT NOT NULL,
+    tree TEXT NOT NULL,
+    passed INTEGER NOT NULL,
+    exit_code INTEGER,
+    tail TEXT,
+    job_id INTEGER,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, command, tree)
+);
+
+CREATE TABLE jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    order_name TEXT,
+    seat_id TEXT,
+    command TEXT NOT NULL,
+    key TEXT,
+    cwd TEXT,
+    text TEXT,
+    status TEXT NOT NULL,
+    result TEXT,
+    exit_code INTEGER,
+    tail TEXT,
+    out_dir TEXT,
+    pid INTEGER,
+    pid_ctime REAL,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    ended_at TEXT
+);
+CREATE INDEX idx_jobs_status ON jobs(status, id);
+CREATE INDEX idx_jobs_key ON jobs(session_id, command, key);
+
+ALTER TABLE seats ADD COLUMN role TEXT;
+ALTER TABLE seats ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE turns ADD COLUMN order_name TEXT;
+ALTER TABLE turns ADD COLUMN hand_back_json TEXT;
+ALTER TABLE turns ADD COLUMN candidate_before TEXT;
+ALTER TABLE turns ADD COLUMN candidate_after TEXT;
+ALTER TABLE turn_queue ADD COLUMN order_name TEXT;
+ALTER TABLE turn_queue ADD COLUMN taken_by TEXT;
+ALTER TABLE turn_queue ADD COLUMN taken_how TEXT;
+ALTER TABLE turn_queue ADD COLUMN put_back INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN workspace_kind TEXT;
+ALTER TABLE sessions ADD COLUMN main_branch TEXT;
+"""), (10, """
+-- Orders, jobs, mail and alarms now own the state these tables held.
+DROP TABLE projects;
+DROP TABLE continuations;
+DROP TABLE gate_evidence;
+DROP TABLE approvals;
+DROP TABLE workspace_locks;
+DROP TABLE workspace_waiters;
+DROP TABLE deliveries;
 """))
 
 
@@ -858,8 +944,7 @@ def _refuse_unimported_session(root, sid, db):
 
 
 def create_session(hub_dir, title, cwd, *, session_id=None, lead_seat="lead", lead_harness=None,
-                   roots=None, trust=None, probe_cfg=None, auto_cfg=None, prompt_cfg=None,
-                   markers=None, conn=None):
+                   roots=None, trust=None, probe_cfg=None, auto_cfg=None, prompt_cfg=None, conn=None):
     root = config.hub(hub_dir)
     defaults = config.load_defaults(root)
     stamp = now_iso()
@@ -870,8 +955,6 @@ def create_session(hub_dir, title, cwd, *, session_id=None, lead_seat="lead", le
                 "probe_cfg": config.merge_defaults(defaults.get("probe", {}), probe_cfg or {}),
                 "prompt_cfg": config.merge_defaults(defaults.get("prompt", {}), prompt_cfg or {}),
                 "auto_cfg": config.merge_defaults(defaults.get("auto", {}), auto_cfg or {}),
-                # only what this session changes: the kit's markers are read when they are used (markers.session_markers)
-                "markers": markers or None,
                 "targets": defaults.get("targets", {})}
     with write_transaction(root, conn=conn) as db:
         _refuse_unimported_session(root, sid, db)
@@ -907,26 +990,6 @@ def add_seat(hub_dir, session_id, seat_id, harness, *, conn=None, **fields):
                               "created_at": now_iso(), "extra_json": dumps(extra), **values})
         _defer_projection(db, root, session_id)
         return _select_one(db, "SELECT * FROM seats WHERE session_id=? AND id=?", session_id, seat_id)
-
-
-def project_name(project_id):
-    """The name a dispatcher gave a work order; None for an id create_project made up."""
-    return None if re.fullmatch(r"p-[0-9a-f]{32}", project_id) else project_id
-
-
-def create_project(hub_dir, session_id, goal, *, project_id=None, owner_seat=None, acceptance=None,
-                   stage=None, max_auto_turns=20, max_retries=5, max_quota_ratio=None, conn=None):
-    pid = project_id if project_id is not None else f"p-{uuid4().hex}"
-    stamp = now_iso()
-    with write_transaction(hub_dir, conn=conn) as db:
-        if not db.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone():
-            raise BoardError("session not found", 404)
-        _insert(db, "projects", {"id": pid, "session_id": session_id, "goal": goal, "owner_seat": owner_seat,
-                                 "acceptance_json": dumps(acceptance or []), "stage": stage,
-                                 "max_auto_turns": max_auto_turns, "max_retries": max_retries,
-                                 "max_quota_ratio": max_quota_ratio,
-                                 "created_at": stamp, "updated_at": stamp})
-        return _select_one(db, "SELECT * FROM projects WHERE id=?", pid)
 
 
 def _entry_view(row, *, include_state=True):
@@ -1023,15 +1086,6 @@ def get_log(hub_dir, session_id, after=0, limit=None, *, conn=None):
 
 
 
-def _record_delivery(db, sid, delivery_id, project_id, attempt_id, status, result, *,
-                     turn_id=None, queue_id=None):
-    if delivery_id is not None:
-        _insert(db, "deliveries", {"session_id": sid, "delivery_id": delivery_id, "kind": "dispatch",
-                                   "project_id": project_id, "attempt_id": attempt_id, "status": status,
-                                   "target_turn_id": turn_id, "target_queue_id": queue_id,
-                                   "result_json": dumps(result), "created_at": now_iso()})
-
-
 def _turn_view(turn):
     return {**turn, "seat": turn["seat_id"], "trigger": turn["trigger_seq"],
             "started": turn["started_at"], "ended": turn["ended_at"]}
@@ -1058,301 +1112,6 @@ def active_quota_ratio(pools, now):
     return max(ratios, default=None)
 
 
-def project_dispatch_block(db, project, session, seat, *, automatic, now):
-    if project["paused"]:
-        return "project_paused"
-    if project["status"] != "active":
-        return "project_inactive"
-    limit = project["max_quota_ratio"]
-    if limit is None:
-        limit = (session["auto_cfg"] or {}).get("max_quota_ratio")
-    if automatic and limit is not None:
-        ratio = active_quota_ratio(_select_all(db, "SELECT * FROM quotas WHERE harness=?", seat["harness"]), now)
-        if ratio is not None and ratio >= limit:
-            return "quota_exceeded"
-    return None
-
-
-@contextmanager
-def _admission_transaction(root, conn):
-    error = None
-    with write_transaction(root, conn=conn) as db:
-        try:
-            yield db
-        except BoardError as exc:
-            if conn is not None or "blocked_reason" not in exc.extra:
-                raise
-            error = exc
-    if error is not None:
-        raise error
-
-
-def _work_order(root, db, session, sender, text, project_id, attempt_id, parent_turn, *, followup):
-    sid = session["id"]
-    parent = _select_one(db, "SELECT project_id, attempt_id FROM turns WHERE session_id=? AND id=?",
-                         sid, parent_turn) if parent_turn else None
-    if parent:
-        if project_id is None:
-            project_id = parent["project_id"]
-        if project_id == parent["project_id"] and attempt_id is None:
-            attempt_id = parent["attempt_id"]
-    commands = []
-    if text and not followup and (marker := config.dflt("checks", "marker", hub_dir=root)):
-        commands = list(dict.fromkeys(body for name, body in MarkerScanner({marker: {}}).block(text)
-                                      if name == marker))
-    dispatcher = not followup and sender != HUMAN and (text is not None or parent_turn) and db.execute(
-        "SELECT 1 FROM seats WHERE session_id=? AND id=?", (sid, sender)).fetchone()
-    project = _select_one(db, "SELECT * FROM projects WHERE id=?", project_id) if project_id is not None else None
-    if project and project["session_id"] != sid:
-        raise BoardError("project name is taken by another session", 409)
-    if project is None and (project_id is not None or dispatcher or commands):
-        goal = next((line.strip() for line in (text or "").splitlines() if line.strip()), project_id or "")
-        goal = goal[:config.dflt("project", "goal_chars", hub_dir=root)]
-        project = create_project(root, sid, goal, project_id=project_id,
-                                 owner_seat=sender if dispatcher else session["lead_seat"], conn=db)
-    return project, attempt_id, commands
-
-
-def admit_turn(hub_dir, session_id, seat_id, *, text=None, from_seat=None, refs=None, re_seq=None,
-               model=None, effort=None, fresh=False, timeout_sec=None, allow_prose=False, eta_min=None,
-               project_id=None, attempt_id=None, delivery_id=None, separate=False, relay=False,
-               parent_turn=None, hop=0, retry_of=None, reply_to=None, allow_approval_bypass=False,
-               effect_tier=None, order_text=None, conn=None, now=None) -> dict:
-    root = config.hub(hub_dir)
-    config.path_component(session_id)
-    sender = from_seat or HUMAN
-    automatic = sender != HUMAN or bool(relay)
-    stamp = now_iso()
-    with _admission_transaction(root, conn) as db:
-        prior = _select_one(db, "SELECT result_json,target_turn_id FROM deliveries WHERE session_id=? AND delivery_id=?",
-                            session_id, delivery_id) if delivery_id is not None else None
-        if prior:
-            if prior["target_turn_id"] and not prior["result"].get("turn"):
-                # Older runner promotions only rewrote the delivery target.
-                turn = get_turn(root, session_id, prior["target_turn_id"], conn=db)
-                return {"ok": True, "queued": False, "turn": {**turn, "delivery_id": delivery_id}, "dedup": True}
-            return {**prior["result"], "dedup": True}
-        session = _select_one(db, "SELECT * FROM sessions WHERE id=?", session_id)
-        if not session or session["status"] != "active":
-            raise BoardError("session archived", 409)
-        seat = _select_one(db, "SELECT * FROM seats WHERE session_id=? AND id=?", session_id, seat_id)
-        if not seat:
-            raise BoardError("seat not found", 404)
-        wake = isinstance(delivery_id, str) and delivery_id.startswith("wake:")
-        project, attempt_id, commands = _work_order(
-            root, db, session, sender, text if order_text is None else order_text, project_id, attempt_id, parent_turn,
-            followup=relay or bool(retry_of) or wake)
-        if project:
-            project_id = project["id"]
-            reason = project_dispatch_block(db, project, session, seat, automatic=automatic or bool(retry_of) or wake,
-                                            now=time.time() if now is None else now)
-            if reason != project["blocked_reason"]:
-                db.execute("UPDATE projects SET blocked_reason=? WHERE id=?", (reason, project_id))
-            if wake:
-                db.execute("UPDATE wakes SET blocked_reason=? WHERE session_id=? AND status='pending' "
-                           "AND (delivery_id=? OR (delivery_id IS NULL AND 'wake:' || id=?))",
-                           (reason, session_id, delivery_id, delivery_id))
-            if reason:
-                message = {"project_paused": "project paused", "project_inactive": "project is not active",
-                           "quota_exceeded": "project quota limit reached"}[reason]
-                if retry_of and delivery_id is None:
-                    return {"ok": False, "blocked_reason": reason, "error": message}
-                raise BoardError(message, 409, blocked_reason=reason)
-            if (automatic and project["auto_turns_used"] >= project["max_auto_turns"]
-                    or retry_of and project["retries_used"] >= project["max_retries"]):
-                raise BoardError("project budget exhausted", 409)
-
-        options = {"relay": bool(relay), "parent_turn": parent_turn, "hop": hop, "retry_of": retry_of,
-                   "reply_to": reply_to, "eta_min": eta_min}
-        auto_cfg = session["auto_cfg"] or {}
-        policy = auto_cfg.get("approval_policy")
-        if policy is None:
-            policy = config.dflt("approval_policy", fallback={}, hub_dir=root) or {}
-        require_effect = (policy.get("mode") == "effect"
-                          and (effect_tier in (policy.get("require_for_effects") or [])
-                               or (policy.get("require_for_full_access") and seat.get("access") == "full")))
-        if (from_seat is not None and from_seat == session["lead_seat"] and not allow_approval_bypass
-                and (auto_cfg.get("confirm_dispatch") or require_effect)):
-            delivery_id = delivery_id if delivery_id is not None else f"dispatch-{uuid4().hex}"
-            approval_id = f"a-{uuid4().hex}"
-            payload = {"seat_id": seat_id, "text": text, "from_seat": sender, "refs": refs,
-                       "re_seq": re_seq, "model": model, "effort": effort, "fresh": bool(fresh),
-                       "timeout_sec": timeout_sec, "allow_prose": bool(allow_prose), "separate": bool(separate),
-                       "project_id": project_id, "attempt_id": attempt_id, "delivery_id": delivery_id, **options}
-            if effect_tier is not None:
-                payload["effect_tier"] = effect_tier
-            if order_text is not None:
-                payload["order_text"] = order_text
-            _insert(db, "approvals", {"id": approval_id, "session_id": session_id, "project_id": project_id,
-                                      "requester_seat": sender, "delivery_id": delivery_id, "action": "dispatch",
-                                      "payload_json": dumps(payload), "status": "pending", "created_at": stamp})
-            approval = _select_one(db, "SELECT * FROM approvals WHERE id=?", approval_id)
-            result = {"ok": True, "approval_pending": True, "approval": approval}
-            _record_delivery(db, session_id, delivery_id, project_id, attempt_id, "approval_pending", result)
-            return result
-
-        if commands:
-            acceptance = project["acceptance"] or []
-            existing = {item.get("command") for item in acceptance if isinstance(item, dict)}
-            added = [{"id": f"check-{sha256(command.encode('utf-8')).hexdigest()}", "command": command}
-                     for command in commands if command not in existing]
-            if added:
-                db.execute("UPDATE projects SET acceptance_json=?, updated_at=? WHERE id=?",
-                           (dumps([*acceptance, *added]), stamp, project_id))
-
-        inflight = db.execute(f"SELECT 1 FROM turns WHERE session_id=? AND seat_id=? "
-                              f"AND status IN ({INFLIGHT_SQL}) LIMIT 1", (session_id, seat_id, *INFLIGHT)).fetchone()
-        busy = bool(seat["running_turn"] or inflight)
-        cap = auto_cfg.get("max_concurrent_workers") if "max_concurrent_workers" in auto_cfg else config.dflt(
-            "dispatch", "max_concurrent_workers", hub_dir=root)
-        concurrency_limited = False
-        if (not busy and isinstance(cap, int) and cap > 0 and automatic
-                and seat_id != session["lead_seat"]):
-            active_workers = db.execute(
-                f"SELECT COUNT(DISTINCT seat_id) FROM turns WHERE session_id=? AND seat_id!=? AND status IN ({INFLIGHT_SQL})",
-                (session_id, session["lead_seat"], *INFLIGHT),
-            ).fetchone()[0]
-            if active_workers >= cap:
-                busy = True
-                concurrency_limited = True
-        trigger_seq = re_seq
-        if text or refs:
-            entry = append_entry(root, session_id, from_seat=sender, to=[seat_id], re=re_seq, text=text,
-                                 refs=refs, delivery_id=delivery_id, state="queued" if busy else None, conn=db)
-            trigger_seq = entry["seq"]
-
-        common = {"session_id": session_id, "seat_id": seat_id, "project_id": project_id,
-                  "attempt_id": attempt_id, "model": model, "effort": effort, "fresh": int(bool(fresh)),
-                  "timeout_sec": timeout_sec, "allow_prose": int(bool(allow_prose))}
-        if busy:
-            queue_id = _insert(db, "turn_queue", {**common, "seq": trigger_seq, "from_seat": sender,
-                                                 "text": text, "refs_json": dumps(refs or []), "re_seq": re_seq,
-                                                 "delivery_id": delivery_id, "separate": int(bool(separate)),
-                                                 **({"blocked_reason": "concurrency_limit"} if concurrency_limited else {}),
-                                                 "created_at": stamp}).lastrowid
-            item = _queue_view(_select_one(db, "SELECT * FROM turn_queue WHERE id=?", queue_id))
-            item.update(options)
-            result = {"ok": True, "queued": True, "turn": None, "queued_item": item}
-            # Keep optional admission context in the delivery record, including legacy calls without a caller ID.
-            record_id = delivery_id
-            if record_id is None and (relay or hop or any(v is not None for v in (parent_turn, retry_of, reply_to, eta_min))):
-                record_id = f"queue-{uuid4().hex}"
-            _record_delivery(db, session_id, record_id, project_id, attempt_id, "queued", result, queue_id=queue_id)
-        else:
-            num = db.execute("SELECT COALESCE(MAX(turn_num), 0)+1 FROM turns WHERE session_id=?",
-                             (session_id,)).fetchone()[0]
-            tid = f"t-{num}"
-            _insert(db, "turns", {**common, "id": tid, "turn_num": num, "status": "queued",
-                                  "harness": seat["harness"], "trigger_seq": trigger_seq, "trigger_from": sender,
-                                  "relay": int(bool(relay)), "parent_turn": parent_turn, "hop": hop,
-                                  "retry_of": retry_of, "reply_to_json": dumps(reply_to if reply_to is not None else [sender]),
-                                  "eta_min": eta_min, "cwd": seat["worktree_dir"] or seat["cwd"] or session["cwd"],
-                                  "receipt_mode": seat["receipt_override"],
-                                  "extra_json": dumps({"delivery_id": delivery_id}) if delivery_id is not None else None,
-                                  "model": seat["model"] if model is None else model,
-                                  "effort": seat["effort"] if effort is None else effort})
-            db.execute("UPDATE seats SET running_turn=? WHERE session_id=? AND id=?", (tid, session_id, seat_id))
-            held = []
-            if text or refs:
-                # What this sender left waiting behind a stop belongs to the same order: the turn reads it too.
-                order = {**common, "separate": separate, "retry_of": retry_of}
-                for item in _queue_by_seat(db, session_id).get(seat_id, []):
-                    if not (item["from_seat"] == sender and bool(item.get("relay")) == bool(relay)
-                            and (item.get("reply_to") or [sender]) == (reply_to or [sender])
-                            and can_coalesce(order, item)):
-                        break
-                    held.append(item)
-                if held:
-                    db.execute("UPDATE turns SET drained_json=? WHERE session_id=? AND id=?",
-                               (dumps([item["seq"] for item in held if item["seq"] is not None]), session_id, tid))
-            if project_id is not None and (automatic or retry_of):
-                db.execute("UPDATE projects SET auto_turns_used=auto_turns_used+?, retries_used=retries_used+?, "
-                           "updated_at=? WHERE id=?", (int(automatic), int(bool(retry_of)), stamp, project_id))
-            turn = _turn_view(_select_one(db, "SELECT * FROM turns WHERE session_id=? AND id=?", session_id, tid))
-            result = {"ok": True, "queued": False, "turn": turn}
-            _record_delivery(db, session_id, delivery_id, project_id, attempt_id, "admitted", result, turn_id=tid)
-            _take_queued(db, session_id, tid, held, result)
-        _defer_projection(db, root, session_id)
-        return result
-
-
-def _take_queued(db, sid, tid, group, result):
-    """Hand queued messages to the turn that reads them."""
-    for item in group:
-        db.execute("UPDATE deliveries SET status='admitted',target_turn_id=?,target_queue_id=NULL,result_json=? "
-                   "WHERE session_id=? AND target_queue_id=?", (tid, dumps(result), sid, item["id"]))
-        db.execute("UPDATE entries SET state='admitted',updated_at=? WHERE session_id=? AND seq=? AND kind='msg'",
-                   (now_iso(), sid, item["seq"]))
-        db.execute("DELETE FROM turn_queue WHERE id=?", (item["id"],))
-
-
-def _queue_by_seat(db, sid):
-    groups = defaultdict(list)
-    # The person's messages come first in every seat's queue, ahead of what other seats sent it earlier: they are
-    # pushed into its running turn first, and they are what it turns to next. Everyone who reads a queue reads it
-    # through here, so the order is the same everywhere.
-    rows = _select_all(db, "SELECT q.*, d.result_json FROM turn_queue q LEFT JOIN deliveries d "
-                           "ON d.session_id=q.session_id AND d.target_queue_id=q.id "
-                           "WHERE q.session_id=? ORDER BY CASE WHEN q.from_seat=? THEN 0 ELSE 1 END, q.id", sid, HUMAN)
-    for row in rows:
-        result = row.pop("result") or {}
-        context = result.get("queued_item") or {}
-        groups[row["seat_id"]].append({**context, **_queue_view(row)})
-    return groups
-
-
-def get_queue(hub_dir, session_id, seat_id, *, conn=None):
-    with _read_snapshot(hub_dir, conn) as db:
-        return _queue_by_seat(db, session_id).get(seat_id, [])
-
-
-def promote_queue(root, sid, seat_id, *, conn=None, overrides=None, project_id=None):
-    """Claim the FIFO head and update its delivery receipt in the same transaction."""
-    with write_transaction(root, conn=conn) as db:
-        session = _select_one(db, "SELECT * FROM sessions WHERE id=? AND status='active'", sid)
-        seat = _select_one(db, "SELECT * FROM seats WHERE session_id=? AND id=?", sid, seat_id)
-        if not session or not seat or seat["running_turn"] or db.execute(
-            f"SELECT 1 FROM turns WHERE session_id=? AND seat_id=? AND status IN ({INFLIGHT_SQL})",
-            (sid, seat_id, *INFLIGHT),
-        ).fetchone():
-            return None
-        group = coalescible_prefix(get_queue(root, sid, seat_id, conn=db))
-        if not group or project_id is not None and group[0]["project_id"] != project_id:
-            return None
-        first = group[0]
-        context = ("relay", "parent_turn", "reply_to", "eta_min", "hop", "from_seat")
-        for index, item in enumerate(group[1:], 1):
-            if any(first.get(key) != item.get(key) for key in context):
-                group = group[:index]
-                break
-        options = {key: first.get(key) for key in ("model", "effort", "fresh", "timeout_sec", "allow_prose",
-                                                  "project_id", "attempt_id", "relay", "parent_turn", "retry_of",
-                                                  "reply_to", "eta_min")}
-        options.update({key: value for key, value in (overrides or {}).items() if value is not None})
-        try:
-            result = admit_turn(root, sid, seat_id, re_seq=first["seq"], from_seat=first["from_seat"],
-                                hop=first.get("hop") or 0, allow_approval_bypass=True, conn=db, **options)
-        except BoardError as error:
-            if error.status >= 500:
-                raise
-            result = error.extra
-        if not result.get("turn"):
-            reason = result.get("blocked_reason")
-            if reason and reason != first.get("blocked_reason"):
-                db.executemany("UPDATE turn_queue SET blocked_reason=? WHERE id=?",
-                               [(reason, item["id"]) for item in group])
-                _defer_projection(db, root, sid)
-            return None
-        tid = result["turn"]["id"]
-        db.execute("UPDATE turns SET drained_json=?, extra_json=? WHERE session_id=? AND id=?",
-                   (dumps([item["seq"] for item in group if item["seq"] is not None]),
-                    dumps({"delivery_id": first["delivery_id"]}) if first["delivery_id"] is not None else None,
-                    sid, tid))
-        result["turn"] = get_turn(root, sid, tid, conn=db)
-        _take_queued(db, sid, tid, group, result)
-        return result
-
-
 def _state(db, sid, defaults):
     sess = _select_one(db, "SELECT * FROM sessions WHERE id=?", sid)
     if not sess:
@@ -1369,17 +1128,17 @@ def _state(db, sid, defaults):
     turns = sorted({t["id"]: t for t in [*history, *inflight]}.values(), key=lambda t: t["turn_num"])
     busy_by_seat = {t["seat"]: t for t in inflight}
     busy_by_id = {t["id"]: t for t in inflight}
-    queues = _queue_by_seat(db, sid)
+    queues = defaultdict(list)
+    for item in _select_all(db, "SELECT * FROM turn_queue WHERE session_id=? ORDER BY CASE WHEN from_seat=? THEN 0 ELSE 1 END, id",
+                            sid, HUMAN):
+        queues[item["seat_id"]].append(_queue_view(item))
     seats = _select_all(db, "SELECT * FROM seats WHERE session_id=? ORDER BY created_at, id", sid)
     for seat in seats:
         active = busy_by_id.get(seat["running_turn"]) or busy_by_seat.get(seat["id"]) or {}
         status = active.get("status")
-        seat.update(created=seat["created_at"], receipt=seat["receipt_override"], queue=queues[seat["id"]],
+        seat.update(created=seat["created_at"], queue=queues[seat["id"]],
                     settling=status == "settling", running=status in ("running", "settling"),
-                    status=("running" if status in ("running", "settling") else "queued" if status else "idle"),
-                    waiting_on=active.get("waiting_on"))
-    markers = config.merge_defaults(defaults.get("markers", {}), sess["markers"] or {})
-    markers = {name: spec for name, spec in markers.items() if isinstance(spec, dict)}
+                    status=("running" if status in ("running", "settling") else "queued" if status else "idle"))
     last = rows[-1] if rows else {}
     return {"session": session, "seq": last.get("seq", 0), "last_ts": last.get("ts"), "seats": seats,
             "pins": [e for e in rows if e["kind"] == "pin"],
@@ -1389,11 +1148,17 @@ def _state(db, sid, defaults):
             "proposals": [e for e in rows if e.get("propose_state") is not None],
             "turns": turns, "inflight_turns": [t["id"] for t in inflight],
             "steps_head": db.execute("SELECT MAX(n) FROM steps WHERE session_id=?", (sid,)).fetchone()[0],
-            "lenses_rev": None, "markers": sorted(k for k, v in markers.items() if not v.get("act")),
-            "act_markers": sorted(k for k, v in markers.items() if v.get("act")),
-            "words": defaults.get("words", {}), "board_voice": defaults.get("act", {}).get("sender"),
+            "lenses_rev": None, "words": {**defaults.get("words", {}), "order": _order_words(defaults)},
             "transitions": {kind: {op: {"from": list(rule[0]), "to": rule[1]} for op, rule in ops.items()}
                             for kind, ops in TRANSITIONS.items()}}
+
+
+def _order_words(defaults):
+    """What the workbench calls an order's state, the reason of its last move, what keeps it queued and a check's
+    result: the same words the board itself uses (orders.words, jobs.words.results)."""
+    words = defaults["orders"]["words"]
+    return {"states": words["states"], "reasons": words["reasons"], "causes": words["causes"],
+            "checks": defaults["jobs"]["words"]["results"]}
 
 
 def get_state(hub_dir=None, session_id=None, *, conn=None):
@@ -1560,26 +1325,18 @@ def topology(hub_dir=None, session_id=None, *, conn=None):
     inflight = set(state["inflight_turns"])
     edges, nodes, artifacts, tasks = {}, [], {}, {}
     by_turn = {t["id"]: t for t in turns}
-    consumed = set()
-    for seat in state["seats"]:
-        for queued in seat["queue"]:
-            consumed.add((seat["id"], queued["seq"]))
-    for turn in turns:
-        if turn["trigger"] is not None:
-            consumed.add((turn["seat"], turn["trigger"]))
-        for seq in turn["drained"] or []:
-            consumed.add((turn["seat"], seq))
 
-    def edge(kind, sender, receiver, seq=None, tid=None, ts=None, live=False, held=False):
+    def edge(kind, sender, receiver, seq=None, tid=None, ts=None, live=False):
         item = edges.setdefault((kind, sender, receiver), {"kind": kind, "from": sender, "to": receiver,
                                                            "count": 0, "last_ts": None, "live": False})
         item["count"] += 1
         item["live"] |= live
         if not item["last_ts"] or ts and ts >= item["last_ts"]:
-            item.update(seq=seq, turn=tid, last_ts=ts, held=held)
+            item.update(seq=seq, turn=tid, last_ts=ts)
 
     for seat in state["seats"]:
         sid = seat["id"]
+        waiting = [item for item in seat["queue"] if item["taken_by"] is None]
         leases = [{**lease, "current": False} for lease in seat["past_leases"] or []]
         if (seat["lease"] or {}).get("handle"):
             leases.append({**seat["lease"], "current": True})
@@ -1588,27 +1345,23 @@ def topology(hub_dir=None, session_id=None, *, conn=None):
                       "created_by": seat.get("created_by"), "spawned_by_seq": seat.get("spawned_by_seq"),
                       "forked_from": seat["forked_from"], "leases": leases,
                       "running_turn": seat["running_turn"] if seat["status"] != "idle" else None,
-                      "waiting_on": seat["waiting_on"], "queue": [q["seq"] for q in seat["queue"]],
+                      "queue": [item["seq"] for item in waiting],
                       "open_asks": [e["seq"] for e in state["asks"] if e["from"] == sid and e["state"] == "open"],
                       "worklog_open": [e["seq"] for e in state["worklog"] if e["from"] == sid and e["state"] == "open"]})
         if seat["parent_seat"]:
             edge("spawn", seat["parent_seat"], sid, seat.get("spawned_by_seq"), ts=seat["created"])
         if (fork := seat["forked_from"] or {}).get("seat"):
             edge("fork", fork["seat"], sid, fork.get("seq"), ts=seat["created"])
-        for queued in seat["queue"]:
+        for queued in waiting:
             edge("dispatch", queued["from"], sid, queued["seq"], ts=queued["ts"], live=True)
 
     for turn in turns:
         tid, sid = turn["id"], turn["seat"]
-        if not turn["relay"]:
-            edge("dispatch", turn["trigger_from"] or HUMAN, sid, turn["trigger"], tid,
-                 turn["started"] or entries.get(turn["trigger"], {}).get("ts"), tid in inflight)
+        edge("dispatch", turn["trigger_from"] or HUMAN, sid, turn["trigger"], tid,
+             turn["started"] or entries.get(turn["trigger"], {}).get("ts"), tid in inflight)
         if turn["reply_seq"]:
-            paused = any(signal == "relay_held" or str(signal).startswith("relay_paused")
-                         for signal in turn["signals"] or [])
             for recipient in turn["reply_to"] or [turn["trigger_from"] or HUMAN]:
-                held = paused and recipient != HUMAN and (recipient, turn["reply_seq"]) not in consumed
-                edge("reply", sid, recipient, turn["reply_seq"], tid, turn["ended"], held=held)
+                edge("reply", sid, recipient, turn["reply_seq"], tid, turn["ended"])
 
     def task_of(tid, sid=None, label=""):
         turn = by_turn.get(tid, {})
@@ -1648,15 +1401,7 @@ def topology(hub_dir=None, session_id=None, *, conn=None):
 
 
 def _task_title(turn, entries, limit):
-    """What to call a turn's work: the first line of the prose nearest to it, what it was asked, else what it
-    answered. A receipt is a form, not prose: its first completed item stands in only when there is nothing else."""
-    def prose(entry):
-        return None if (entry.get("data") or {}).get("receipt") else entry.get("text")
-
-    def first_done(entry):
-        return next(iter(((entry.get("data") or {}).get("receipt") or {}).get("completed") or []), None)
-
     asked, answered = entries.get(turn.get("trigger")) or {}, entries.get(turn.get("reply_seq")) or {}
-    text = prose(asked) or prose(answered) or first_done(answered) or first_done(asked) or ""
+    text = asked.get("text") or answered.get("text") or ""
     return next((" ".join(line.split()) for line in text.splitlines() if line.strip()), "")[:limit]
 

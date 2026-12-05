@@ -10,6 +10,7 @@ Behaviour is steered by a directive line inside the prompt:  @@fake {"reply": ".
   usage        {"input":..,"cache_read":..,"cache_write":..,"output":..}
   new_handle   (agy dialect) report this conversation id even when resuming
   artifact     {"name": str, "content": str} -> written into $HARNESS_BOARD_OUT
+  mcp          [{"tool": name, "arguments": {...}}, ...] -> calls $HB_MCP_URL and records each JSON result
   cli          [[args…], …] -> each runs as `$HARNESS_BOARD_CLI args…` (stdout appended to calls/<turn>/cli.jsonl)
   chunks       ["text", …] -> emitted as separate text blocks (agy: deltas, text dialect: lines), chunk_sleep apart;
                the reply defaults to their concatenation
@@ -35,6 +36,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.request import Request, urlopen
 
 
 def arg(argv, flag):
@@ -160,6 +162,15 @@ def main():
     hold_at = int(directive.get('hold_before_chunk') or 0) if chunks else None
     if directive.get('hold') and hold_at in (None, 0):
         hold()
+    for request_id, call in enumerate(directive.get('mcp') or [], 1):
+        payload = {'jsonrpc': '2.0', 'id': request_id, 'method': 'tools/call',
+                   'params': {'name': call['tool'], 'arguments': call.get('arguments', {})}}
+        request = Request(os.environ['HB_MCP_URL'], json.dumps(payload).encode('utf-8'),
+                          {'Content-Type': 'application/json'})
+        with urlopen(request, timeout=30) as response:
+            result = json.load(response)
+        with (out / 'mcp.jsonl').open('a', encoding='utf-8') as log:
+            log.write(json.dumps(result) + '\n')
     for i, ch in enumerate(chunks):
         if i:
             time.sleep(float(directive.get('chunk_sleep') or 0))

@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 
-from ameharness import adapters, engine, facade, runner, store, workspace
+from ameharness import adapters, admission, engine, mail, store, work, workspace
 from ameharness.contracts import BoardError, HUMAN
 
 
@@ -20,7 +20,7 @@ NOW = datetime(2026, 12, 1, 12, tzinfo=timezone.utc).timestamp()
 
 
 @pytest.fixture
-def board(tmp_path_factory):
+def board(tmp_path_factory, monkeypatch):
     scratch = os.environ.get("ENGINE_TEST_TMP")
     if scratch:
         # Windows restricted tokens can lose access to pytest's mode-0700 directories.
@@ -32,6 +32,9 @@ def board(tmp_path_factory):
     cwd.mkdir()
     store.create_session(hub, "Engineering", cwd, session_id="main", lead_harness="codex")
     store.add_seat(hub, "main", "worker", "claude")
+    # The heartbeat tests observe admission and set the outcome themselves.
+    monkeypatch.setattr(work, "launch", lambda root, sid, started: None)
+    monkeypatch.setattr(work, "start_jobs", lambda root: None)
     return hub, cwd
 
 
@@ -40,75 +43,28 @@ def rows(hub, table):
         return [store.row_dict(row) for row in db.execute(f"SELECT * FROM {table}")]
 
 
-def project(hub, **kwargs):
-    return engine.create_project(hub, "main", "Deliver evidence", owner_seat="worker", **kwargs)["id"]
-
-
-def finish(hub, turn_id, *, status="done", receipt="done", exit_code=0, ended=NOW, usage=None):
+def admitted_turn(hub, seat, *, model=None, text=None):
     with store.write_transaction(hub) as db:
+        if model is not None:
+            db.execute("UPDATE seats SET model=? WHERE session_id='main' AND id=?", (model, seat))
+        sender = engine._SYSTEM if seat in ("curator", "critic") else HUMAN
+        seq = mail.send(db, hub, "main", sender=sender, to=seat, text=text)
+        started = admission.admit(db, hub, "main")
+        item, = started
+        assert item["seqs"] == [seq]
+        return store.get_turn(hub, "main", item["turn_id"], conn=db)
+
+
+def finish(hub, turn_id, *, status="done", exit_code=0, ended=NOW, usage=None):
+    with store.write_transaction(hub) as db:
+        mail.finish(db, hub, "main", turn_id=turn_id, died=False)
         turn = store.get_turn(hub, "main", turn_id, conn=db)
-        db.execute("UPDATE turns SET status=?, ended_at=?, exit_code=?, frozen_outcome_json=?, usage_json=? "
+        db.execute("UPDATE turns SET status=?, ended_at=?, exit_code=?, usage_json=? "
                    "WHERE session_id='main' AND id=?",
-                   (status, engine._stamp(ended), exit_code, store.dumps({"receipt_status": receipt}),
+                   (status, engine._stamp(ended), exit_code,
                     store.dumps(usage or {}), turn_id))
         db.execute("UPDATE seats SET running_turn=NULL WHERE session_id='main' AND id=? AND running_turn=?",
                    (turn["seat_id"], turn_id))
-
-
-def make_cont(hub, pid, kind="time", condition=None, *, cid="c1", seat="worker", attempt_id=None):
-    return engine.register_continuation(
-        hub, pid, seat, kind, condition if condition is not None else {"fire_at": NOW},
-        "Continue from the saved checkpoint", continuation_id=cid, attempt_id=attempt_id, actor=seat)
-
-
-def test_checkpoint_version_validation_and_owner_handoff(board):
-    hub, cwd = board
-    pid = project(hub, project_id="ship", acceptance=[{"criterion_id": "tests"}], stage="implement")
-    assert engine.get_project(hub, pid)["checkpoint_version"] == 0
-    evidence = engine.record_gate_evidence(hub, pid, "tests", "pytest", 1, cwd, output_tail="assertion failed")
-    first = engine.record_checkpoint(hub, pid, {"remaining_work": ["fix test"], "workspace": str(cwd),
-                                                "verified_steps": ["inspect failure"]}, expected_version=0)
-    second = engine.record_checkpoint(hub, pid, {"pending_changes": ["test.py"]}, expected_version=1,
-                                      owner_seat="lead", stage="handoff")
-    assert first["checkpoint"]["goal"] == "Deliver evidence"
-    assert second["checkpoint_version"] == 2
-    assert second["checkpoint"]["remaining_work"] == ["fix test"]
-    assert second["checkpoint"]["gate_evidence"][0]["id"] == evidence["id"]
-    assert (second["owner_seat"], second["stage"]) == ("lead", "handoff")
-    with pytest.raises(BoardError) as error:
-        engine.record_checkpoint(hub, pid, {"remaining_work": []}, expected_version=1)
-    assert error.value.status == 409
-    with pytest.raises(BoardError) as error:
-        engine.get_project(hub, pid, session_id="wrong")
-    assert error.value.status == 404
-
-
-def test_gate_evidence_is_immutable_and_its_workspace_step_is_rechecked(board):
-    hub, cwd = board
-    pid = project(hub, acceptance=[{"id": "tests", "command": "pytest"}])
-    source = cwd / "logic.py"
-    source.write_text("alpha", encoding="utf-8")
-    gate = engine.record_gate_evidence(hub, pid, "tests", "pytest", 0, cwd, evidence_id="g1")
-    snapshot = {key: gate[key] for key in ("input_manifest", "content_sha256")}
-    step, = rows(hub, "steps")
-    assert gate["input_manifest"] == {"cwd": str(cwd.resolve()), "step": step["n"]}
-    assert gate["verified_execution"] is False
-    assert engine.is_gate_valid(hub, gate["id"])
-    assert engine.close_project(hub, "main", pid)["blocking_reasons"] == ["unverified_gate"]
-    assert engine.record_gate_evidence(hub, pid, "tests", "pytest", 0, cwd, evidence_id="g1", **snapshot) == gate
-    source.write_text("omega changed", encoding="utf-8")
-    assert not engine.is_gate_valid(hub, gate["id"])
-    assert not engine.can_close_project(hub, pid)
-    with pytest.raises(BoardError) as error:
-        engine.record_gate_evidence(hub, pid, "tests", "pytest", 0, cwd, **snapshot)
-    assert error.value.status == 409
-    with pytest.raises(BoardError, match="immutable"):
-        engine.record_gate_evidence(hub, pid, "tests", "pytest", 0, cwd, evidence_id="g1")
-    assert rows(hub, "gate_evidence") == [gate]
-    newer = engine.record_gate_evidence(hub, pid, "tests", "pytest", 0, cwd)
-    assert engine.is_gate_valid(hub, newer["id"])
-    (cwd / "new.py").touch()
-    assert not engine.is_gate_valid(hub, newer["id"])
 
 
 def git(cwd, *args, data=None):
@@ -123,25 +79,6 @@ def update_head(cwd, message):
     object_id = git(cwd, "hash-object", "-t", "commit", "-w", "--stdin", data=raw.encode("ascii"))
     git(cwd, "update-ref", "HEAD", object_id)
     return object_id
-
-
-def test_a_commit_with_unchanged_file_contents_leaves_the_gate_current_and_can_close(board):
-    hub, cwd = board
-    git(cwd, "init")
-    source = cwd / "a.py"
-    source.write_text("1", encoding="utf-8")
-    git(cwd, "add", "a.py")
-    head = update_head(cwd, "base")
-    source.write_text("2", encoding="utf-8")
-    pid = project(hub, acceptance=["tests"])
-    gate = engine.run_project_gate(hub, "main", pid, criterion_id="tests", cwd=cwd, command="exit 0")
-    steps = rows(hub, "steps")
-    git(cwd, "add", "a.py")
-    assert update_head(cwd, "new head") != head
-    assert engine.is_gate_valid(hub, gate["id"])
-    assert not engine.get_project(hub, pid)["gate_evidence"][0]["stale"]
-    assert engine.close_project(hub, "main", pid)["closed"]
-    assert rows(hub, "steps") == steps
 
 
 def test_git_state_capsule_tracks_index_and_worktree(board):
@@ -171,43 +108,6 @@ def test_git_state_capsule_tracks_index_and_worktree(board):
     assert (index.read_bytes(), index.stat().st_mtime_ns) == before
     git(cwd, "checkout", "--detach", head)
     assert workspace.git_state_capsule(cwd)["branch"] is None
-
-
-def test_a_later_turn_leaves_a_check_valid_until_a_file_under_it_changes(board):
-    hub, cwd = board
-    git(cwd, "init", "-b", "work")
-    (cwd / "code.txt").write_text("work\n", encoding="utf-8")
-    git(cwd, "add", "code.txt")
-    head = update_head(cwd, "work")
-    store.add_seat(hub, "main", "reader", "claude", access="read")
-    pid = project(hub, acceptance=["tests"])
-
-    def settle(seat):
-        turn = store.admit_turn(hub, "main", seat, project_id=pid, attempt_id="work")["turn"]
-        finish(hub, turn["id"])
-        return turn["id"], engine.on_turn_finished(hub, "main", turn["id"])
-
-    work_id, work = settle("worker")
-    gate = engine.run_project_gate(hub, "main", pid, criterion_id="tests", cwd=cwd,
-                                   command=[sys.executable, "-c", "assert open('code.txt').read() == 'work\\n'"])
-    assert gate["passed"] and gate["turn_id"] == work_id
-    read_id, _ = settle("reader")
-    assert engine.on_turn_finished(hub, "main", read_id)["dedup"]
-    engine.record_checkpoint(hub, pid, {"next": "review"})
-    saved = engine.get_project(hub, pid)
-    assert saved["checkpoint"]["last_turn"]["turn_id"] == read_id
-    assert saved["checkpoint"]["git_capsule"] == workspace.git_state_capsule(cwd)
-    assert saved["checkpoint"]["git_capsule"]["head_commit"] == head
-    assert saved["checkpoint"]["gate_summary"] == [
-        {"criterion_id": "tests", "passed": True, "verified_execution": True}]
-    assert not saved["gate_evidence"][0]["stale"] and engine.can_close_project(hub, pid)
-
-    (cwd / "changed.txt").touch()
-    changed_id, _ = settle("reader")
-    saved = engine.get_project(hub, pid)
-    assert saved["checkpoint"]["last_turn"]["turn_id"] == changed_id
-    assert saved["checkpoint"]["git_capsule"]["untracked_files"] == ["changed.txt"]
-    assert saved["gate_evidence"][0]["stale"] and not engine.can_close_project(hub, pid)
 
 
 def test_turn_api_calls_migrate_and_deduplicate(board):
@@ -245,150 +145,6 @@ def test_turn_api_calls_migrate_and_deduplicate(board):
     assert [call["call_index"] for call in store.list_api_calls(legacy, "old", turn_id="t-1")] == [0, 1, 2]
     assert len(store.list_api_calls(legacy, "old")) == 4
     assert not store.list_api_calls(legacy, "different-session")
-
-
-@pytest.mark.parametrize("receipt", ["blocked", "invalid_receipt", "in_progress", None])
-def test_exit_zero_cannot_override_receipt(board, receipt):
-    hub, cwd = board
-    pid = project(hub, acceptance=["test"])
-    turn = store.admit_turn(hub, "main", "worker", project_id=pid, attempt_id="a")["turn"]
-    finish(hub, turn["id"], receipt=receipt)
-    settled = engine.on_turn_finished(hub, "main", turn["id"])
-    assert settled["checkpoint_version"] == 1
-    assert engine.on_turn_finished(hub, "main", turn["id"])["dedup"]
-    engine.record_gate_evidence(hub, pid, "test", "pytest", 0, cwd, attempt_id="a")
-    assert not engine.can_close_project(hub, pid)
-
-
-def test_closure_uses_latest_attempt_criterion_command_and_result(board):
-    hub, cwd = board
-    pid = project(hub, acceptance=[{"id": "qa", "command": "pytest"}])
-    turn = store.admit_turn(hub, "main", "worker", project_id=pid, attempt_id="new")["turn"]
-    finish(hub, turn["id"])
-    for command, code, attempt, reason in [
-        ("pytest", 0, "old", "missing_gate"), ("other test", 0, "new", "gate_mismatch"),
-        ("pytest", 0, "new", "unverified_gate"), ("pytest", 2, "new", "unverified_gate"),
-    ]:
-        engine.record_gate_evidence(hub, pid, "qa", command, code, cwd, attempt_id=attempt)
-        assert engine.close_project(hub, "main", pid)["blocking_reasons"] == [reason]
-    strict = cwd / "sub"
-    strict.mkdir()
-    engine.record_gate_evidence(hub, pid, "qa", "pytest", 0, strict, attempt_id="new")
-    assert engine.close_project(hub, "main", pid)["blocking_reasons"] == ["gate_mismatch"]
-
-
-def test_time_wait_restart_and_atomic_single_admission(board):
-    hub, _ = board
-    pid = project(hub)
-    registered = make_cont(hub, pid, condition={"fire_at": NOW + 10})
-    assert make_cont(hub, pid, condition={"fire_at": NOW + 10}) == registered
-    with pytest.raises(BoardError) as error:
-        make_cont(hub, pid, condition={"fire_at": NOW + 12})
-    assert error.value.status == 409
-    assert engine.fire_due_continuations(hub, "main", NOW) == []
-    assert rows(hub, "turns") == []
-    with ThreadPoolExecutor(max_workers=2) as threads:
-        results = list(threads.map(lambda _: engine.fire_due_continuations(hub, "main", NOW + 10), range(2)))
-    assert sum(map(len, results)) == 1
-    assert len(rows(hub, "turns")) == len(rows(hub, "deliveries")) == 1
-    assert engine.list_continuations(hub, pid, status="fired")[0]["id"] == registered["id"]
-    assert engine.get_project(hub, pid)["auto_turns_used"] == 1
-    assert engine.fire_due_continuations(hub, "main", NOW + 40) == []
-
-
-@pytest.mark.parametrize("busy", [False, True])
-def test_recovers_existing_delivery_receipt_even_while_paused(board, busy):
-    hub, _ = board
-    pid = project(hub)
-    row = make_cont(hub, pid)
-    if busy:
-        store.admit_turn(hub, "main", "worker")
-    store.admit_turn(hub, "main", "worker", text=row["prompt_text"], project_id=pid,
-                     from_seat=engine._SYSTEM, delivery_id=row["delivery_id"], separate=True)
-    engine.pause_project(hub, pid)
-    fired, = engine.fire_due_continuations(hub, "main", NOW)
-    assert fired["dedup"] and fired["queued"] is busy
-    assert len(rows(hub, "turn_queue")) == int(busy)
-    assert len(rows(hub, "turns")) == 1
-    assert engine.cancel_continuation(hub, pid, row["id"])["status"] == "fired"
-    assert engine.fire_due_continuations(hub, "main", NOW) == []
-
-
-def test_after_turn_self_registration_cancellation_and_checkpoint(board):
-    hub, _ = board
-    pid = project(hub)
-    turn = store.admit_turn(hub, "main", "lead", project_id=pid)["turn"]
-    keep = make_cont(hub, pid, "after_turn", {"turn_id": turn["id"]})
-    cancelled = make_cont(hub, pid, "after_turn", {"turn_id": turn["id"]}, cid="c2")
-    assert engine.cancel_continuation(hub, pid, cancelled["id"], actor="worker")["status"] == "cancelled"
-    assert engine.on_turn_finished(hub, "main", turn["id"], now=NOW)["fired"] == []
-    finish(hub, turn["id"], status="failed", receipt="failed", exit_code=1)
-    settled = engine.on_turn_finished(hub, "main", turn["id"], now=NOW)
-    assert [item["continuation_id"] for item in settled["fired"]] == [keep["id"]]
-    assert engine.get_project(hub, pid)["checkpoint"]["failed_attempts"][0]["turn_id"] == turn["id"]
-    assert engine.on_turn_finished(hub, "main", turn["id"], now=NOW)["fired"] == []
-
-
-def test_external_event_persists_while_paused_and_replay_never_duplicates(board):
-    hub, _ = board
-    pid = project(hub)
-    make_cont(hub, pid, "external_event", {"event": "training_completed", "event_id": "job-7"})
-    make_cont(hub, pid, cid="alarm")
-    engine.pause_project(hub, pid)
-    assert engine.emit_external_event(hub, "main", "training_completed", "job-8", now=NOW)["fired"] == []
-    for dedup in (False, True):
-        result = engine.emit_external_event(hub, "main", "training_completed", "job-7", now=NOW)
-        assert result == {"dedup": dedup, "fired": []}
-    assert not rows(hub, "turns")
-    engine.resume_project(hub, pid)
-    results = engine.fire_due_continuations(hub, "main", NOW)
-    assert {result["continuation_id"] for result in results} == {"c1", "alarm"}
-    assert len(rows(hub, "turns")) == len(rows(hub, "turn_queue")) == 1
-    assert engine.emit_external_event(hub, "main", "training_completed", "job-7", now=NOW)["fired"] == []
-    with pytest.raises(BoardError) as error:
-        engine.emit_external_event(hub, "main", "wrong", "job-7", now=NOW)
-    assert error.value.status == 409
-
-
-def test_explicit_event_id_reconciles_earlier_event_but_wildcard_waits(board):
-    hub, _ = board
-    pid = project(hub)
-    assert engine.emit_external_event(hub, "main", "build", "completed", project_id=pid, now=NOW)["fired"] == []
-    make_cont(hub, pid, "external_event", {"event": "build", "event_id": "completed"})
-    make_cont(hub, pid, "external_event", {"event": "build"}, cid="future")
-    fired, = engine.fire_due_continuations(hub, "main", NOW)
-    assert fired["continuation_id"] == "c1"
-    assert engine.list_continuations(hub, pid, status="pending")[0]["id"] == "future"
-
-
-def test_continuation_budgets_reserve_queue_and_explain_block_once(board):
-    hub, _ = board
-    pid = project(hub, max_auto_turns=1, max_retries=0)
-    busy = store.admit_turn(hub, "main", "worker", project_id=pid)["turn"]
-    make_cont(hub, pid, condition={"fire_at": NOW, "retry_of": busy["id"]}, cid="retry")
-    assert engine.fire_due_continuations(hub, "main", NOW) == []
-    assert "retry budget" in engine.list_continuations(hub, pid)[0]["condition"]["blocked_reason"]
-    make_cont(hub, pid)
-    make_cont(hub, pid, cid="c2")
-    fired, = engine.fire_due_continuations(hub, "main", NOW)
-    assert fired["queued"]
-    notes = [row for row in store.get_log(hub, "main") if row["kind"] == "note"]
-    assert any("automatic turn budget" in row["text"] for row in notes)
-    assert engine.fire_due_continuations(hub, "main", NOW + 2) == []
-    assert len(rows(hub, "turn_queue")) == 1
-    assert notes == [row for row in store.get_log(hub, "main") if row["kind"] == "note"]
-
-
-def test_configured_project_quota_and_reset(board):
-    hub, cwd = board
-    store.create_session(hub, "Limited", cwd, session_id="limited", lead_harness="codex",
-                         auto_cfg={"max_quota_ratio": 0.90})
-    pid = engine.create_project(hub, "limited", "Finish")["id"]
-    make_cont(hub, pid, seat="lead")
-    adapters.record_quota(hub, "codex", "codex", {"primary": {"used_percent": 91, "resets_at": NOW + 10}})
-    assert engine.fire_due_continuations(hub, "limited", NOW) == []
-    assert "quota" in engine.list_continuations(hub, pid)[0]["condition"]["blocked_reason"]
-    assert len(engine.fire_due_continuations(hub, "limited", NOW + 10)) == 1
 
 
 def hook(argv, **kwargs):
@@ -441,10 +197,10 @@ def test_hook_timeout_reaps_child_and_leaves_unrelated_process_alone(board):
         assert child_pid.exists()
         pid = int(child_pid.read_text())
         if os.name == "nt":
-            assert not engine.workspace.pid_alive(pid)
+            assert not workspace.pid_alive(pid)
         else:
             stat = Path(f"/proc/{pid}/stat")
-            assert not engine.workspace.pid_alive(pid) or stat.exists() and ") Z " in stat.read_text()
+            assert not workspace.pid_alive(pid) or stat.exists() and ") Z " in stat.read_text()
         assert unrelated.poll() is None
     finally:
         unrelated.kill()
@@ -464,16 +220,16 @@ def test_heartbeat_collect_ignores_meta_entries_and_turns_in_every_metric(board)
     store.append_entry(hub, "main", kind="pin", from_seat="critic", state="active", text="Hidden pin")
     store.append_entry(hub, "main", kind="pin", to=["critic"], state="active", text="Hidden meta context")
     store.append_entry(hub, "main", kind="pin", state="active", text="Hidden flags", data={"no_trigger_meta": True})
-    old = store.admit_turn(hub, "main", "worker")["turn"]
+    old = admitted_turn(hub, "worker")
     finish(hub, old["id"], ended=NOW - 3601, usage={"input": 400})
-    recent = store.admit_turn(hub, "main", "worker")["turn"]
+    recent = admitted_turn(hub, "worker")
     finish(hub, recent["id"], status="failed", exit_code=1, ended=NOW - 20, usage={"input": 30, "output": 5})
-    meta = store.admit_turn(hub, "main", "critic")["turn"]
+    meta = admitted_turn(hub, "critic")
     finish(hub, meta["id"], ended=NOW - 5, usage={"total_tokens": 90000})
-    store.admit_turn(hub, "main", "critic")
-    active = store.admit_turn(hub, "main", "lead", eta_min=1)["turn"]
+    admitted_turn(hub, "critic")
+    active = admitted_turn(hub, "lead")
     with store.write_transaction(hub) as db:
-        db.execute("UPDATE turns SET status='running', started_at=? WHERE session_id='main' AND id=?",
+        db.execute("UPDATE turns SET status='running', started_at=?, eta_min=1 WHERE session_id='main' AND id=?",
                    (engine._stamp(NOW - 80), active["id"]))
         db.execute("INSERT INTO turn_live_events (session_id, turn_id, ts) VALUES ('main', ?, ?)",
                    (active["id"], engine._stamp(NOW - 30)))
@@ -531,8 +287,10 @@ def duplicate_consensus(hub):
         store.append_entry(hub, "main", kind="pin", text="Same decision")
 
 
-def test_heartbeat_log_notices_cooldowns_and_meta_wake_are_independent(board):
+def test_heartbeat_log_notices_cooldowns_and_meta_wake_are_independent(board, monkeypatch):
     hub, _ = board
+    launched = []
+    monkeypatch.setattr(work, "launch", lambda root, sid, started: launched.extend(started))
     duplicate_consensus(hub)
     cfg = heartbeat_config()
     first = engine.run_heartbeat_once(hub, "main", NOW, cfg=cfg)
@@ -544,14 +302,19 @@ def test_heartbeat_log_notices_cooldowns_and_meta_wake_are_independent(board):
     wake, = third["wakes"]
     assert not third["notices"]  # the condition never went away, so it is not announced a second time
     turn = store.get_turn(hub, "main", wake["turn"]["id"])
-    assert turn["harness"] == "gemini-web" and turn["timeout_sec"] == 300
+    assert turn["harness"] == "gemini-web" and turn["fresh"] and turn["order_name"] is None
+    assert turn["trigger_from"] == engine._SYSTEM and turn["drained"] == [turn["trigger_seq"]]
     assert turn["no_relay"] and turn["no_trigger_meta"] and not turn["relay"]
     seat = next(seat for seat in rows(hub, "seats") if seat["id"] == wake["seat_id"])
     assert seat["access"] == "read" and seat["capabilities"] == []
-    assert "submit_pin_diff" in seat["mcp_tools"]
+    from ameharness import mcp_bridge
+
+    token = mcp_bridge.issue_turn_token(hub, "main", seat["id"], turn["id"])
+    assert "submit_pin_diff" in mcp_bridge.verify_turn_token(hub, token)["allowed_tools"]
     rendered, cursor, _, _ = engine.build_meta_turn_prompt(hub, "main", turn)
     request = next(row for row in store.get_log(hub, "main") if row["seq"] == cursor)
     assert rendered.strip() == request["text"] and rendered.startswith("# Consensus curator")
+    assert [item["turn_id"] for item in launched] == [turn["id"]]
     assert len(rows(hub, "heartbeat_log")) == 3
     assert engine.collect(hub, "main", NOW + 61)["turns"] == []
 
@@ -654,154 +417,20 @@ def test_critic_silent_limits_escalation_and_idempotent_settlement(board):
         with pytest.raises(BoardError):
             engine.process_critic_report(hub, "main", bad)
     add_meta(hub)
-    turn = store.admit_turn(hub, "main", "critic")["turn"]
+    turn = admitted_turn(hub, "critic")
     finish(hub, turn["id"])
     output = {"text": "Check copyright and billing.",
               "proposals": [{"text": "Pick a palette.", "category": "taste"}]}
     result = engine.on_turn_finished(hub, "main", turn["id"], output=json.dumps(output))
     assert result["meta_report"]["kind"] == "meta_report"
     assert result["meta_report"]["data"]["topics_requiring_human"] == ["budget", "legal", "taste"]
-    assert result["fired"] == []
     assert engine.on_turn_finished(hub, "main", turn["id"], output=output)["dedup"]
-    ask, report = store.get_log(hub, "main")
+    ask, report = [entry for entry in store.get_log(hub, "main") if entry["seq"] != turn["trigger"]]
     assert ask["kind"] == "ask" and report["kind"] == "meta_report"
     assert report["to"] == [HUMAN] and report["re"] == ask["seq"]
     assert report["data"]["propose"]["action"] == {
         "method": "POST", "path": "/entries", "body": {"kind": "note", "to": ["lead"], "text": report["text"],
                                                        "re": ask["seq"]}}
-
-
-def test_verified_gate_records_exit_and_the_latest_run_decides_closure(board):
-    hub, cwd = board
-    pid = project(hub, acceptance=["tests"])
-    turn = store.admit_turn(hub, "main", "worker", project_id=pid, attempt_id="a1")["turn"]
-    finish(hub, turn["id"])
-    engine.on_turn_finished(hub, "main", turn["id"])
-
-    def run(code, **kwargs):
-        return engine.run_project_gate(hub, "main", pid, criterion_id="tests", cwd=cwd,
-                                       command=[sys.executable, "-c", code], **kwargs)
-
-    failed = run("print('failed'); raise SystemExit(7)")
-    assert failed["exit_code"] == 7 and "failed" in failed["output_tail"]
-    assert engine.close_project(hub, "main", pid)["blocking_reasons"] == ["failed_gate"]
-    timeout = run("import time; time.sleep(5)", timeout_sec=.2)
-    assert timeout["timed_out"] and not timeout["passed"]
-    verified = run("print('x' * 70000); print('tail')")
-    assert verified["passed"] and verified["attempt_id"] == "a1" and verified["turn_id"] == turn["id"]
-    assert verified["output_tail"].rstrip().endswith("tail") and len(verified["output_tail"]) <= 65536
-    assert engine.can_close_project(hub, pid)
-    assert engine.close_project(hub, "main", pid)["status"] == "completed"
-    assert engine.close_project(hub, "main", pid)["closed"]
-
-
-def test_a_gate_that_writes_to_the_workspace_can_pass_and_uses_the_step_after_it_runs(board):
-    hub, cwd = board
-    pid = project(hub, acceptance=["tests"])
-    gate = engine.run_project_gate(hub, "main", pid, criterion_id="tests", cwd=cwd, command=[
-        sys.executable, "-c", "from pathlib import Path; Path('logic.txt').write_text('after'); print('wrote file')"])
-    changed, = rows(hub, "step_files")
-    assert changed["path"] == str((cwd / "logic.txt").resolve())
-    assert gate["input_manifest"] == {"cwd": str(cwd.resolve()), "step": changed["step_n"]}
-    assert gate["exit_code"] == 0 and "wrote file" in gate["output_tail"]
-    assert gate["verified_execution"] and gate["passed"] and not gate["stale"]
-    assert engine.is_gate_valid(hub, gate["id"])
-    assert engine.close_project(hub, "main", pid)["closed"]
-
-
-def test_close_probes_for_hand_edits_and_only_changes_under_the_gate_cwd_make_it_stale(board):
-    hub, cwd = board
-    scope, sibling = cwd / "parts", cwd / "parts-extra"
-    scope.mkdir()
-    sibling.mkdir()
-    source = scope / "logic.txt"
-    source.write_text("before", encoding="utf-8")
-    pid = project(hub, acceptance=[{"id": "tests", "cwd": scope.name}])
-    engine.record_checkpoint(hub, pid, {"next": "Review the checked files"})
-    gate = engine.run_project_gate(hub, "main", pid, criterion_id="tests", cwd=scope, command="exit 0")
-    (sibling / "logic.txt").write_text("elsewhere", encoding="utf-8")
-    workspace.probe(hub, "main")
-    assert engine.is_gate_valid(hub, gate["id"])
-    count = len(rows(hub, "steps"))
-    source.write_text("changed after the check", encoding="utf-8")
-    assert len(rows(hub, "steps")) == count
-    assert engine.close_project(hub, "main", pid)["blocking_reasons"] == ["stale_inputs"]
-    assert len(rows(hub, "steps")) > count
-    saved = engine.get_project(hub, pid)
-    assert saved["gate_evidence"][0]["stale"] and saved["checkpoint"]["stale"]
-    assert not engine.is_gate_valid(hub, gate["id"])
-
-
-def test_failed_turn_blocks_closure_and_force_is_explicit(board):
-    hub, cwd = board
-    pid = project(hub, acceptance=["test"])
-    turn = store.admit_turn(hub, "main", "worker", project_id=pid, attempt_id="a")["turn"]
-    finish(hub, turn["id"], status="failed", receipt="failed", exit_code=7)
-    engine.record_gate_evidence(hub, pid, "test", "echo done", 0, cwd, attempt_id="a")
-    refused = engine.close_project(hub, "main", pid)
-    assert not refused["closed"] and refused["blocking_reasons"] == ["failed_turn", "unverified_gate"]
-    forced = engine.close_project(hub, "main", pid, force=True)
-    assert forced["forced"] and forced["status"] == "completed"
-    assert engine.close_project(hub, "main", pid) == forced
-
-
-def test_command_text_gate_can_close_a_gate_only_project(board):
-    hub, cwd = board
-    pid = project(hub, acceptance=[{"id": "smoke", "command": "exit 0"}])
-    gate = engine.run_project_gate(hub, "main", pid, criterion_id="smoke", command="exit 0", cwd=cwd)
-    assert gate["exit_code"] == 0 and gate["passed"] and gate["verified_execution"]
-    assert engine.close_project(hub, "main", pid)["closed"]
-
-
-def test_pause_resume_reclaims_continuation_delivery_once(board, monkeypatch):
-    hub, _ = board
-    launched = []
-    monkeypatch.setattr(runner, "spawn_admitted", lambda _root, sid, result: launched.append((sid, result)))
-    pid = project(hub)
-    busy = store.admit_turn(hub, "main", "worker")["turn"]
-    continuation = make_cont(hub, pid)
-    queued, = engine.fire_due_continuations(hub, "main", NOW)
-    assert queued["queued_item"]["delivery_id"] == continuation["delivery_id"]
-    engine.pause_project(hub, pid)
-    finish(hub, busy["id"])
-    assert engine.reconcile_paused_queues(hub, "main") == []
-    assert store.get_queue(hub, "main", "worker")[0]["blocked_reason"] == "project_paused"
-    promoted, = engine.resume_project(hub, pid)["promoted"]
-    assert launched == [("main", promoted)] and not store.get_queue(hub, "main", "worker")
-    assert promoted["turn"]["delivery_id"] == continuation["delivery_id"]
-    retried = store.admit_turn(hub, "main", "worker", delivery_id=continuation["delivery_id"])
-    assert retried["dedup"] and retried["turn"]["id"] == promoted["turn"]["id"]
-    assert engine.fire_due_continuations(hub, "main", NOW + 10) == []
-
-
-def test_quota_guard_covers_dispatch_retry_wake_and_queue_promotion(board, monkeypatch):
-    hub, _ = board
-    monkeypatch.setenv("HARNESS_HUB_DIR", str(hub))
-    monkeypatch.setattr(runner, "spawn_admitted", lambda *_: None)
-    pid = project(hub, max_quota_ratio=.9)
-    busy = store.admit_turn(hub, "main", "worker")["turn"]
-    store.admit_turn(hub, "main", "worker", text="queued", from_seat="lead", project_id=pid,
-                     delivery_id="queued-1")
-    adapters.record_quota(hub, "claude", "claude", {"utilization": .9})
-    with pytest.raises(BoardError) as error:
-        store.admit_turn(hub, "main", "worker", from_seat="lead", project_id=pid)
-    assert error.value.extra["blocked_reason"] == "quota_exceeded"
-    assert engine.get_project(hub, pid)["blocked_reason"] == "quota_exceeded"
-    assert store.admit_turn(hub, "main", "worker", retry_of=busy["id"], project_id=pid)["blocked_reason"] == "quota_exceeded"
-    with store.write_transaction(hub) as db:
-        db.execute("INSERT INTO wakes (session_id,seat_id,project_id,fire_at,text,status,delivery_id) "
-                   "VALUES ('main','worker',?,?,'wake','pending','wake:guard')", (pid, time.time() - 30))
-    assert facade.fire_due_wakes("main") == []
-    assert rows(hub, "wakes")[0]["status"] == "pending"
-    assert rows(hub, "wakes")[0]["blocked_reason"] == "quota_exceeded"
-    finish(hub, busy["id"])
-    assert engine.reconcile_paused_queues(hub, "main") == []
-    assert store.get_queue(hub, "main", "worker")[0]["blocked_reason"] == "quota_exceeded"
-    adapters.record_quota(hub, "claude", "claude", {"utilization": .1})
-    promoted, = engine.fire_due_continuations(hub, "main", NOW)
-    assert promoted["turn"]["delivery_id"] == "queued-1"
-    assert len(facade.fire_due_wakes("main")) == 1
-    assert rows(hub, "wakes")[0]["status"] == "fired" and rows(hub, "wakes")[0]["blocked_reason"] is None
 
 
 def test_hub_health_hooks_claim_interval_once_across_sessions(board):
@@ -825,7 +454,7 @@ def test_meta_tool_evidence_and_invalid_stdout_share_settlement(board):
     add_meta(hub, role="curator")
     add_meta(hub)
     pin = store.append_entry(hub, "main", kind="pin", from_seat="lead", text="Review status", state="active")
-    curator = store.admit_turn(hub, "main", "curator")["turn"]
+    curator = admitted_turn(hub, "curator")
     with store.write_transaction(hub) as db:
         db.execute("INSERT INTO settle_effects VALUES (?,?,?,?,?,?,?)",
                    ("main", curator["id"], "mcp:submit_pin_diff", "submit_pin_diff", "done",
@@ -833,12 +462,12 @@ def test_meta_tool_evidence_and_invalid_stdout_share_settlement(board):
     finish(hub, curator["id"])
     report = engine.on_turn_finished(hub, "main", curator["id"], output="not JSON")["meta_report"]
     assert report["data"]["supersedes"] == [pin["seq"]]
-    critic = store.admit_turn(hub, "main", "critic")["turn"]
+    critic = admitted_turn(hub, "critic")
     store.append_entry(hub, "main", kind="note", from_seat="critic", text="Review the budget.",
                        data={"turn": critic["id"], "critique": True})
     finish(hub, critic["id"])
     assert engine.on_turn_finished(hub, "main", critic["id"])["meta_report"]["to"] == [HUMAN]
-    invalid = store.admit_turn(hub, "main", "critic")["turn"]
+    invalid = admitted_turn(hub, "critic")
     finish(hub, invalid["id"])
     result = engine.on_turn_finished(hub, "main", invalid["id"], output="resovle")
     assert result["error"]["message"] == "meta output must be JSON" and HUMAN in result["error_entry"]["to"]
@@ -853,19 +482,19 @@ def test_meta_tool_evidence_and_invalid_stdout_share_settlement(board):
 def test_heartbeat_stop_loss_thresholds(board, seat, model, text, threshold):
     hub, _ = board
     for attempt in range(1, threshold + 1):
-        turn = store.admit_turn(hub, "main", seat, model=model, text=text)["turn"]
-        finish(hub, turn["id"], receipt="blocked", ended=NOW + attempt)
+        turn = admitted_turn(hub, seat, model=model, text=text)
+        finish(hub, turn["id"], status="failed", exit_code=1, ended=NOW + attempt)
         metrics = engine.collect(hub, "main", NOW + attempt)
         assert metrics["fail_streak"]["threshold"] == threshold
         assert any(event["rule"] == "fail_streak" for event in engine.rules(metrics)) is (attempt == threshold)
-    other = store.admit_turn(hub, "main", "worker" if seat == "lead" else "lead")["turn"]
+    other = admitted_turn(hub, "worker" if seat == "lead" else "lead")
     finish(hub, other["id"], status="failed", exit_code=1, ended=NOW + 10)
     assert engine.collect(hub, "main", NOW + 10)["fail_streak"]["count"] == 1
 
 
 def test_heartbeat_reports_only_silence_past_ninety_seconds(board):
     hub, _ = board
-    turn = store.admit_turn(hub, "main", "lead")["turn"]
+    turn = admitted_turn(hub, "lead")
     with store.write_transaction(hub) as db:
         db.execute("UPDATE turns SET status='running', started_at=? WHERE id=?", (engine._stamp(NOW - 120), turn["id"]))
         db.execute("INSERT INTO turn_live_events (session_id,turn_id,ts) VALUES ('main',?,?)",
@@ -875,35 +504,14 @@ def test_heartbeat_reports_only_silence_past_ninety_seconds(board):
     assert (event["rule"], event["scope"], event["role"]) == ("turn_silence", turn["id"], None)
 
 
-def test_effect_admission_concurrency_cap_and_notice_tiers(board):
+def test_heartbeat_quiet_hours_preserve_notice_tier(board):
     hub, _ = board
-    store.add_seat(hub, "main", "w2", "claude")
-    store.add_seat(hub, "main", "w3", "codex")
-    with store.write_transaction(hub) as db:
-        db.execute("UPDATE sessions SET auto_cfg_json=? WHERE id='main'",
-                   (store.dumps({"max_concurrent_workers": 2}),))
-
-    ordinary = store.admit_turn(hub, "main", "worker", from_seat="lead", text="safe task")
-    assert ordinary["turn"]["seat_id"] == "worker" and not ordinary.get("approval_pending")
-    risky = store.admit_turn(hub, "main", "worker", from_seat="lead", text="publish release",
-                             effect_tier="external_side_effect")
-    assert risky["approval_pending"] and risky["approval"]["payload"]["effect_tier"] == "external_side_effect"
-
-    second = store.admit_turn(hub, "main", "w2", from_seat="lead", text="second task")
-    assert second["turn"]["seat_id"] == "w2"
-    third = store.admit_turn(hub, "main", "w3", from_seat="lead", text="third task")
-    assert third["queued"] and third["queued_item"]["blocked_reason"] == "concurrency_limit"
-
-    quiet_tick = engine.run_heartbeat_once(
-        hub, "main", datetime(2026, 12, 1, 23, 0, tzinfo=timezone.utc).timestamp(),
-        cfg={"quiet_hours": [22, 7], "utc_offset_min": 0, "notice_cooldown_sec": 0,
-             "rules": {"turn_silence": {"tier": "os_tray_alert"}}})
+    turn = admitted_turn(hub, "worker")
     with store.write_transaction(hub) as db:
         db.execute("UPDATE turns SET status='running', started_at=? WHERE id=?",
-                   (engine._stamp(datetime(2026, 12, 1, 22, 50, tzinfo=timezone.utc).timestamp()), ordinary["turn"]["id"]))
+                   (engine._stamp(datetime(2026, 12, 1, 22, 50, tzinfo=timezone.utc).timestamp()), turn["id"]))
     quiet_tick = engine.run_heartbeat_once(
         hub, "main", datetime(2026, 12, 1, 23, 0, tzinfo=timezone.utc).timestamp(),
         cfg={"quiet_hours": [22, 7], "utc_offset_min": 0, "notice_cooldown_sec": 0,
              "rules": {"turn_silence": {"tier": "os_tray_alert"}}})
     assert any(n["data"]["tier"] == "os_tray_alert" and n["data"]["quiet_suppressed"] for n in quiet_tick["notices"])
-

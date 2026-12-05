@@ -6,9 +6,8 @@ import json
 import os
 import time
 
-from . import config, store, workspace
+from . import admission, config, mail, store, work, workspace
 from .contracts import BoardError, HUMAN, PROPOSE_OPS, TRANSITIONS, now_iso
-from .markers import act_policy, acting_seats
 
 
 @contextmanager
@@ -56,38 +55,51 @@ def _mark(hub_dir, sid, body, sender, db):
         result["pin"] = store.append_entry(hub_dir, sid, kind="pin", from_seat=sender, to=["*"],
                                            re=seq, text=body.get("text") or target["text"],
                                            data={"source": seq}, conn=db)
-        settle_own(hub_dir, sid, result["pin"], db)
     if op == "veto" and body.get("run") and db.execute(
         "SELECT 1 FROM seats WHERE session_id=? AND id=?", (sid, target["from_seat"])
     ).fetchone():
-        result["turn"] = store.admit_turn(hub_dir, sid, target["from_seat"], re_seq=entry["seq"],
-                                         from_seat=sender, conn=db)
+        seat = target["from_seat"]
+        seq = send_message(db, hub_dir, sid, sender=sender, to=seat, text=entry["text"],
+                           refs=entry["refs"], re=entry["seq"])
+        result["started"] = admission.admit(db, hub_dir, sid)
+        result["turn"] = message_result(db, hub_dir, sid, seat, seq, result["started"])
     return result
 
 
-def settle_own(hub_dir, sid, entry, db, *, actors=None):
-    if entry["kind"] not in ("pin", "worklog"):
-        return
-    if actors is None:
-        session = store.row_dict(db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone())
-        actors = acting_seats(session, act_policy(session, hub_dir))
-    if entry["from"] in actors and entry["state"] in ("open", "proposed"):
-        store.mark_entry(hub_dir, sid, entry["seq"], "accept" if entry["kind"] == "pin" else "ack",
-                         from_seat=entry["from"], conn=db)
+def send_message(db, root, sid, *, sender, to, text, refs=None, kind="msg", data=None, re=None,
+                 delivery_id=None, fresh=False):
+    seq = mail.send(db, root, sid, sender=sender, to=to, text=text, refs=refs, kind=kind,
+                    data=data, delivery_id=delivery_id, fresh=fresh)
+    if re is not None:
+        # Preserve the entry reply and question transition in the message's transaction.
+        row = store._select_one(db, "SELECT * FROM entries WHERE session_id=? AND seq=?", sid, seq)
+        if row["re_seq"] is None:
+            reply = int(re)
+            db.execute("UPDATE entries SET re_seq=? WHERE session_id=? AND seq=?", (reply, sid, seq))
+            store._apply_entry_transition(db, sid, reply, row["kind"], sender, row["data"], row["ts"])
+    return seq
 
 
-def _admit(hub_dir, sid, seat, body, sender, db, delivery_id):
-    return store.admit_turn(hub_dir, sid, seat, text=body.get("text"), from_seat=sender,
-                            refs=body.get("refs"), re_seq=body.get("re"), model=body.get("model"),
-                            effort=body.get("effort"), fresh=bool(body.get("fresh")),
-                            timeout_sec=body.get("timeout_sec"), allow_prose=bool(body.get("allow_prose")),
-                            project_id=body.get("project_id"), attempt_id=body.get("attempt_id"),
-                            parent_turn=body.get("parent_turn"), hop=body.get("hop", 0),
-                            delivery_id=delivery_id, separate=bool(body.get("separate")),
-                            order_text=body.get("order_text"), conn=db)
+def run_message(db, root, sid, seat, body, sender, delivery_id=None):
+    if not db.execute("SELECT 1 FROM seats WHERE session_id=? AND id=?", (sid, seat)).fetchone():
+        raise BoardError("seat not found", 404)
+    text, refs, reply = body.get("text"), body.get("refs"), body.get("re")
+    if reply is not None and text is None and refs is None:
+        entry = store._select_one(db, "SELECT text, refs_json FROM entries WHERE session_id=? AND seq=?", sid, reply)
+        if entry:
+            text, refs = entry["text"], entry["refs"]
+    seq = send_message(db, root, sid, sender=sender, to=seat, text=text, refs=refs, re=reply,
+                       delivery_id=delivery_id, fresh=bool(body.get("fresh")))
+    return seq, admission.admit(db, root, sid)
 
 
-def do_action(hub_dir, session_id, action, body, *, conn=None, delivery_id=None, sender=None):
+def message_result(db, root, sid, seat, seq, started):
+    item = next((item for item in started if item["seat_id"] == seat and seq in item["seqs"]), None)
+    turn = store.get_turn(root, sid, item["turn_id"], conn=db) if item else None
+    return {"seq": seq, "seat": seat, "queued": turn is None, "turn": turn}
+
+
+def do_action(hub_dir, session_id, action, body, *, conn=None, delivery_id=None, sender=None, person=False):
     """Apply a file action. Database actions can join the caller's transaction."""
     from . import runner
 
@@ -102,34 +114,42 @@ def do_action(hub_dir, session_id, action, body, *, conn=None, delivery_id=None,
         return runner.stop(hub_dir, sid, body.get("seat"), body.get("turn"))
     with store.write_transaction(hub_dir, conn=conn) as db:
         if action != "stop":
-            if not db.execute("SELECT 1 FROM sessions WHERE id=? AND status='active'", (sid,)).fetchone():
+            session = store._select_one(db, "SELECT lead_seat FROM sessions WHERE id=? AND status='active'", sid)
+            if not session:
                 raise BoardError("session archived", 409)
         match action:
             case "entry" | "say":
+                if action == "say" and body.get("run", True):
+                    recipients = store._recipients(body.get("to"))
+                    if person and not recipients:
+                        recipients = [session["lead_seat"]]
+                    seats = {row["id"] for row in store._select_all(db, "SELECT id FROM seats WHERE session_id=?", sid)}
+                    targets = [seat for seat in dict.fromkeys(recipients) if seat in seats or seat == HUMAN]
+                    if person and any(seat not in targets for seat in recipients):
+                        raise BoardError("seat not found", 404)
+                    seq = send_message(db, hub_dir, sid, sender=sender, to=targets, text=body.get("text"),
+                                       refs=body.get("refs"), kind=body.get("kind") or "msg", data=body.get("data"),
+                                       re=body.get("re"), delivery_id=delivery_id)
+                    if recipients != targets:
+                        db.execute("UPDATE entries SET to_json=? WHERE session_id=? AND seq=?",
+                                   (store.dumps(recipients), sid, seq))
+                    entry = store._select_one(db, "SELECT * FROM entries WHERE session_id=? AND seq=?", sid, seq)
+                    started = admission.admit(db, hub_dir, sid)
+                    return {"entry": store._entry_view(entry), "started": started,
+                            "turns": [message_result(db, hub_dir, sid, seat, seq, started)
+                                      for seat in targets if seat != HUMAN]}
                 entry = store.append_entry(hub_dir, sid, kind=body.get("kind"), from_seat=sender,
                                            to=body.get("to"), re=body.get("re"), text=body.get("text"),
                                            refs=body.get("refs"), data=body.get("data"), conn=db)
                 if action == "entry":
-                    settle_own(hub_dir, sid, entry, db)
                     return entry
-                launches = []
-                if body.get("run", True):
-                    for target in dict.fromkeys(entry["to"]):
-                        if not db.execute("SELECT 1 FROM seats WHERE session_id=? AND id=?", (sid, target)).fetchone():
-                            continue
-                        try:
-                            with _action_unit(db):
-                                launches.append(_admit(hub_dir, sid, target,
-                                                       {**body, "text": None, "refs": None, "re": entry["seq"],
-                                                        "order_text": entry["text"]},
-                                                       sender, db, f"{delivery_id}:{target}" if delivery_id else None))
-                        except BoardError as error:
-                            launches.append({"seat": target, "error": str(error)})
-                return {"entry": entry, "turns": launches}
+                return {"entry": entry, "turns": []}
             case "mark":
                 return _mark(hub_dir, sid, body, sender, db)
             case "run":
-                return _admit(hub_dir, sid, body.get("seat"), body, sender, db, delivery_id)
+                seat = body.get("seat")
+                seq, started = run_message(db, hub_dir, sid, seat, body, sender, delivery_id)
+                return {**message_result(db, hub_dir, sid, seat, seq, started), "started": started}
             case "stop":
                 return {"stopped": runner.request_stop(hub_dir, sid, body.get("seat"), body.get("turn"), conn=db)}
             case "release":
@@ -230,13 +250,9 @@ def _resume_action(hub_dir, sid, action, result):
     if action == "stop":
         for tid in value["stopped"]:
             runner._finish_stop(hub_dir, sid, tid)
-    elif action == "run":
-        runner.spawn_admitted(hub_dir, sid, value)
-    elif action == "say":
-        for admission in value["turns"]:
-            runner.spawn_admitted(hub_dir, sid, admission)
-    elif action == "mark" and "turn" in value:
-        runner.spawn_admitted(hub_dir, sid, value["turn"])
+    elif "started" in value:
+        work.launch(hub_dir, sid, value["started"])
+        work.start_jobs(hub_dir)
 
 
 def ingest_inbox(hub_dir, session_id, *, min_age=0.2, partial_age=10):

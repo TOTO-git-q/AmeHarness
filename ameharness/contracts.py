@@ -1,4 +1,4 @@
-"""Shared identities, errors and admission rules."""
+"""Shared identities, errors."""
 
 from datetime import datetime, timezone
 
@@ -9,7 +9,6 @@ INFLIGHT_SQL = ", ".join("?" for _ in INFLIGHT)
 # and "did a seat do this" are each answered in one place instead of being guessed from labels.
 STEP_INVENTORY = "inventory"  # a folder listed for the first time: what was already there, not a change
 STEP_OUTSIDE = "baseline"     # changes found between turns that no turn made (someone edited by hand, a merge)
-STEP_TURN = "turn"            # changes a seat's turn made
 STEPS_NO_SEAT_WORK = (STEP_INVENTORY, STEP_OUTSIDE)
 
 
@@ -34,27 +33,6 @@ def entry_seq(text) -> int:
     return int(str(text).strip().removeprefix("#"))
 
 
-def can_coalesce(first, second) -> bool:
-    """Check two adjacent queue items before draining them into one turn."""
-    a, b = dict(first), dict(second)
-    if any(item.get("separate") or item.get("timeout_sec") is not None
-           or item.get("allow_prose") or item.get("fresh")
-           or item.get("retry_of") for item in (a, b)):
-        return False
-    return all(a.get(key) == b.get(key)
-               for key in ("session_id", "seat_id", "project_id", "attempt_id", "model", "effort"))
-
-
-def coalescible_prefix(items):
-    """Return the first FIFO group. Leave each later delivery for a separate claim."""
-    group = []
-    for item in items:
-        if group and not can_coalesce(group[-1], item):
-            break
-        group.append(item)
-    return group
-
-
 TRANSITIONS = {
     "pin": {"accept": (("proposed",), "active"), "unpin": (("active", "proposed"), "removed"),
             "dismiss": (("active", "proposed"), "removed"), "veto": (("proposed",), "removed")},
@@ -66,9 +44,3 @@ TRANSITIONS = {
              "dismiss": (("open",), "dismissed")},
 }
 PROPOSE_OPS = {"done": "done", "dismiss": "dismissed", "veto": "dismissed"}
-
-
-def admit_turn(hub_dir, session_id, seat_id, **kwargs):
-    """Use the store's shared admission transaction from a contract-level caller."""
-    from .store import admit_turn as admit
-    return admit(hub_dir, session_id, seat_id, **kwargs)

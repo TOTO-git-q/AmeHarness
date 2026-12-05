@@ -1,41 +1,41 @@
-"""Exercise the MCP bridge through its public transports and a real Wave A hub."""
+"""Exercise the HTTP MCP bridge against a temporary board database."""
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from io import BytesIO, StringIO
+from io import BytesIO
 import json
-import os
 from pathlib import Path
 import shutil
-import subprocess
-import sys
 import tempfile
-import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
-from ameharness import browser, config, engine, mcp_bridge as mcp, receipt as receipts, runner, store, workspace
-from ameharness.contracts import BoardError, HUMAN, now_iso
+from ameharness import admission, adapters, browser, config, facade, mail, mcp_bridge as mcp, orders, store
+from ameharness.contracts import BoardError, HUMAN
+from hub_server import Handler
 
 
-TOOLS = (
-    "read_pins", "read_entries", "read_metrics", "post_entry", "mark_entry", "propose_action",
-    "manage_seat", "dispatch_turn", "stop_seat", "submit_receipt", "submit_pin_diff", "submit_critique",
-    "register_continuation", "list_continuations", "cancel_continuation", "report_subtask_event",
-)
 SID = "session"
+SHARED = ("read_board", "say", "ask", "note", "mark", "show", "wake")
+TOOLS = {
+    "lead": (*SHARED, "job", "seat", "dispatch", "close", "send_back", "drop"),
+    "worker": (*SHARED, "hand_back"),
+    "advisor": SHARED,
+    "curator": ("read_pins", "read_entries", "read_metrics", "submit_pin_diff"),
+    "critic": ("read_pins", "read_entries", "read_metrics", "submit_critique"),
+}
 
 
 @pytest.fixture
 def hub(monkeypatch):
-    # Keep pytest's Windows temp ACL handling out of the database and child process fixtures.
+    # Inherit the temp root's ACL on Windows.
     root = Path(tempfile.gettempdir()).resolve()
     path = root / f"mcp-{uuid4().hex[:10]}"
     path.mkdir()
     monkeypatch.setenv("HARNESS_HUB_DIR", str(path))
     try:
-        store.create_session(path, "Board", path, session_id=SID, auto_cfg={"confirm_dispatch": True})
+        store.create_session(path, "Board", path, session_id=SID, trust=[HUMAN, "lead"])
         yield path
     finally:
         resolved = path.resolve()
@@ -43,13 +43,15 @@ def hub(monkeypatch):
             shutil.rmtree(config.native_path(resolved, force=True))
 
 
-def add_turn(hub, seat, tools=None, *, sid=SID, project_id=None, attempt_id="attempt-a", allow_prose=False,
-             harness="agy", **fields):
-    store.add_seat(hub, sid, seat, harness, mcp_tools=tools, **fields)
-    turn = store.admit_turn(hub, sid, seat, project_id=project_id, attempt_id=attempt_id,
-                            allow_prose=allow_prose)["turn"]
-    token = mcp.issue_turn_token(hub, sid, seat, turn["id"], attempt_id)
-    return turn, token
+def add_turn(hub, seat, *, sid=SID, attempt_id="attempt-a", harness="agy", **fields):
+    with store.write_transaction(hub) as db:
+        store.add_seat(hub, sid, seat, harness, conn=db, **fields)
+        mail.send(db, hub, sid, sender=HUMAN, to=seat, text="Start the turn", kind="wake")
+        started, = admission.admit(db, hub, sid)
+        turn_id = started["turn_id"]
+        db.execute("UPDATE turns SET attempt_id=? WHERE session_id=? AND id=?", (attempt_id, sid, turn_id))
+        turn = store.get_turn(hub, sid, turn_id, conn=db)
+    return turn, mcp.issue_turn_token(hub, sid, seat, turn_id, attempt_id)
 
 
 def write(hub, sql, *params):
@@ -66,12 +68,30 @@ def request(method, params=None, *, request_id=1):
     return {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}}
 
 
+def http(method, path, body=None, *, bearer=None):
+    # Feed the real handler a request without opening a listener.
+    data = json.dumps(body).encode() if body is not None else b""
+    headers = [f"{method} {path} HTTP/1.1", "Host: localhost", f"Content-Length: {len(data)}", "Connection: close"]
+    if bearer is not None:
+        headers.append(f"Authorization: Bearer {bearer}")
+    handler = Handler.__new__(Handler)
+    handler.rfile = BytesIO(("\r\n".join(headers) + "\r\n\r\n").encode() + data)
+    handler.wfile = BytesIO()
+    handler.connection = SimpleNamespace(settimeout=lambda _: None)
+    handler.server = SimpleNamespace(server_address=("127.0.0.1", 80))
+    handler.handle_one_request()
+    head, payload = handler.wfile.getvalue().split(b"\r\n\r\n", 1)
+    status, *fields = head.decode().split("\r\n")
+    return int(status.split()[1]), dict(field.split(": ", 1) for field in fields), payload
+
+
 def rpc(hub, token, method, params=None):
     return mcp.handle_http_rpc(hub, token, request(method, params))
 
 
-def call(hub, token, name, **arguments):
-    return rpc(hub, token, "tools/call", {"name": name, "arguments": arguments})
+def call(hub, token, tool, /, **arguments):
+    # positional-only: a tool may itself take an argument called name or tool
+    return rpc(hub, token, "tools/call", {"name": tool, "arguments": arguments})
 
 
 def result(reply, *, error=False):
@@ -88,40 +108,7 @@ def names(hub, token):
 
 @pytest.fixture
 def lead(hub):
-    return add_turn(hub, "lead", list(TOOLS), harness="codex")
-
-
-@pytest.fixture
-def receipt():
-    return {"status": "in_progress", "completed": ["整理済み"], "decisions": [], "artifacts": ["a.txt"],
-            "metrics": [{"name": "count", "value": 1.5}],
-            "commands": [{"cmd": "python -V", "exit_code": 0}, {"cmd": "pending", "exit_code": None}],
-            "blocker": ""}
-
-
-def test_catalog_and_frozen_preset_grants(hub, lead):
-    (hub / "defaults.json").write_text(json.dumps({"seat_presets": {"analyst": {
-        "mcp_tools": ["read_entries", "read_pins", "read_pins", "unrecognized"]
-    }}}), encoding="utf-8")
-    turn, token = add_turn(hub, "analysis", preset="analyst")
-    assert set(names(hub, lead[1])) == set(TOOLS)
-    catalog = rpc(hub, lead[1], "tools/list")["result"]["tools"]
-    assert len(catalog) == 16
-    for tool in catalog:
-        assert tool["description"] and tool["inputSchema"]["type"] == "object"
-    assert next(tool for tool in catalog if tool["name"] == "submit_receipt")["inputSchema"]["properties"][
-        "receipt"] == receipts.submission_schema(config.read_json(config.KIT / "receipt.schema.json"))
-    assert names(hub, token) == ["read_pins", "read_entries"]
-    assert call(hub, token, "submit_receipt")["error"]["code"] == -32003
-    write(hub, "UPDATE seats SET mcp_tools_json=? WHERE session_id=? AND id=?",
-          '["dispatch_turn"]', SID, "analysis")
-    assert mcp.issue_turn_token(hub, SID, "analysis", turn["id"]) == token
-    assert names(hub, token) == ["read_pins", "read_entries"]
-    assert call(hub, token, "dispatch_turn", seat_id="lead")["error"]["code"] == -32003
-    assert result(call(hub, token, "read_entries"))["entries"] == []
-    _, explicit = add_turn(hub, "explicit", [], preset="analyst")
-    _, default = add_turn(hub, "factory", preset="worker")
-    assert names(hub, explicit) == names(hub, default) == []
+    return add_turn(hub, "lead", harness="codex")
 
 
 def test_seat_attempt_session_and_hub_binding(hub, lead):
@@ -133,20 +120,23 @@ def test_seat_attempt_session_and_hub_binding(hub, lead):
         with pytest.raises(BoardError, match="binding"):
             mcp.issue_turn_token(hub, SID, seat, turn["id"], attempt)
     store.create_session(hub, "Other", hub, session_id="other")
-    other, their_token = add_turn(hub, "lead", ["read_entries"], sid="other")
+    other, their_token = add_turn(hub, "lead", sid="other")
     assert other["id"] == turn["id"] and their_token != token
-    store.append_entry(hub, "other", text="other session")
-    assert result(call(hub, token, "read_entries"))["entries"] == []
-    assert result(call(hub, their_token, "read_entries"))["entries"][0]["text"] == "other session"
+    store.append_entry(hub, "other", kind="pin", text="other session")
+    assert result(call(hub, token, "read_board", what="pins"))["pins"] == []
+    assert result(call(hub, their_token, "read_board", what="pins"))["pins"][0]["text"] == "other session"
     clone = hub / "clone"
     store.backup_hub_db(hub, clone)
     assert rpc(clone, token, "ping")["error"]["code"] == -32001
     assert rpc(hub, "invalid", "tools/list")["error"]["code"] == -32001
-    _, _ = add_turn(hub, "anon", ["read_entries"], attempt_id=None)
-    store.add_seat(hub, SID, HUMAN, "agy", mcp_tools=["read_entries"])
-    human_turn = store.admit_turn(hub, SID, HUMAN)["turn"]
+    _, _ = add_turn(hub, "anon", attempt_id=None)
+    # Mail never admits a human turn. Simulate an old row to test token issuance against that binding.
+    with store.write_transaction(hub) as db:
+        store.add_seat(hub, SID, HUMAN, "agy", conn=db)
+        store._insert(db, "turns", {"session_id": SID, "id": "t-human", "seat_id": HUMAN,
+                                    "status": "starting", "turn_num": 3})
     with pytest.raises(BoardError, match="binding"):
-        mcp.issue_turn_token(hub, SID, HUMAN, human_turn["id"])
+        mcp.issue_turn_token(hub, SID, HUMAN, "t-human")
 
 
 @pytest.mark.parametrize(("clause", "value"), [
@@ -155,6 +145,7 @@ def test_seat_attempt_session_and_hub_binding(hub, lead):
 ])
 def test_revocation_follows_turn_update_atomically(hub, lead, clause, value):
     turn, token = lead
+    before = store.get_log(hub, SID)
     with pytest.raises(RuntimeError, match="rollback"):
         with store.write_transaction(hub) as db:
             db.execute(f"UPDATE turns SET {clause}=? WHERE session_id=? AND id=?", (value, SID, turn["id"]))
@@ -165,27 +156,20 @@ def test_revocation_follows_turn_update_atomically(hub, lead, clause, value):
     persisted = rows(hub, "SELECT revoked, revoked_at FROM turn_tokens WHERE token=?", token)[0]
     assert persisted["revoked"] == 1 and persisted["revoked_at"]
     assert rpc(hub, token, "tools/list")["error"]["code"] == -32001
-    assert call(hub, token, "post_entry", text="too late")["error"]["code"] == -32001
-    assert store.get_log(hub, SID) == []
+    assert call(hub, token, "say", to=HUMAN, text="too late")["error"]["code"] == -32001
+    assert store.get_log(hub, SID) == before
 
 
-def test_manual_revocation_and_stop_seat(hub, lead):
-    # what happens to a stopped seat's queue is the runner's rule and is tested there (test_runner: the person's
-    # own messages carry on, other seats' are held)
-    turn, token = add_turn(hub, "worker", ["read_entries"])
-    assert result(call(hub, lead[1], "stop_seat", seat_id="worker")) == {"stop_requested": [turn["id"]]}
-    stopped = store.get_turn(hub, SID, turn["id"])
-    assert stopped["stop_requested"] == 1 and stopped["status"] == "stopped"
-    assert rpc(hub, token, "ping")["error"]["code"] == -32001
-    assert result(call(hub, lead[1], "stop_seat", seat_id="worker")) == {"stop_requested": []}
+def test_manual_revocation(hub, lead):
     assert mcp.revoke_turn_token(hub, session_id=SID, turn_id=lead[0]["id"]) == 1
     assert mcp.revoke_turn_token(hub, lead[1]) == 0
+    assert rpc(hub, lead[1], "ping")["error"]["code"] == -32001
     with pytest.raises(BoardError, match="revoked"):
         mcp.issue_turn_token(hub, SID, "lead", lead[0]["id"])
 
 
 def test_deleted_turn_and_archived_session_cannot_use_tokens(hub, lead):
-    turn, token = add_turn(hub, "worker", ["read_entries"])
+    turn, token = add_turn(hub, "worker")
     write(hub, "DELETE FROM turns WHERE session_id=? AND id=?", SID, turn["id"])
     assert rows(hub, "SELECT revoked FROM turn_tokens WHERE token=?", token) == [{"revoked": 1}]
     write(hub, "UPDATE sessions SET status='archived' WHERE id=?", SID)
@@ -204,281 +188,226 @@ def test_json_rpc_errors(hub, lead, body, code):
     assert reply["jsonrpc"] == "2.0" and reply["error"]["code"] == code
 
 
-def test_stdio_actual_entrypoint_keeps_stdout_protocol_only(hub, lead):
-    token = lead[1]
-    init = request("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
-                                  "clientInfo": {"name": "pytest", "version": "1"}}, request_id="init")
+@pytest.mark.parametrize("role", TOOLS)
+def test_a_turns_token_lists_exactly_its_roles_tools_by_path_and_by_bearer(hub, role):
+    fields = {"mcp_tools": ["report_subtask_event"]}
+    if role in ("curator", "critic"):
+        fields.update(preset=role, role="advisor")
+    elif role == "advisor":
+        fields["role"] = role
+    turn, token = add_turn(hub, role, **fields)
+    for path, bearer in [(f"/api/mcp/{token}", None), ("/api/mcp", token)]:
+        status, headers, body = http("POST", path, request("tools/list"), bearer=bearer)
+        assert status == 200
+        assert headers["Mcp-Session-Id"] == turn["id"]
+        assert headers["Content-Type"] == "application/json"
+        catalog = json.loads(body)["result"]["tools"]
+        assert tuple(tool["name"] for tool in catalog) == TOOLS[role]
+        assert all(tool["description"] and tool["inputSchema"]["type"] == "object" for tool in catalog)
+
+    (hub / "defaults.json").write_text(json.dumps({"mcp": {"roles": {role: []}}}), encoding="utf-8")
+    write(hub, "UPDATE seats SET mcp_tools_json='[]' WHERE session_id=? AND id=?", SID, role)
+    assert mcp.issue_turn_token(hub, SID, role, turn["id"]) == token
+    assert tuple(names(hub, token)) == TOOLS[role]
+
+
+def test_get_is_405_delete_is_200_and_notifications_get_202(hub, lead):
+    turn, token = lead
+    before = store.get_log(hub, SID)
     initialized = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-    post = request("tools/call", {"name": "post_entry", "arguments": {"text": "黒板"}}, request_id=3)
-    no_reply_post = {key: value for key, value in post.items() if key != "id"}
-    batch = [initialized, request("ping", request_id=2)]
-    messages = [init, initialized, no_reply_post, batch, post]
-    raw = b"\n".join(json.dumps(msg, ensure_ascii=False).encode() for msg in messages) + b"\n{\n"
-    child = subprocess.run([sys.executable, "-B", "-m", "ameharness.mcp_bridge"], input=raw, capture_output=True,
-                           env={**os.environ, "HARNESS_MCP_TURN_TOKEN": token}, timeout=15, check=True)
-    assert child.stderr == b""
-    assert token.encode() not in child.stdout
-    output = [json.loads(line) for line in child.stdout.splitlines()]
-    assert len(output) == 4
-    assert output[0]["id"] == "init" and output[0]["result"]["protocolVersion"] == "2024-11-05"
-    assert [reply["id"] for reply in output[1]] == [2]
-    assert result(output[2])["text"] == "黒板"
-    assert output[3]["error"]["code"] == -32700
-    assert len(store.get_log(hub, SID)) == 1
-    assert mcp.handle_http_rpc(hub, token, initialized) is None
-    stdout = StringIO()
-    mcp.serve_stdio(hub, token, stdin=BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'), stdout=stdout)
-    assert json.loads(stdout.getvalue())["result"] == {}
+    say = {"jsonrpc": "2.0", "method": "tools/call",
+           "params": {"name": "say", "arguments": {"to": HUMAN, "text": "no write"}}}
+    for path, bearer in [(f"/api/mcp/{token}", None), ("/api/mcp", token)]:
+        for method, status, body in [("GET", 405, None), ("DELETE", 200, None),
+                                     ("POST", 202, initialized), ("POST", 202, [initialized, say])]:
+            code, headers, payload = http(method, path, body, bearer=bearer)
+            assert (code, headers["Content-Length"], payload) == (status, "0", b"")
+        batch = [initialized, request("initialize", {"protocolVersion": "2025-03-26"}), request("ping", request_id=2)]
+        code, headers, payload = http("POST", path, batch, bearer=bearer)
+        assert (code, headers["Mcp-Session-Id"]) == (200, turn["id"])
+        init, ping = json.loads(payload)
+        assert init["result"]["protocolVersion"] == "2025-03-26"
+        assert ping["id"] == 2 and ping["result"] == {}
+    assert store.get_log(hub, SID) == before
 
 
-def test_read_write_entries_pins_metrics_and_marks(hub, lead):
-    token = lead[1]
-    private = store.append_entry(hub, SID, from_seat="someone", to=["other", "*"], text="secret",
-                                 data={"untrusted": True})
-    first = store.append_entry(hub, SID, kind="pin", text="a pinned fact")
-    task = store.append_entry(hub, SID, kind="ask", text="please check")
-    mine = store.append_entry(hub, SID, from_seat="worker", to=["lead"], text="for the lead",
-                              data={"untrusted": True})
-    _, worker_token = add_turn(hub, "worker", ["read_entries"], metrics={"tokens": 0})
-    posted = result(call(hub, token, "post_entry", text="updated", kind="note", supersedes=[first["seq"], task["seq"]]))
-    assert posted["from"] == "lead" and posted["data"]["supersedes"] == [first["seq"], task["seq"]]
-    failure = result(call(hub, token, "post_entry", text="x", supersedes=[private["seq"]]), error=True)
-    assert failure["status"] == 404 and "secret" not in json.dumps(failure)
-    assert result(call(hub, token, "read_pins"))["pins"] == [first]
-    seen = result(call(hub, token, "read_entries", limit=2))
-    assert seen == {"entries": [first, task], "next_after": task["seq"]}
-    seen = result(call(hub, token, "read_entries", after=task["seq"]))
-    assert seen["entries"] == [mine, posted]
-    assert mine in result(call(hub, worker_token, "read_entries"))["entries"]
-    assert private not in result(call(hub, worker_token, "read_entries"))["entries"]
-    assert result(call(hub, token, "read_metrics", seat_id="worker"))["seats"] == {"worker": {"tokens": 0}}
-    write(hub, "INSERT INTO heartbeat_log(session_id, ts, metrics_json) VALUES(?,?,?)", SID, now_iso(), '{"n":2}')
-    assert result(call(hub, token, "read_metrics"))["heartbeat"]["metrics"] == {"n": 2}
-    marked = result(call(hub, token, "mark_entry", seq=task["seq"], op="resolve", text="checked"))
-    assert marked["kind"] == "mark" and marked["data"]["op"] == "resolve"
-    target = store.get_log(hub, SID, after=first["seq"], limit=1)[0]
-    assert target["state"] == "resolved" and target["text"] == task["text"]
-    assert result(call(hub, token, "mark_entry", seq=task["seq"], op="resolve"), error=True)["status"] == 409
-    assert result(call(hub, token, "post_entry", text="x", **{"from": HUMAN}), error=True)["status"] == 400
-
-
-def test_untrusted_prose_stays_with_author_and_recipients(hub, lead):
-    _, restricted = add_turn(hub, "restricted", ["post_entry"], preset="worker")
-    assert result(call(hub, restricted, "post_entry", text="raw"), error=True)["status"] == 403
-    _, allowed = add_turn(hub, "allowed", ["post_entry", "read_entries"], allow_prose=True, preset="worker")
-    _, outsider = add_turn(hub, "outsider", ["read_entries", "read_pins"], scope="all")
-    entry = result(call(hub, allowed, "post_entry", text="explicit recipients only", to=["lead", "*"]))
-    assert entry["data"]["untrusted"] is True
-    assert result(call(hub, lead[1], "read_entries"))["entries"] == [entry]
-    assert result(call(hub, allowed, "read_entries"))["entries"] == [entry]
-    assert result(call(hub, outsider, "read_entries"))["entries"] == []
-    store.append_entry(hub, SID, kind="pin", state="active", from_seat="allowed", to=["lead"],
-                       text="private pin", data={"untrusted": True})
-    assert result(call(hub, outsider, "read_pins"))["pins"] == []
-
-
-def test_manage_seat_and_meta_review_tools(hub, lead):
-    token = lead[1]
-    created = result(call(hub, token, "manage_seat", op="add", seat_id="review", harness="agy", preset="critic",
-                          mcp_tools=["submit_pin_diff", "submit_critique", "propose_action"]))["seat"]
-    assert created["access"] == "read" and created["preset"] == "critic"
-    assert result(call(hub, token, "manage_seat", op="update", seat_id="review", label="Reviewer"))[
-        "seat"]["label"] == "Reviewer"
-    row = rows(hub, "SELECT receipt_override, auto_policy_json FROM seats WHERE id='review'")[0]
-    assert row["receipt_override"] == "json" and row["auto_policy"]["meta"] is True
-    turn = store.admit_turn(hub, SID, "review")["turn"]
-    reviewer = mcp.issue_turn_token(hub, SID, "review", turn["id"])
-    pin = store.append_entry(hub, SID, kind="pin", text="before")
-    diff = result(call(hub, reviewer, "submit_pin_diff", add=["new"], remove=[pin["seq"]], reason="outdated"))
-    assert diff["data"]["pin_diff"] == {"add": ["new"], "remove": [pin["seq"]]}
-    assert diff["to"] == [HUMAN] and diff["data"]["propose"]["kind"] == "pin_diff"
-    assert diff["data"]["propose"]["action"]["path"] == "/entries"
-    removal = result(call(hub, reviewer, "submit_pin_diff", remove=[pin["seq"]]))
-    assert removal["data"]["propose"]["action"] == {
-        "method": "POST", "path": "/mark", "body": {"re": pin["seq"], "op": "unpin"}}
-    assert diff["propose_state"] == "open" and result(call(hub, token, "read_pins"))["pins"] == [pin]
-    critique = result(call(hub, reviewer, "submit_critique", text="missing evidence", re_seq=pin["seq"]))
-    assert critique["to"] == ["lead"] and critique["data"]["critique"] is True
-    proposal = result(call(hub, reviewer, "propose_action", action="dispatch", payload={"seat_id": "lead"}))
-    assert proposal["data"]["propose"]["payload"] == {"seat_id": "lead"}
-    assert proposal["to"] == [HUMAN]
-    assert proposal["data"]["propose"]["action"] == {"method": "POST", "path": "/seats/lead/run", "body": {}}
-    structured = {"method": "PATCH", "path": "/session", "body": {"title": "New title"}}
-    assert result(call(hub, reviewer, "propose_action", action=structured))["data"]["propose"]["action"] == structured
-    assert len(rows(hub, "SELECT id FROM turns")) == 2
-    assert result(call(hub, token, "manage_seat", op="remove", seat_id="review"), error=True)["status"] == 409
-    assert result(call(hub, token, "manage_seat", op="add", seat_id=HUMAN, harness="agy"), error=True)["status"] == 403
-    _, limited = add_turn(hub, "limited", ["manage_seat"])
-    assert result(call(hub, limited, "manage_seat", op="update", seat_id="limited", mcp_tools=["dispatch_turn"]),
-                  error=True)["status"] == 403
-    result(call(hub, token, "manage_seat", op="add", seat_id="idle", harness="agy"))
-    assert result(call(hub, token, "manage_seat", op="remove", seat_id="idle")) == {"removed": "idle"}
-
-
-@pytest.mark.parametrize(("field", "value", "path"), [
-    ("status", "inflight", "$.receipt.status"), ("metrics", [{"name": "a", "value": True}], "$.receipt.metrics[0].value"),
-    ("commands", [{"cmd": "x", "exit_code": 1.5}], "$.receipt.commands[0].exit_code"),
-    ("artifacts", [123], "$.receipt.artifacts[0]"), ("extra", [], "$.receipt.extra"),
-])
-def test_invalid_receipt_gives_field_error_and_can_be_corrected(hub, receipt, field, value, path):
-    turn, token = add_turn(hub, "worker", ["submit_receipt", "read_pins"], preset="worker", receipt_override="json")
-    reply = result(call(hub, token, "submit_receipt", receipt={**receipt, field: value}), error=True)
-    assert path in reply["message"]
-    missing = dict(receipt)
-    del missing["blocker"]
-    assert "$.receipt.blocker: required" in result(call(hub, token, "submit_receipt", receipt=missing),
-                                                     error=True)["message"]
-    assert store.get_log(hub, SID) == []
-    assert result(call(hub, token, "submit_receipt", receipt=receipt), error=True)["status"] == 409
-    write(hub, "UPDATE turns SET status='running' WHERE id=?", turn["id"])
-    receipt |= {"host_verified": False, "target_env": "windows"}
-    assert result(call(hub, token, "submit_receipt", receipt=receipt)) == {"ok": True, "dedup": False}
-    assert rows(hub, "SELECT turn_id, effect_key, result_json FROM settle_effects") == [
-        {"turn_id": turn["id"], "effect_key": "receipt:submit",
-         "result": {"attempt_id": "attempt-a", "receipt": receipt}}]
-    assert result(call(hub, token, "submit_receipt", receipt=receipt))["dedup"] is True
-    assert result(call(hub, token, "submit_receipt", receipt={**receipt, "status": "failed"}), error=True)["status"] == 409
-    assert result(call(hub, token, "read_pins")) == {"pins": []}
-    assert store.get_log(hub, SID) == []
-    write(hub, "UPDATE turns SET extra_json=? WHERE id=?", '{"receipt_pin_closed":true}', turn["id"])
-    assert result(call(hub, token, "submit_receipt", receipt=receipt), error=True)["status"] == 409
-
-
-def test_concurrent_receipts_pin_once_and_new_attempt_can_submit(hub, receipt):
-    turn, token = add_turn(hub, "worker", ["submit_receipt"], receipt_override="json")
-    write(hub, "UPDATE turns SET status='running' WHERE id=?", turn["id"])
-
-    def submit(_):
-        return result(call(hub, token, "submit_receipt", receipt=receipt))
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        responses = list(pool.map(submit, range(6)))
-    assert sum(not response["dedup"] for response in responses) == 1
-    assert len(rows(hub, "SELECT * FROM settle_effects")) == 1
-    with pytest.raises(BoardError, match="does not own"):
-        receipts.pin_receipt(hub, SID, turn["id"], receipt, attempt_id="retry")
-    write(hub, "UPDATE turns SET attempt_id='retry' WHERE id=?", turn["id"])
-    assert call(hub, token, "submit_receipt", receipt=receipt)["error"]["code"] == -32001
-    retry_token = mcp.issue_turn_token(hub, SID, "worker", turn["id"], "retry")
-    assert result(call(hub, retry_token, "submit_receipt", receipt={**receipt, "status": "done"}))["dedup"] is False
-    assert rows(hub, "SELECT result_json FROM settle_effects")[0]["result"]["attempt_id"] == "retry"
+def test_a_token_stops_working_when_its_turn_ends(hub, lead):
+    turn, token = lead
     with store.write_transaction(hub) as db:
-        db.execute("UPDATE turns SET status='done' WHERE session_id=? AND id=?", (SID, turn["id"]))
-        db.execute("UPDATE seats SET running_turn=NULL WHERE session_id=? AND id='worker'", (SID,))
-    retry = store.admit_turn(hub, SID, "worker", attempt_id="retry")["turn"]
-    write(hub, "UPDATE turns SET status='running' WHERE id=?", retry["id"])
-    new_token = mcp.issue_turn_token(hub, SID, "worker", retry["id"], "retry")
-    assert result(call(hub, new_token, "submit_receipt", receipt=receipt))["dedup"] is False
-    assert len(rows(hub, "SELECT * FROM settle_effects")) == 2
+        orders.turn_ended(db, hub, SID, turn_id=turn["id"], how="normal")
+    assert http("POST", f"/api/mcp/{token}", request("tools/list"))[0] == 401
+    assert http("POST", "/api/mcp", request("tools/list"), bearer=token)[0] == 401
 
 
-def test_dispatch_and_human_approval_share_atomic_admission(hub, lead, monkeypatch):
-    monkeypatch.setattr(runner, "spawn_admitted", lambda *_: None)
-    token = lead[1]
-    store.add_seat(hub, SID, "worker", "agy")
-    project = store.create_project(hub, SID, "Goal", max_auto_turns=2)
-    options = {"seat_id": "worker", "text": "Build", "project_id": project["id"], "attempt_id": "build-a",
-               "delivery_id": "build", "eta_min": 1.5, "allow_prose": True, "separate": True, "timeout_sec": 23,
-               "fresh": True, "model": "one", "effort": "medium"}
-    pending = result(call(hub, token, "dispatch_turn", **options))
-    approval_id = pending["approval"]["id"]
-    assert pending["approval_pending"] and pending["approval"]["requester_seat"] == "lead"
-    assert all(pending["approval"]["payload"][key] == value for key, value in options.items())
-    assert result(call(hub, token, "dispatch_turn", **options))["dedup"] is True
-    assert result(call(hub, token, "dispatch_turn", **options, allow_approval_bypass=True), error=True)["status"] == 400
-    assert result(call(hub, token, "dispatch_turn", **options, from_seat=HUMAN), error=True)["status"] == 400
-    assert call(hub, token, "decide_approval", approval_id=approval_id)["error"]["code"] == -32003
-    with pytest.raises(BoardError, match="only the human"):
-        mcp.decide_approval(hub, SID, approval_id, "approve", "lead")
-    assert rows(hub, "SELECT id FROM turns WHERE seat_id='worker'") == []
-    assert store.get_log(hub, SID) == []
-    with pytest.raises(BoardError, match="not found"):
-        mcp.decide_approval(hub, "other", approval_id, "approve", HUMAN)
-    write(hub, "UPDATE projects SET paused=1 WHERE id=?", project["id"])
-    with pytest.raises(BoardError, match="project paused"):
-        mcp.decide_approval(hub, SID, approval_id, "approve", HUMAN)
-    assert rows(hub, "SELECT status FROM deliveries WHERE delivery_id='build'") == [{"status": "approval_pending"}]
-    assert rows(hub, "SELECT status FROM approvals WHERE id=?", approval_id) == [{"status": "pending"}]
-    write(hub, "UPDATE projects SET paused=0 WHERE id=?", project["id"])
-    approval = mcp.decide_approval(hub, SID, approval_id, "approve", HUMAN)
-    assert approval["approval"]["decided_by"] == HUMAN
-    turn = approval["turn"]
-    assert turn["trigger_from"] == "lead" and turn["parent_turn"] == lead[0]["id"]
-    for key in ("project_id", "attempt_id", "eta_min", "allow_prose", "timeout_sec", "fresh", "model", "effort"):
-        assert turn[key] == options[key]
-    assert mcp.decide_approval(hub, SID, approval_id, "approved", HUMAN)["dedup"] is True
-    with pytest.raises(BoardError, match="already been decided"):
-        mcp.decide_approval(hub, SID, approval_id, "reject", HUMAN)
-    assert result(call(hub, token, "dispatch_turn", **options))["turn"]["id"] == turn["id"]
-
-    queued = result(call(hub, token, "dispatch_turn", **{**options, "delivery_id": "queued"}))["approval"]
-    queued = mcp.decide_approval(hub, SID, queued["id"], "approve", HUMAN)
-    assert queued["queued"] and queued["queued_item"]["separate"] == 1
-    assert store.get_queue(hub, SID, "worker")[0]["eta_min"] == 1.5
-    assert store.get_queue(hub, SID, "worker")[0]["project_id"] == project["id"]
-
-    reject = result(call(hub, token, "dispatch_turn", **{**options, "delivery_id": "rejected"}))["approval"]
-    decided = mcp.decide_approval(hub, SID, reject["id"], "reject", HUMAN)
-    assert decided["rejected"] and decided["approval"]["status"] == "rejected"
-    assert mcp.decide_approval(hub, SID, reject["id"], "reject", HUMAN)["dedup"] is True
-    assert result(call(hub, token, "dispatch_turn", **{**options, "delivery_id": "rejected"}))["rejected"] is True
-    _, other = add_turn(hub, "other", ["dispatch_turn"])
-    assert result(call(hub, other, "dispatch_turn", **options), error=True)["status"] == 409
-    assert len(store.get_queue(hub, SID, "worker")) == 1
-    assert [(entry["from"], entry["text"]) for entry in store.get_log(hub, SID)] == [("lead", "Build")] * 2
+def test_say_from_a_worker_reaches_the_leads_inbox(hub, lead):
+    _, token = add_turn(hub, "worker")
+    before = store.get_log(hub, SID)
+    assert result(call(hub, token, "say", to=["lead", "missing"], text="ignored"), error=True)["status"] == 404
+    assert store.get_log(hub, SID) == before
+    sent = result(call(hub, token, "say", to="lead", text="ready"))
+    with closing(store.connect(hub)) as db:
+        message, = mail.waiting(db, SID, seat_id="lead")
+        assert (message["from"], message["text"], message["seq"]) == ("worker", "ready", sent["seq"])
+    messages = result(call(hub, lead[1], "read_board", what="messages"))["messages"]
+    assert [entry["seq"] for entry in messages] == [sent["seq"]]
+    assert result(call(hub, lead[1], "read_board", what="messages", since=sent["seq"]))["messages"] == []
+    assert result(call(hub, token, "read_board", what="messages"))["messages"] == []
 
 
-def test_dispatch_without_gate_obeys_project_budget(hub, lead, monkeypatch):
-    monkeypatch.setattr(runner, "spawn_admitted", lambda *_: None)
-    write(hub, "UPDATE sessions SET auto_cfg_json='{}' WHERE id=?", SID)
-    project = store.create_project(hub, SID, "Goal", max_auto_turns=1)
-    for seat in ("worker", "reviewer"):
-        store.add_seat(hub, SID, seat, "agy")
-    token = lead[1]
-    dispatched = result(call(hub, token, "dispatch_turn", seat_id="worker", project_id=project["id"], text="first"))
-    assert dispatched["turn"]["status"] == "queued"
-    blocked = result(call(hub, token, "dispatch_turn", seat_id="reviewer", project_id=project["id"], text="second"),
-                     error=True)
-    assert blocked["status"] == 409 and "budget exhausted" in blocked["message"]
-    assert [entry["text"] for entry in store.get_log(hub, SID)] == ["first"]
+def test_the_lead_dispatches_an_order_and_a_worker_cannot(hub, lead):
+    _, worker = add_turn(hub, "worker")
+    before = store.get_log(hub, SID)
+    args = {"name": "build", "goal": "Build it", "body": "Work", "to": "worker"}
+    assert result(call(hub, worker, "dispatch", **args), error=True)["status"] == 403
+    assert result(call(hub, lead[1], "dispatch", **{**args, "to": "missing"}), error=True)["status"] == 404
+    assert store.get_log(hub, SID) == before
+    order = result(call(hub, lead[1], "dispatch", **args))
+    assert (order["owner_seat"], order["assignee"], order["state"]) == ("lead", "worker", "queued")
+    invalid = result(call(hub, lead[1], "dispatch", **{**args, "to": "missing"}), error=True)
+    assert (invalid["status"], invalid["state"]) == (404, "queued")
+    error = result(call(hub, lead[1], "close", name="build"), error=True)
+    assert (error["status"], error["state"]) == (409, "queued")
+    assert result(call(hub, lead[1], "read_board", what="orders"))["orders"] == [order]
+    assert result(call(hub, worker, "read_board", what="orders"), error=True)["status"] == 403
 
 
-def test_continuations_persist_with_retry_and_ownership_checks(hub):
-    project = store.create_project(hub, SID, "Goal", owner_seat="worker")["id"]
-    other_project = store.create_project(hub, SID, "Other")["id"]
-    grants = ["register_continuation", "list_continuations", "cancel_continuation"]
-    turn, token = add_turn(hub, "worker", grants, project_id=project)
-    _, other = add_turn(hub, "other", grants, project_id=project)
-    opts = {"kind": "time", "condition": {"fire_at": 2000000000.5}, "prompt_text": "resume", "delivery_id": "stable"}
-    saved = result(call(hub, token, "register_continuation", **opts))
-    cont = saved["continuation"]
-    assert (cont["status"], cont["attempt_id"], cont["seat_id"], cont["project_id"]) == (
-        "pending", "attempt-a", "worker", project)
-    again = result(call(hub, token, "register_continuation", **opts))
-    assert again == {"continuation": cont, "dedup": True}
-    assert result(call(hub, token, "register_continuation", **{**opts, "prompt_text": "changed"}),
-                  error=True)["status"] == 409
-    registered = result(call(hub, token, "register_continuation", kind="turn_end", condition={"turn_id": turn["id"]},
-                             prompt_text="after this turn", retry_of=turn["id"]))["continuation"]
-    assert registered["delivery_id"] and registered["id"] != cont["id"]
-    assert registered["kind"] == "after_turn" and registered["condition"]["retry_of"] == turn["id"]
-    assert result(call(hub, token, "register_continuation", kind="time", condition={"turn_id": turn["id"]},
-                       prompt_text="mistake"), error=True)["status"] == 400
-    assert result(call(hub, other, "list_continuations"))["continuations"] == []
-    assert result(call(hub, token, "list_continuations", project_id=other_project), error=True)["status"] == 403
-    assert result(call(hub, other, "cancel_continuation", continuation_id=cont["id"]), error=True)["status"] == 404
-    cancelled = result(call(hub, token, "cancel_continuation", continuation_id=cont["id"]))
-    assert cancelled["continuation"]["status"] == "cancelled"
-    assert result(call(hub, token, "cancel_continuation", continuation_id=cont["id"]))["dedup"] is True
-    assert len(result(call(hub, token, "list_continuations"))["continuations"]) == 2
-    write(hub, "UPDATE turns SET status='settling' WHERE session_id=? AND id=?", SID, turn["id"])
-    assert call(hub, token, "list_continuations")["error"]["code"] == -32001
-    assert rows(hub, "SELECT status FROM continuations WHERE id=?", registered["id"]) == [{"status": "pending"}]
+def test_hand_back_is_recorded_in_an_order_turn_and_refused_in_a_conversation_turn(hub, lead):
+    conversation, worker = add_turn(hub, "worker")
+    payload = {"status": "done", "summary": "Built it", "artifacts": ["out.txt"]}
+    refused = result(call(hub, worker, "hand_back", **payload), error=True)
+    assert (refused["status"], refused["state"]) == (409, None)
+    assert store.get_turn(hub, SID, conversation["id"])["hand_back"] is None
+
+    result(call(hub, lead[1], "dispatch", name="build", goal="Build it", to="worker"))
+    with store.write_transaction(hub) as db:
+        orders.turn_ended(db, hub, SID, turn_id=conversation["id"], how="normal")
+        started, = admission.admit(db, hub, SID)
+        tid = started["turn_id"]
+        db.execute("UPDATE turns SET status='running' WHERE session_id=? AND id=?", (SID, tid))
+    token = mcp.issue_turn_token(hub, SID, "worker", tid)
+    assert result(call(hub, token, "read_board", what="order"))["order"]["name"] == "build"
+    assert result(call(hub, token, "hand_back", **payload)) == payload
+    assert store.get_turn(hub, SID, tid)["hand_back"] == payload
 
 
-def test_subtask_event_identity_order_and_conflicts(hub):
-    turn, token = add_turn(hub, "worker", ["report_subtask_event"])
-    _, other = add_turn(hub, "other", ["report_subtask_event"])
+def test_a_worker_marks_only_its_own_entries_and_the_lead_closes_an_ask(hub, lead):
+    _, worker = add_turn(hub, "worker")
+    decision = result(call(hub, worker, "note", kind="decision", text="Use SQLite"))
+    assert result(call(hub, worker, "mark", seq=decision["seq"], op="ack"))["re"] == decision["seq"]
+    active = result(call(hub, lead[1], "note", kind="pin", text="Keep output"))
+    proposed = result(call(hub, worker, "note", kind="pin", text="Keep logs"))
+    assert result(call(hub, worker, "mark", seq=active["seq"], op="unpin"), error=True)["status"] == 403
+    assert [entry["seq"] for entry in result(call(hub, worker, "read_board", what="pins"))["pins"]] == [active["seq"]]
+    question = result(call(hub, worker, "ask", text="Ready to ship?"))
+    result(call(hub, lead[1], "mark", seq=question["seq"], op="resolve", text="Checked"))
+    log = {entry["seq"]: entry for entry in store.get_log(hub, SID)}
+    assert log[decision["seq"]]["state"] == "acked"
+    assert log[proposed["seq"]]["state"] == "proposed"
+    assert (log[question["seq"]]["to"], log[question["seq"]]["state"]) == ([HUMAN], "resolved")
+
+
+def test_show_puts_refs_on_the_turn(hub, lead):
+    turn, token = lead
+    out = config.turn_dir(hub, SID, turn["id"]) / "out"
+    out.mkdir(parents=True)
+    (out / "report.txt").write_text("Report", encoding="utf-8")
+    refs = [{"path": (out / "report.txt").as_posix()}, {"path": out.as_posix()}]
+    assert result(call(hub, token, "show", paths=["report.txt", str(out)]))["shown"] == refs
+    assert result(call(hub, token, "show", paths=["report.txt"]))["shown"] == refs
+    assert store.get_turn(hub, SID, turn["id"])["shown"] == refs
+
+
+def test_wake_from_a_seat_sets_its_own_alarm_inside_the_tools_transaction(hub, lead, monkeypatch):
+    _, worker = add_turn(hub, "worker")
+    schedule = facade.schedule_wake
+    seen = []
+
+    def in_transaction(sid, body, *, conn, caller):
+        assert conn.in_transaction
+        seen.append(caller)
+        return schedule(sid, body, conn=conn, caller=caller)
+
+    monkeypatch.setattr(facade, "schedule_wake", in_transaction)
+    alarm = result(call(hub, worker, "wake", **{"in": "30m", "text": "Check progress"}))["wake"]
+    assert seen == ["worker"]
+    assert (alarm["seat"], alarm["by"], alarm["text"]) == ("worker", "worker", "Check progress")
+    assert facade.list_wakes(SID)[0]["id"] == alarm["id"]
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "agy"])
+def test_turn_config_builds_the_measured_connection_for_each_harness(hub, harness):
+    turn, _ = add_turn(hub, "worker", harness=harness, access="read")
+    adapter = adapters.load_adapters(hub)[harness]
+    td = config.turn_dir(hub, SID, turn["id"])
+    seat = {"id": "worker", "access": "read"}
+    base = "http://127.0.0.1:47931"
+    connection = mcp.turn_config(hub, SID, turn, seat, adapter, td, base)
+    args, env = connection["args"], connection["env"]
+    if harness == "claude":
+        assert args == ["--mcp-config", str(td / "mcp.json")]
+        server = json.loads((td / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]["board"]
+        assert server["type"] == "http" and server["url"].startswith(base + "/api/mcp/")
+        token = server["url"].rsplit("/", 1)[1]
+        # The runner fills the granted tools into the seat's own allow-list once.
+        allow_list = next(arg for arg in adapter["access"]["read"]["args"] if "{mcp_allowed}" in arg)
+        allowed = allow_list.replace("{mcp_allowed}", connection["values"]["mcp_allowed"]).split(",")
+        assert allowed == ["Read", "Glob", "Grep", "WebSearch", "WebFetch",
+                           *(f"mcp__board__{tool}" for tool in TOOLS["worker"])]
+        assert env == {}
+    elif harness == "codex":
+        assert args == ["-c", f'mcp_servers.board.url="{base}/api/mcp"',
+                        "-c", 'mcp_servers.board.bearer_token_env_var="HB_MCP_TOKEN"',
+                        "-c", 'mcp_servers.board.default_tools_approval_mode="approve"']
+        assert set(env) == {"HB_MCP_TOKEN"}
+        token = env["HB_MCP_TOKEN"]
+    else:
+        home = config.session_dir(hub, SID) / "seats" / "worker" / "home"
+        assert env == {"USERPROFILE": str(home), "HOME": str(home)}
+        path = home / ".gemini/config/mcp_config.json"
+        server = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]["board"]
+        assert set(server) == {"serverUrl"} and server["serverUrl"].startswith(base + "/api/mcp/")
+        token = server["serverUrl"].rsplit("/", 1)[1]
+        assert args[0] == "--settings" and len(args) == 2
+        # a read-only agy seat is a deny list beside the tool grants (plan mode cannot call tools)
+        assert json.loads(args[1]) == {"permissions": {
+            "allow": [f"mcp(board/{tool})" for tool in TOOLS["worker"]],
+            "deny": [f"write_file({turn['cwd']})", "command(*)"]}}
+    assert tuple(names(hub, token)) == TOOLS["worker"]
+    assert mcp.verify_turn_token(hub, token)["turn_id"] == turn["id"]
+
+
+def test_every_harness_that_connects_to_the_board_gets_its_connection_on_every_command(hub):
+    # the lab, 2026-12-05: agy had a connection entry but its commands had no place for it, so its hand-back was refused
+    def flat(template):
+        for part in template:
+            yield from flat(part) if isinstance(part, list) else (part,)
+
+    for name, adapter in adapters.load_adapters(hub).items():
+        if adapter.get("mcp"):
+            for mode in ("new", "resume", "fork"):
+                if adapter.get(mode):
+                    assert "{mcp_args}" in flat(adapter[mode]), (name, mode)
+
+
+def test_no_claude_access_level_has_safe_mode_and_every_one_ignores_personal_settings(hub):
+    adapter = adapters.load_adapters(hub)["claude"]
+    for profile in adapter["access"].values():
+        args = profile["args"]
+        assert "--safe-mode" not in args
+        assert args[args.index("--setting-sources") + 1] == ""
+        assert "--strict-mcp-config" in args
+
+
+@pytest.fixture
+def subtask_grant(hub):
+    (hub / "defaults.json").write_text(json.dumps({"mcp": {"roles": {
+        "worker": [*TOOLS["worker"], "report_subtask_event"]
+    }}}), encoding="utf-8")
+
+
+def test_subtask_event_identity_order_and_conflicts(hub, subtask_grant):
+    turn, token = add_turn(hub, "worker")
+    _, other = add_turn(hub, "other")
     event = {"task_id": "child", "attempt": 1, "event_id": "e0", "kind": "started", "producer_seq": 1,
              "action_id": "spawn", "target_summary": "build", "payload": {"a": 1, "b": 2}}
     first = result(call(hub, token, "report_subtask_event", **event))
@@ -501,110 +430,8 @@ def test_subtask_event_identity_order_and_conflicts(hub):
     assert accepted["hub_seq"] > late["hub_seq"]
 
 
-@pytest.mark.parametrize("transport", ["http", "stdio"])
-def test_dispatch_launches_committed_turn_without_sweep(hub, transport, monkeypatch):
-    write(hub, "UPDATE sessions SET auto_cfg_json='{}' WHERE id=?", SID)
-    project = store.create_project(hub, SID, "Goal")["id"]
-    parent, token = add_turn(hub, "lead", ["dispatch_turn"], project_id=project)
-    (hub / "adapters.json").write_text(json.dumps({"local": {
-        "exe": [[sys.executable]], "new": ["-c", "import sys; sys.stdin.read(); print('child complete')"],
-        "parser": "text", "access": {"read": {"lock": "shared"}},
-    }}), encoding="utf-8")
-    store.add_seat(hub, SID, "worker", "local", access="read")
-    real_spawn = runner.spawn_admitted
-    launches = []
-
-    def spawn(root, sid, admission):
-        tid = admission["turn"]["id"]
-        assert store.get_turn(root, sid, tid)["parent_turn"] == parent["id"]
-        launches.append(tid)
-        return real_spawn(root, sid, admission)
-
-    monkeypatch.setattr(runner, "spawn_admitted", spawn)
-    params = {"name": "dispatch_turn", "arguments": {"seat_id": "worker", "text": "build"}}
-    rpc_request = request("tools/call", params)
-    if transport == "http":
-        response = mcp.handle_http_rpc(hub, token, rpc_request)
-    else:
-        stdout = StringIO()
-        mcp.serve_stdio(hub, token, stdin=BytesIO(json.dumps(rpc_request).encode() + b"\n"), stdout=stdout)
-        response = json.loads(stdout.getvalue())
-    turn = result(response)["turn"]
-    tid = turn["id"]
-    assert (turn["project_id"], turn["attempt_id"], launches) == (project, "attempt-a", [tid])
-    deadline = time.monotonic() + 12
-    while time.monotonic() < deadline:
-        finished = store.get_turn(hub, SID, tid)
-        if finished.get("engine_notified") and not workspace.pid_alive(finished["runner_pid"], finished["runner_ctime"]):
-            break
-        time.sleep(0.05)
-    assert finished["status"] == "done" and finished.get("engine_notified")
-    assert store.get_log(hub, SID)[-1]["text"] == "child complete"
-
-
-def test_queued_dispatch_and_explicit_context(hub, lead, monkeypatch):
-    write(hub, "UPDATE sessions SET auto_cfg_json='{}' WHERE id=?", SID)
-    add_turn(hub, "worker")
-    project = store.create_project(hub, SID, "Goal")["id"]
-    monkeypatch.setattr(runner, "spawn_admitted", lambda *_: pytest.fail("queued dispatch launched"))
-    token = lead[1]
-    queued = result(call(hub, token, "dispatch_turn", seat_id="worker", project_id=project, attempt_id="explicit"))
-    assert queued["queued"] and queued["queued_item"]["attempt_id"] == "explicit"
-    assert queued["queued_item"]["project_id"] == project
-    assert result(call(hub, token, "dispatch_turn", seat_id="worker", project_id="missing"),
-                  error=True)["status"] == 404
-    assert result(call(hub, token, "dispatch_turn", seat_id="worker", attempt_id=" "),
-                  error=True)["status"] == 400
-    assert len(store.get_queue(hub, SID, "worker")) == 1
-
-
-def test_stop_tool_kills_running_harness(hub, lead):
-    turn, token = add_turn(hub, "worker", ["read_entries"])
-    command = ("import subprocess,sys,time; "
-               "child=subprocess.Popen([sys.executable,'-B','-c','import time; time.sleep(30)']); "
-               "print(child.pid, flush=True); time.sleep(30)")
-    with subprocess.Popen([sys.executable, "-B", "-c", command], stdout=subprocess.PIPE,
-                          start_new_session=os.name != "nt") as process:
-        child_pid = int(process.stdout.readline())
-        child_identity = workspace.process_create_time(child_pid)
-        try:
-            identity = workspace.process_create_time(process.pid)
-            write(hub, "UPDATE turns SET status='running', harness_pid=?, harness_ctime=? WHERE id=?",
-                  process.pid, identity, turn["id"])
-            assert result(call(hub, lead[1], "stop_seat", seat_id="worker"))["stop_requested"] == [turn["id"]]
-            process.wait(timeout=5)
-            assert process.returncode != 0
-            assert not workspace.pid_alive(process.pid, identity)
-            deadline = time.monotonic() + 3
-            while workspace.pid_alive(child_pid, child_identity) and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert not workspace.pid_alive(child_pid, child_identity)
-            assert rpc(hub, token, "ping")["error"]["code"] == -32001
-        finally:
-            if workspace.pid_alive(child_pid, child_identity):
-                runner._kill_tree(child_pid, child_identity)
-            if process.poll() is None:
-                process.kill()
-
-
-@pytest.mark.parametrize("kind", ["after_turn", "turn_finished", "external_event"])
-def test_continuation_conditions_are_scheduler_compatible(hub, kind):
-    project = store.create_project(hub, SID, "Goal", owner_seat="worker")["id"]
-    parent, token = add_turn(hub, "worker", ["register_continuation"], project_id=project)
-    condition = {"turn_id": parent["id"]}
-    if kind == "external_event":
-        condition = {"event": "build", "event_id": "published"}
-        engine.emit_external_event(hub, SID, "build", "published", project_id=project)
-    opts = {"kind": kind, "condition": condition, "prompt_text": "resume", "delivery_id": "test-delivery"}
-    row = result(call(hub, token, "register_continuation", **opts))["continuation"]
-    assert row["kind"] == ("external_event" if kind == "external_event" else "after_turn")
-    if kind == "external_event":
-        assert row["condition"]["received_event"] == "published"
-    assert result(call(hub, token, "register_continuation", **opts))["dedup"]
-
-
-def test_subtask_contract_delegates_in_authorized_transaction(hub, monkeypatch):
-    turn, token = add_turn(hub, "worker", ["report_subtask_event"])
+def test_subtask_contract_delegates_in_authorized_transaction(hub, monkeypatch, subtask_grant):
+    turn, token = add_turn(hub, "worker")
     reported = []
 
     def ingest(root, sid, *, parent_turn_id, attempt_id, event_id, task_id, status, summary, provenance, payload, conn):

@@ -7,9 +7,8 @@ import os
 from pathlib import Path
 import re
 from urllib.parse import quote
-from uuid import uuid4
 
-from . import config, facade, store, workspace
+from . import config, facade, store, work, workspace
 from .contracts import BoardError, STEP_INVENTORY, STEPS_NO_SEAT_WORK
 from .rail import declared_by_turn, rail_filter
 
@@ -39,13 +38,28 @@ def _allowed(sid, path):
     path = Path(path)
     if not path.is_absolute():
         path = Path(session["cwd"]) / path
-    path = path.resolve()
+    path = _merged_home(sid, session, directory, path.resolve())
     if not any(workspace.under(path, root) for root in [*(session.get("roots") or []), directory]):
         raise BoardError("path outside session roots", 403)
     # Hub internals are outside the file contract, including when the hub is nested inside a workspace.
     if workspace.under(path, facade.hub()) and not workspace.under(path, directory):
         raise BoardError("path outside session roots", 403)
     return path
+
+
+def _merged_home(sid, session, directory, path):
+    """A file a reply pointed at inside an order's checkout. The checkout goes once the order is merged, and from then
+    on that file is the same path in the main folder; anything else is left as it is."""
+    orders_dir = directory / "orders"
+    if not workspace.under(path, orders_dir):
+        return path
+    rel = Path(os.path.relpath(path, orders_dir.resolve()))
+    checkout = orders_dir / rel.parts[0]
+    if config.native_path(checkout).exists():
+        return path
+    merged = any(workspace.ws_key(work._order_dir(facade.hub(), sid, row["name"])) == workspace.ws_key(checkout)
+                 for row in facade._rows("SELECT name FROM orders WHERE session_id=? AND state='merged'", sid))
+    return (Path(session["cwd"]) / Path(*rel.parts[1:])).resolve() if merged else path
 
 
 def fs_url(sid, step, path):
@@ -150,41 +164,31 @@ def restore(sid, n, paths=None):
     steps = load_steps(sid)
     if not any(step["n"] == n for step in steps):
         raise BoardError(f"no step {n}", 404)
-    roots = [*(session.get("roots") or []), str(config.session_dir(facade.hub(), sid))]
     paths = (list(dict.fromkeys(Path(file["path"]) for step in steps for file in step["files"]))
              if paths is None else [_allowed(sid, path) for path in paths])
     restored, deleted, skipped = [], [], []
-    lock_id = "restore-" + uuid4().hex
     root = facade.hub()
     if not paths:
         return {"step": None, "restored": [], "deleted": [], "skipped": []}
-    lock = workspace.acquire_workspace_lock(root, sid, lock_id, None, roots[0], roots[1:],
-                                            os.getpid(), workspace.process_create_time(os.getpid()))
-    if not lock["acquired"]:
-        workspace.release_workspace_lock(root, sid, lock_id)
-        raise BoardError("workspace is busy", 409, waiting_on=lock["waiting_on"])
-    try:
-        for path in paths:
-            path = _allowed(sid, path)
-            disk = config.native_path(path)
-            hist = _history(sid, path)
-            if not hist:
-                skipped.append(path.as_posix())
-                continue
-            row = next((row for row in reversed(hist) if row["step_n"] <= n), None)
-            if row is None or row["change"] == "D":
-                if disk.is_file():
-                    disk.unlink()
-                    deleted.append(path.as_posix())
-            elif source := _historical_source(sid, path, row):
-                if source != path:
-                    config.atomic_write(path, config.native_path(source).read_bytes())
-                restored.append(path.as_posix())
-            else:
-                skipped.append(path.as_posix())
-        result = workspace.probe(root, sid, cause="restore", label=f"restore step {n}")
-    finally:
-        workspace.release_workspace_lock(root, sid, lock_id)
+    for path in paths:
+        path = _allowed(sid, path)
+        disk = config.native_path(path)
+        hist = _history(sid, path)
+        if not hist:
+            skipped.append(path.as_posix())
+            continue
+        row = next((row for row in reversed(hist) if row["step_n"] <= n), None)
+        if row is None or row["change"] == "D":
+            if disk.is_file():
+                disk.unlink()
+                deleted.append(path.as_posix())
+        elif source := _historical_source(sid, path, row):
+            if source != path:
+                config.atomic_write(path, config.native_path(source).read_bytes())
+            restored.append(path.as_posix())
+        else:
+            skipped.append(path.as_posix())
+    result = workspace.probe(root, sid, cause="restore", label=f"restore step {n}")
     return {"restored": restored, "deleted": deleted, "skipped": skipped,
             "step": result["steps"][-1] if result and result["steps"] else None}
 

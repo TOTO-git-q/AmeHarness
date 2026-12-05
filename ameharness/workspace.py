@@ -1,4 +1,4 @@
-"""Workspace locks, content versions and file provenance."""
+"""Workspace content versions and file provenance."""
 
 from collections import defaultdict
 import difflib
@@ -11,7 +11,7 @@ import subprocess
 import time
 
 from . import config, store
-from .contracts import BoardError, STEP_INVENTORY, STEP_TURN, now_iso
+from .contracts import BoardError, STEP_INVENTORY, now_iso
 
 
 def ws_key(path) -> str:
@@ -149,90 +149,6 @@ def _paths(value):
     if isinstance(value, (str, os.PathLike)):
         return (value,)
     return value or ()
-
-
-def guard_ancestor_locks(db, session_id, caller_id, paths):
-    """Reject a synchronous wait whose workspace another turn in its call chain holds."""
-    if not caller_id:
-        return
-    keys = [ws_key(path) for path in paths]
-    locks = store._select_all(db, """
-        WITH RECURSIVE ancestors(id) AS (
-            SELECT ?
-            UNION
-            SELECT t.parent_turn FROM turns t JOIN ancestors a ON t.id=a.id
-            WHERE t.session_id=? AND t.parent_turn IS NOT NULL
-        )
-        SELECT l.* FROM workspace_locks l JOIN ancestors a ON a.id=l.turn_id
-        WHERE l.session_id=? ORDER BY l.acquired_at, l.ws_key
-        """, caller_id, session_id, session_id)
-    for lock in locks:
-        key = lock["ws_key"]
-        if (any(_under_key(path, key) or _under_key(key, path) for path in keys)
-                and (lock["pid"] is None or pid_alive(lock["pid"], lock["pid_ctime"]))):
-            raise BoardError(f"workspace lock held by turn {lock['turn_id']}; dispatch asynchronously without --wait",
-                             409, waiting_on=lock)
-
-
-def _harness_alive(db, lock):
-    """Whether the CLI the lock's turn started still runs. Its runner can die first, and until the sweep reaps
-    that CLI it is still writing in the folders the lock covers."""
-    row = db.execute("SELECT harness_pid, harness_ctime FROM turns WHERE session_id=? AND id=?",
-                     (lock["session_id"], lock["turn_id"])).fetchone()
-    return bool(row and row[0]) and pid_alive(row[0], row[1])
-
-
-def acquire_workspace_lock(hub_dir, session_id, turn_id, seat_id, cwd, dirs=(), pid=None, pid_ctime=None,
-                           *, conn=None, waiting_caller=None):
-    """Acquire every requested path together. A conflict returns the holder and records a waiter."""
-    cwd = _realpath(cwd)
-    paths = {ws_key(path): path for path in
-             [cwd, *(_realpath(os.path.join(cwd, d)) for d in _paths(dirs))]}
-    pid = os.getpid() if pid is None else pid
-    if pid_ctime is None:
-        pid_ctime = process_create_time(pid)
-    identity = (session_id, turn_id, seat_id)
-    with store.write_transaction(hub_dir, conn=conn) as db:
-        guard_ancestor_locks(db, session_id, waiting_caller, paths.values())
-        locks = store._select_all(db, "SELECT * FROM workspace_locks ORDER BY acquired_at, ws_key")
-        owners, stale = {}, []
-        blocker = None
-        for row in locks:
-            owner = (row["pid"], row["pid_ctime"])
-            if owner not in owners:
-                owners[owner] = row["pid"] is None or pid_alive(*owner)
-            if not owners[owner] and not _harness_alive(db, row):
-                stale.append((row["ws_key"],))
-            elif (row["session_id"], row["turn_id"], row["seat_id"]) != identity and blocker is None:
-                key = row["ws_key"]
-                if any(_under_key(path, key) or _under_key(key, path) for path in paths):
-                    blocker = row
-        db.executemany("DELETE FROM workspace_locks WHERE ws_key=?", stale)
-        if blocker:
-            request = store.dumps(list(paths.values()))
-            waiter = db.execute("SELECT id FROM workspace_waiters WHERE session_id=? AND turn_id=? AND seat_id=?",
-                                identity).fetchone()
-            if waiter:
-                db.execute("UPDATE workspace_waiters SET requested_paths_json=? WHERE id=?", (request, waiter[0]))
-            else:
-                store._insert(db, "workspace_waiters", dict(zip(("session_id", "turn_id", "seat_id"), identity),
-                                                            requested_paths_json=request, created_at=now_iso()))
-            return {"ok": False, "acquired": False, "waiting_on": blocker}
-        stamp = now_iso()
-        db.executemany(
-            "INSERT INTO workspace_locks (ws_key,session_id,turn_id,seat_id,cwd,canonical_path,pid,pid_ctime,acquired_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(ws_key) DO UPDATE SET pid=excluded.pid,pid_ctime=excluded.pid_ctime",
-            [(key, *identity, cwd, path, pid, pid_ctime, stamp) for key, path in paths.items()],
-        )
-        db.execute("DELETE FROM workspace_waiters WHERE session_id=? AND turn_id=? AND seat_id=?", identity)
-        return {"ok": True, "acquired": True, "paths": list(paths.values()), "waiting_on": None}
-
-
-def release_workspace_lock(hub_dir, session_id, turn_id, *, conn=None):
-    with store.write_transaction(hub_dir, conn=conn) as db:
-        args = (session_id, turn_id)
-        db.execute("DELETE FROM workspace_waiters WHERE session_id=? AND turn_id=?", args)
-        return db.execute("DELETE FROM workspace_locks WHERE session_id=? AND turn_id=?", args).rowcount
 
 
 def _file_snapshot(path, keep=None):
@@ -391,12 +307,6 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
             raise BoardError("session not found", 404)
         old, head = _manifest(db, session_id)
         turns = dict(db.execute("SELECT id, seat_id FROM turns WHERE session_id=?", (session_id,)))
-        # folders another turn holds for writing right now: what changes there while it holds them is its work,
-        # whichever probe happens to see it first
-        held = db.execute("SELECT ws_key, turn_id FROM workspace_locks WHERE session_id=? AND turn_id IS NOT ?",
-                          (session_id, turn_id)).fetchall()
-        worktrees = [row[0] for row in db.execute(
-            "SELECT worktree_dir FROM seats WHERE session_id=? AND worktree_dir IS NOT NULL", (session_id,))]
     if turn_id:
         config.path_component(turn_id)
         if turn_id in turns and seat_id is not None and turns[turn_id] != seat_id:
@@ -421,9 +331,7 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
     hub_key = ws_key(hub_dir)
     roots = _absolute_paths(session["roots"] if session["roots"] is not None else [cwd], cwd)
     roots += [*owned, *_absolute_paths(watch, cwd), *_absolute_paths(exact, cwd)]
-    worktree_base = ws_key(directory / "worktrees")
-    managed = [Path(path) for path in worktrees if _under_key(ws_key(path), worktree_base)]
-    roots = [r for r in roots if not _under_key(ws_key(r), hub_key)] + managed
+    roots = [root for root in roots if not _under_key(ws_key(root), hub_key)]
     found, blocked = _scan_paths(dict.fromkeys(roots), pattern, hub_key)
     private_found, private_blocked = _scan_paths((p[0] for p in private.values()),
                                                 tuple(p for p in pattern if p.rstrip("/") != "out"), hub_key)
@@ -476,14 +384,10 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
 
     if not versions and not changes and not force and not (turn_id and seat_id and evidence):
         return None
-    # A seat's worktree under which nothing is recorded yet is being listed for the first time: what is found there
-    # came with the worktree. It is an inventory, not the work of whichever turn holds that folder.
-    fresh = [base for base in (ws_key(path) for path in managed) if not any(_under_key(key, base) for key in old)]
-    listed_keys = [ws_key(p) for p in _absolute_paths(first_listing, cwd)] + fresh
+    listed_keys = [ws_key(p) for p in _absolute_paths(first_listing, cwd)]
     groups = defaultdict(list)
     for key, path, change, size, sha, digest in sorted(changes):
         owner = next(((tid, seat) for base, (_, tid, seat) in private.items() if _under_key(key, base)), None)
-        holder = next((tid for base, tid in held if _under_key(key, base)), None)
         why = cause
         if change == "A" and any(_under_key(key, base) for base in listed_keys):
             source, why = ("unknown", None, None, None), STEP_INVENTORY
@@ -491,8 +395,6 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
             source = ("private_out", *owner, None)
         elif turn_id and seat_id and key in evidence and (digest is not None or change == "D") and evidence[key] == digest:
             source = ("tool_verified", turn_id, seat_id, None)
-        elif holder:
-            source, why = ("observed_candidate", None, None, holder), STEP_TURN
         elif turn_id and exclusive_scope and adapter_wrote and any(_under_key(key, base) for base in owned_keys):
             source = ("observed_candidate", None, None, turn_id)
         else:
@@ -523,8 +425,7 @@ def probe(hub_dir, session_id, *, cause="manual", label="", turn_id=None, seat_i
                     SELECT f.* FROM step_files f WHERE f.session_id=? AND f.path=? {collation}
                     AND f.step_n>? ORDER BY f.step_n DESC, f.id DESC LIMIT 1
                     """, session_id, path, since_step if since_step is not None else 0)
-                # another probe saw this version first (as nobody's, or as this turn's while it held the folder):
-                # the tool's own report of the same bytes settles whose it is
+                # A matching report identifies a version an earlier probe already recorded.
                 if previous and previous["provenance"] in ("unknown", "observed_candidate") and previous["sha"] == digest:
                     groups["tool_verified", turn_id, seat_id, None, cause].append({
                         **{field: previous[field] for field in ("path", "change", "size", "sha", "stored")},
