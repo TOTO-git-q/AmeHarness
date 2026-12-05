@@ -1,5 +1,5 @@
 // 编排拓扑: an indented tree of seats (sub-sessions) under the tree root (the chat head). Cards carry only the name;
-// everything else is drawn: running = bouncing avatar + dots, queue = envelopes, waiting on a lock = hourglass,
+// everything else is drawn: running = bouncing avatar + dots, queue = envelopes,
 // asks for you = yellow "!", leases = a stack of old cards behind, load = a cell gauge, cache = a flame (warm) or a snowflake (cold).
 // Under each node only its newest undecided decision is open; the other undecided ones are dots (hover = the sentence,
 // click = open them all); pinned and vetoed ones take no room here at all (they live in the ledger / the pins).
@@ -12,16 +12,16 @@ import { toast } from './toast.js';
 import { findWin, onWinChange, seatNickname, toggleWindow } from './windows.js';
 import { opsFor, opKey } from './words.js';
 import { initStanding } from './standing.js';
+import { fold } from './fold.js';
 
 export const INDENT = 36;
 export const GUTTER = 44; // left wire gutter of the tree (lanes between a trunk and its children live here)
 
 export function initTopo(root, store, ui) {
-  const pinsStrip = h('div.pins-strip');
   const relayBtn = h('button.ngo-btn.tool-btn.relay-btn', icon('clock', 16), h('span', '时间线'));
   tip(relayBtn, () => h('div.tip-text', '时间线'));
   relayBtn.onclick = () => toggleWindow('relay', () => ui.openWindow('relay', relayBtn));
-  const head = h('div.topo-head', h('div.root-port-gap'), pinsStrip, relayBtn);
+  const head = h('div.topo-head', h('div.root-port-gap'), h('span.grow'), relayBtn);
   const addMini = h('button.ngo-btn.tool-btn.topo-add-mini', { type: 'button' }, h('span.plus'));
   tip(addMini, () => h('div.tip-text', '新建 Agent'));
   addMini.onclick = () => toggleWindow('seatform', () => ui.openWindow('seatform', addMini, {}), (w) => !w._editId);
@@ -36,12 +36,17 @@ export function initTopo(root, store, ui) {
   paintWindows();
   head.append(addMini);
   const tree = h('div.topo-tree');
-  // under the seats (who there is): what is in flight and what waits (standing.js)
-  const standing = h('div.standing', { hidden: true });
-  const scroll = h('div.topo-scroll', tree, standing);
+  // the column, section by section, each folding on its title bar: what waits for the person, the work orders, the
+  // seats (this tree), alarms and quota (standing.js draws all but the seats)
+  const seats = fold('seats', { title: '席位', open: true });
+  const rootDecisions = h('div.root-decisions');
+  seats.body.append(rootDecisions, tree);
+  const standing = initStanding(store, ui);
+  const scroll = h('div.topo-scroll', standing.wait, standing.work, seats.el, standing.other);
+  scroll.addEventListener('hb:fold', () => ui.wires());
   root.append(head, scroll);
-  initStanding(standing, store, ui);
-  const S = { order: [], hover: null, selected: null, popped: new Set(), poppedPins: new Set(), firstPaint: true, expanded: new Set() };
+  // a seat's own decisions stay folded into a count on its card until the person opens them (S.expanded)
+  const S = { order: [], hover: null, selected: null, popped: new Set(), firstPaint: true, expanded: new Set() };
   ui.topo = { scroll, tree, gutter: GUTTER, get order() { return S.order; }, select, get selected() { return S.selected; }, get hover() { return S.hover; }, markActive: () => markActive(), paint: () => paint() };
 
   /* ---------------------------------------------------------------- layout order (DFS) */
@@ -89,28 +94,40 @@ export function initTopo(root, store, ui) {
     const old = (t.leases || []).filter((l) => !l.current);
     const stack = old.length ? h('div.lease-stack', old.slice(-3).map((_, i, a) => h('span.old-card', { style: { '--k': a.length - i } }))) : null;
     if (stack) tip(stack, () => kv((t.leases || []).map((l, i) => [`${l.current ? '▶ ' : ''}班次 ${i + 1}`, `${String(l.handle || '').slice(0, 10)}… · turns ${l.turns ?? 0}${l.reason ? ' · ' + l.reason : ''}`]), '班次'));
+    // a seat the person stopped stays still (grey face) until they press play here or say something to it
+    const held = !!seat?.held;
+    const carry = held ? h('button.n-carry', { type: 'button', disabled: !!store.archived }, icon('play', 16)) : null;
+    if (carry) {
+      tip(carry, () => h('div.tip-text', '继续'));
+      carry.onclick = async (e) => {
+        e.stopPropagation();
+        carry.disabled = true;
+        try { await store.api.carryOn(item.id); await store.refreshState(); }
+        catch (err) { toast(err.message, 'bad'); carry.disabled = false; }
+      };
+    }
     const glyphs = h('span.n-glyphs',
-      t.waiting_on ? h('span.hg', icon('hourglass', 16)) : null,
+      carry,
+      decisionsKey(item.id),
       envelopes((t.queue || []).length),
       running ? typing() : null);
-    if (t.waiting_on) tip(glyphs, () => kv(Object.entries(t.waiting_on).map(([k, v]) => [k, String(v)]), 'waiting_on'));
-    else if ((t.queue || []).length) tip(glyphs, () => kv((t.queue || []).map((q, i) => [`#${i + 1}`, 'seq ' + q]), 'queue'));
+    if ((t.queue || []).length) tip(glyphs, () => kv((t.queue || []).map((q, i) => [`#${i + 1}`, 'seq ' + q]), 'queue'));
     const slot = store.seatSlotStatus?.(item.id) || null;
     const sub = slot
       ? h(`div.n-sub.slot-${slot.tone}`, slot.text)
       : h('div.n-sub', modelDisplay(store.adapters, s.harness, s.model, s.effort));
     if (slot) tip(sub, () => h('div.tip-text', slot.detail || slot.text));
-    const c = h(`div.node${running ? '.running' : ''}${t.status === 'queued' ? '.queued' : ''}${slot && slot.rank <= 40 ? '.blocked' : ''}${S.selected === item.id ? '.selected' : ''}`,
+    const c = h(`div.node${running ? '.running' : ''}${t.status === 'queued' ? '.queued' : ''}${held ? '.held' : ''}${slot && slot.rank <= 40 ? '.blocked' : ''}${S.selected === item.id ? '.selected' : ''}`,
       { dataset: { seat: item.id, depth: item.depth, via: item.via }, style: { '--seat': seatColor(item.id) } },
       h('div.n-av', av, asksForYou(store, item.id).length ? h('span.bang', '!') : null),
       h('div.n-body',
-        h('div.n-top', nickname, s.worktree ? h('span.n-tag', '独立分支') : null, h('span.grow'), glyphs,
+        h('div.n-top', nickname, h('span.grow'), glyphs,
           seat ? meters(seat, store.adapters) : null),
         sub));
     c.addEventListener('mouseenter', () => { S.hover = item.id; applyFocus(); ui.wires(); ui.stageHint(item.id); });
     c.addEventListener('mouseleave', () => { if (S.hover === item.id) { S.hover = null; applyFocus(); ui.wires(); ui.stageHint(S.selected); } });
     c.addEventListener('click', (e) => {
-      if (e.target.closest('.meters, .nick-btn, .nick-in')) return;
+      if (e.target.closest('.meters, .nick-btn, .nick-in, .n-carry, .n-dec')) return;
       const w = findWin('seat:' + item.id);
       if (w) { w.close(); if (S.selected) select(null); return; }
       select(item.id);
@@ -120,25 +137,25 @@ export function initTopo(root, store, ui) {
     return h(`div.node-wrap${item.via === 'fork' ? '.forked' : ''}`, { dataset: { seat: item.id }, style: { 'margin-left': item.depth * INDENT + 'px' } }, stack, c);
   }
 
-  /* ---------------------------------------------------------------- decisions under a node: newest undecided open, the rest dots */
+  /* ---------------------------------------------------------------- a seat's own decisions: a count on its card, opened on demand */
+  const openDecisions = (id) => (store.state?.worklog || []).filter((w) => w.from === id && w.state === 'open');
+  /** The key on a card (or above the tree, for the root) that unfolds the decisions that seat took by itself. */
+  function decisionsKey(id, { who = false } = {}) {
+    const n = openDecisions(id).length;
+    if (!n) return null;
+    const b = h(`button.n-dec${S.expanded.has(id) ? '.on' : ''}`, { type: 'button', 'aria-expanded': String(S.expanded.has(id)) },
+      who ? avatar(id, store.label(id), { size: 18 }) : null, icon('bookmark', 16), h('span', String(n)));
+    tip(b, () => kv(openDecisions(id).slice(-6).map((w) => ['#' + w.seq, String(w.text || '').slice(0, 60)]), '它自己定的'));
+    b.onclick = (e) => { e.stopPropagation(); if (S.expanded.has(id)) S.expanded.delete(id); else S.expanded.add(id); paint(); };
+    return b;
+  }
   function badges(item, drafts) {
-    const open = (store.state?.worklog || []).filter((w) => w.from === item.id && w.state === 'open');
-    if (!open.length) return null;
-    const all = S.expanded.has(item.id) && open.length > 1;
     const hasDraft = (w) => drafts.get(String(w.seq))?.seatId === item.id;
-    const shown = all ? open : open.filter((w, i) => i === open.length - 1 || hasDraft(w));
-    const rest = all ? [] : open.slice(0, -1).filter((w) => !hasDraft(w));
-    const fold = all ? h('button.b-fold', { onclick: () => { S.expanded.delete(item.id); paint(); } }, h('span.up')) : null;
-    const box = h(`div.badges${item.root ? '.root-badges' : ''}`, { dataset: { seat: item.id }, style: { 'margin-left': item.depth * INDENT + (item.root ? 0 : 24) + 'px', '--seat': seatColor(item.id) } },
-      shown.map((w) => badge(w, hasDraft(w) ? drafts.get(String(w.seq)) : null)),
-      rest.length ? h('div.b-dots', rest.map((w) => {
-        const d = h('button.b-dot');
-        tip(d, () => h('div.tip-text', w.text));
-        d.onclick = () => { S.expanded.add(item.id); paint(); };
-        return d;
-      })) : null,
-      fold);
-    return box;
+    // folded, only a decision whose veto reason is being written stays in sight
+    const shown = openDecisions(item.id).filter((w) => S.expanded.has(item.id) || hasDraft(w));
+    if (!shown.length) return null;
+    return h(`div.badges${item.root ? '.root-badges' : ''}`, { dataset: { seat: item.id }, style: { 'margin-left': item.depth * INDENT + (item.root ? 0 : 24) + 'px', '--seat': seatColor(item.id) } },
+      shown.map((w) => badge(w, hasDraft(w) ? drafts.get(String(w.seq)) : null)));
   }
   function badge(w, draft) {
     const fresh = !S.firstPaint && !S.popped.has(w.seq);
@@ -218,31 +235,6 @@ export function initTopo(root, store, ui) {
     return f ? { step: st.n, path: f.path } : null;
   }
 
-  /* ---------------------------------------------------------------- pins: proposals stay inline; active pins live in the topbar 共识 window */
-  function paintPins() {
-    const pins = store.state?.pins || [];
-    const proposed = pins.filter((p) => p.state === 'proposed');
-    fill(pinsStrip,
-      proposed.map((p) => {
-        const freshPin = !S.firstPaint && !S.poppedPins.has(p.seq);
-        S.poppedPins.add(p.seq);
-        const st = h(`div.sticky.proposed${freshPin ? '.ngo-pop' : ''}`, { dataset: { seq: p.seq } }, h('span.st-text', p.text));
-        tip(st, () => kv([['seq', p.seq], ['from', p.from], ['state', p.state], p.data?.source ? ['source', '#' + p.data.source] : null]));
-        const first = opsFor(store, 'pin', p.state)[0];
-        if (first) tip(st, () => h('div.tip-text', first.label));
-        let busy = false;
-        st.onclick = async () => {
-          if (store.archived || !first || busy) return;
-          busy = true;
-          try { await store.api.mark({ re: p.seq, op: first.op }); }
-          catch (err) { toast(err.message, 'bad'); }
-          finally { busy = false; }
-        };
-        return st;
-      }));
-    pinsStrip.classList.toggle('empty', !proposed.length);
-  }
-
   /* ---------------------------------------------------------------- paint */
   function paint() {
     const order = layout();
@@ -277,7 +269,12 @@ export function initTopo(root, store, ui) {
     for (const [seq, draft] of drafts) {
       if (draft.focused) tree.querySelector(`.badge[data-seq="${seq}"] .veto-in`)?.focus({ preventScroll: true });
     }
-    paintPins();
+    // the root's card is the chat head: its own decisions open from a key above the tree
+    fill(rootDecisions, store.root ? decisionsKey(store.root, { who: true }) : null);
+    seats.count(order.length || null);
+    // folded, the title bar still shows every seat as a dot: running ones blink, stopped ones are grey
+    seats.glance(h('span.gl-cells', order.map((it) => h(`i.gl-seat${store.topoSeat(it.id)?.status === 'running' ? '.run' : ''}${store.seat(it.id)?.held ? '.still' : ''}`,
+      { style: { '--seat': seatColor(it.id) } }))));
     S.firstPaint = false;
     applyFocus();
     markActive();
@@ -289,9 +286,6 @@ export function initTopo(root, store, ui) {
     const set = new Set([id]);
     for (const it of S.order) { if (it.id === id) set.add(it.parent); if (it.parent === id) set.add(it.id); }
     for (const e of T.edges || []) { if (e.from === id) set.add(e.to); if (e.to === id) set.add(e.from); }
-    const me = T.seats.find((x) => x.id === id);
-    if (me?.waiting_on?.seat) set.add(me.waiting_on.seat);
-    for (const x of T.seats) if (x.waiting_on?.seat === id) set.add(x.id);
     return set;
   }
   function applyFocus() {
@@ -309,7 +303,6 @@ export function initTopo(root, store, ui) {
   }
   function select(id) { S.selected = id || null; tree.querySelectorAll('.node').forEach((n) => n.classList.toggle('selected', n.dataset.seat === id)); applyFocus(); ui.wires(); ui.stageHint(S.selected); }
   scroll.addEventListener('scroll', () => ui.wires());
-  pinsStrip.addEventListener('wheel', (e) => { if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) { pinsStrip.scrollLeft += e.deltaY; e.preventDefault(); } }, { passive: false });
   let slotSig = '';
   const curSlotSig = () => S.order.map((it) => {
     const slot = store.seatSlotStatus?.(it.id);
@@ -319,7 +312,7 @@ export function initTopo(root, store, ui) {
   store.on('live', () => { const sig = curSlotSig(); if (sig !== slotSig) { slotSig = sig; paint(); } });
   store.on('browser', () => { const sig = curSlotSig(); if (sig !== slotSig) { slotSig = sig; paint(); } });
   store.on('session-switched', () => {
-    S.hover = null; S.selected = null; S.popped.clear(); S.poppedPins.clear(); S.expanded.clear(); S.firstPaint = true;
+    S.hover = null; S.selected = null; S.popped.clear(); S.expanded.clear(); S.firstPaint = true;
     slotSig = '';
     paint();
   });

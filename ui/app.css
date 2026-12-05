@@ -27,8 +27,8 @@ body {
 
 input, textarea, [contenteditable],
 .bubble, .live-text, .live-err, .be-text, .md-pre, .md-table, .md-ic,
-.bb-text, .b-text, .st-text, .in-pre, .in-table, .wt-stat, .kv td, .tip-text,
-.tt-text, .tt-reply, .sh-why, .dlg-text, .dd-name, .lg-text {
+.bb-text, .b-text, .st-text, .in-pre, .in-table, .kv td, .tip-text,
+.tt-text, .tt-reply, .sh-why, .dd-name, .lg-text {
   -webkit-user-select: text; user-select: text;
 }
 button, .md-code-bar { -webkit-user-select: none; user-select: none; }
@@ -52,10 +52,7 @@ button, .md-code-bar { -webkit-user-select: none; user-select: none; }
 .tb-btn { position: relative; flex: none; display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; cursor: pointer; white-space: nowrap;
   color: var(--ngo-ink-purple); font-size: 12px; line-height: 1; }
 .tb-btn .px-ico { width: 16px; height: 16px; }
-.tb-relay .ngo-switch { margin-left: 2px; }
-.tb-relay.off .px-ico { filter: grayscale(1); }
 .tb-count { min-width: 16px; padding: 0 4px; border: 1px solid var(--ngo-ink-purple); background: var(--ngo-body); color: var(--ngo-ink-purple); font-size: 12px; line-height: 14px; text-align: center; }
-.tb-count.has-prop { background: var(--ngo-mark); }
 .tb-count.blocked { background: var(--ngo-danger); color: var(--ngo-on-dark); border-color: var(--ngo-ink-purple); }
 .tb-open-n { min-width: 16px; padding: 0 4px; background: var(--ngo-mark); border: 1px solid var(--ngo-ink-purple); color: var(--ngo-ink-purple); font: 12px/14px var(--ngo-font-pixel); font-style: normal; text-align: center; animation: ngo-pop .2s steps(8, end) both; }
 .tb-stop-all { color: var(--ngo-danger); }
@@ -75,7 +72,7 @@ i.sq { flex: none; display: inline-block; width: 8px; height: 8px; background: v
 #board.topo-hidden > .col-splitter[data-k="0"], #board.topo-hidden > #topo { display: none; }
 #board.solo-chat { display: flex; justify-content: center; background: var(--ngo-body); }
 #board.solo-chat > #chat { width: min(820px, 100%); flex: 0 1 820px; border-left: 1px solid var(--ngo-line-soft); border-right: 1px solid var(--ngo-line-soft); }
-#board.solo-chat > .col-splitter, #board.solo-chat > #topo, #board.solo-chat > #stage, #board.solo-chat > #wires, #board.solo-chat > #wire-ui { display: none; }
+#board.solo-chat > .col-splitter, #board.solo-chat > #topo, #board.solo-chat > #stage, #board.solo-chat > #wires { display: none; }
 #board > #chat { grid-column: 1; grid-row: 1; }
 #board > .col-splitter[data-k="0"] { grid-column: 2; grid-row: 1; }
 #board > #topo { grid-column: 3; grid-row: 1; }
@@ -94,13 +91,6 @@ i.sq { flex: none; display: inline-block; width: 8px; height: 8px; background: v
 #board.win-dragging, #board.win-dragging * { user-select: none; }
 #board.stage-wide .col-splitter { cursor: ew-resize; }
 #wires { position: absolute; left: 0; top: 0; z-index: 5; pointer-events: none; overflow: visible; }
-#wire-ui { position: absolute; inset: 0; z-index: 6; pointer-events: none; }
-#wire-ui > * { pointer-events: auto; position: absolute; }
-/* a parked relay: the stopped block on its line is itself the "continue" key */
-.held-key { display: grid; place-items: center; width: 18px; height: 18px; padding: 0; cursor: pointer; background: var(--seat); border: var(--ngo-bw) solid var(--ngo-ink-purple); box-shadow: 2px 2px 0 var(--ngo-ink-purple); }
-.held-key:hover { outline: var(--ngo-bw) dotted var(--ngo-ink-purple); outline-offset: 2px; }
-.held-key:active { box-shadow: none; transform: translate(2px, 2px); }
-.tri { width: 0; height: 0; border-style: solid; border-width: 4px 0 4px 6px; border-color: transparent transparent transparent var(--ngo-on-dark); margin-left: 1px; filter: drop-shadow(1px 0 0 var(--ngo-ink-purple)); }
 body.offline #board { filter: grayscale(.6); }
 
 /* ---------------------------------------------------------------- seat glyphs */
@@ -126,8 +116,6 @@ body.offline #board { filter: grayscale(.6); }
 .envs { position: relative; display: inline-block; height: 14px; flex: none; }
 .env { position: absolute; top: 0; width: 16px; height: 12px; background: var(--ngo-body); border: var(--ngo-bw) solid var(--ngo-ink-purple); }
 .env::after { content: ''; position: absolute; left: 1px; top: 1px; width: 8px; height: 8px; border-right: 2px solid var(--ngo-ink-purple); border-bottom: 2px solid var(--ngo-ink-purple); transform: translate(0, -4px) rotate(45deg); transform-origin: center; }
-.hg { display: inline-grid; place-items: center; width: 16px; height: 16px; }
-.hg .px-ico { width: 16px; height: 16px; }
 
 /* ================================================================ 沟通 */
 #chat { background: transparent; }
@@ -269,6 +257,20 @@ body.offline #board { filter: grayscale(.6); }
 .bb-head .av { box-shadow: none; }
 .bb-seq, .bb-link { flex: none; padding: 0 3px; border: 0; background: none; cursor: pointer; font: 12px/18px var(--hb-mono); color: var(--ngo-ink-purple); }
 .bb-seq:hover, .bb-link:hover { color: var(--ngo-on-dark); background: var(--ngo-ink-purple); }
+/* what a seat handed back with its order (handback.js): one line folded; the question on yellow, its own calls as a
+   list, what it did not verify as "?" items */
+.hb-card { font-size: 12px; line-height: 17px; }
+.hb-head { cursor: pointer; font-weight: 700; color: var(--ngo-ink-purple); }
+.hb-blocked > .hb-head, .hb-failed > .hb-head { color: var(--ngo-danger); }
+.hb-ask { display: flex; align-items: baseline; gap: 6px; margin: 4px 0; padding: 3px 6px; background: var(--ngo-mark); border: var(--ngo-bw) solid var(--ngo-ink-purple); overflow-wrap: anywhere; }
+.hb-ask .q-mark { flex: none; display: inline-grid; place-items: center; width: 16px; height: 16px; background: var(--ngo-body); border: var(--ngo-bw) solid var(--ngo-ink-purple); font: 12px/1 var(--ngo-font-pixel); }
+.hb-sum { margin: 4px 0; overflow-wrap: anywhere; }
+.hb-list { margin: 4px 0; padding-left: 18px; }
+.hb-list li { margin: 2px 0; overflow-wrap: anywhere; }
+.hb-unsure { list-style: none; padding-left: 2px; color: var(--ngo-muted); }
+.hb-unsure li::before { content: '?'; display: inline-block; width: 14px; color: var(--ngo-amber); font-weight: 700; }
+.hb-full > summary { cursor: pointer; color: var(--ngo-muted); }
+.hb-foot { display: flex; justify-content: flex-end; }
 .b-empty { align-self: flex-start; color: var(--ngo-muted); }
 .bb-name { min-width: 0; max-width: 96px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ngo-ink-purple); }
 .bb-arrow { flex: none; color: var(--ngo-muted); }
@@ -348,8 +350,6 @@ body.offline #board { filter: grayscale(.6); }
 #topo { background: transparent; }
 .topo-head { flex: none; display: flex; align-items: center; gap: 8px; height: 74px; padding: 0 8px 0 0; }
 .root-port-gap { flex: none; width: var(--gutter); align-self: stretch; }
-.pins-strip { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; height: 100%; overflow-x: auto; overflow-y: hidden; padding: 0 4px; scrollbar-width: none; }
-.pins-strip::-webkit-scrollbar { display: none; }
 .relay-btn { flex: none; height: 28px; min-height: 0; padding: 0 10px; gap: 5px; }
 .relay-btn .px-ico { width: 16px; height: 16px; }
 /* a pin in force: a small sticky note (its sentence on hover); a proposal stays open, dashed, one click accepts it */
@@ -367,9 +367,37 @@ body.offline #board { filter: grayscale(.6); }
 .st-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font: 12px/1.45 var(--ngo-font-text); color: var(--ngo-ink); }
 .topo-scroll { position: relative; flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
 .topo-tree { padding: 6px 0 14px var(--gutter); }
-/* 现状 (standing.js): under the seats — what waits for the person, every open work order and who holds it, alarms, quota */
-.standing { display: flex; flex-direction: column; gap: 10px; margin: 0 var(--gutter) 40px var(--gutter); }
-.sd-asks, .sd-orders { display: flex; flex-direction: column; gap: 6px; }
+/* the column as folding sections (fold.js): 等你 · 工单 · 席位 · 闹钟·额度. A section's title bar is the windows' section
+   heading with a triangle; folded, the small picture at its right end stays in sight. Sections other than 席位 sit
+   inside the wire gutter; the seat tree keeps its own gutter for the trunks. */
+.fold { margin-bottom: 6px; }
+.fold:last-child { margin-bottom: 40px; }
+.fold-head { display: flex; align-items: center; gap: 6px; width: calc(100% - 2 * var(--gutter)); margin: 6px var(--gutter) 6px; padding: 2px 2px 4px 0; background: none;
+  border: 0; border-bottom: var(--ngo-bw) solid var(--ngo-ink-purple); color: var(--ngo-ink-purple); font: 700 14px/1.4 var(--ngo-font-pixel); text-align: left; cursor: pointer; }
+.fold-head:hover .fold-title { text-decoration: underline dotted; text-underline-offset: 3px; }
+.fold-tri { flex: none; width: 0; height: 0; border-style: solid; border-width: 5px 0 5px 7px; border-color: transparent transparent transparent var(--ngo-ink-purple); }
+.fold.open > .fold-head .fold-tri { transform: rotate(90deg); }
+.fold-n { flex: none; min-width: 18px; padding: 0 4px; background: var(--ngo-ink-purple); color: var(--ngo-on-dark); font: 400 12px/16px var(--ngo-font-pixel); text-align: center; }
+.fold-glance { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+.fold.open > .fold-head .fold-glance { display: none; }
+.fold-body { display: flex; flex-direction: column; gap: 6px; margin: 0 var(--gutter); }
+.fold[data-fold="seats"] > .fold-body { display: block; margin: 0; }
+.fold[data-fold="seats"] > .fold-head { margin-bottom: 0; }
+/* 等你 is the person's own: its bar is marked like what waits in it */
+.fold[data-fold="wait"] > .fold-head { background: var(--ngo-mark); padding-left: 6px; border: var(--ngo-bw) solid var(--ngo-ink-purple); }
+.fold-empty { height: 4px; }
+/* pictures on a folded bar: an order or a seat each a cell */
+.gl-cells { display: inline-flex; flex-wrap: nowrap; gap: 2px; }
+.gl-cells i { flex: none; display: block; width: 7px; height: 11px; border: 1px solid var(--ngo-ink-purple); background: var(--ngo-body); }
+.gl-cells i.gl-working, .gl-cells i.gl-checking, .gl-cells i.run { background: var(--seat, var(--ngo-ink-purple)); animation: ngo-blink 1s steps(2, end) infinite; }
+.gl-cells i.gl-checking { background: var(--ngo-amber); }
+.gl-cells i.gl-review { background: var(--ngo-ok); }
+.gl-cells i.gl-look { background: var(--ngo-danger); }
+.gl-cells i.gl-closing { background: var(--ngo-ink-purple); }
+.gl-cells i.gl-yours { background: var(--ngo-mark); }
+.gl-cells i.gl-seat { width: 9px; height: 9px; border-radius: 50%; background: var(--seat); }
+.gl-cells i.gl-seat.still { filter: grayscale(1); opacity: .6; }
+.gl-alarm { display: inline-flex; align-items: center; gap: 3px; font: 400 12px/1 var(--ngo-font-pixel); }
 .sd-ask { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 4px 8px; background: var(--ngo-mark); border: var(--ngo-bw) solid var(--ngo-ink-purple);
   box-shadow: var(--ngo-shadow-sm); font: inherit; color: var(--ngo-ink-purple); text-align: left; cursor: pointer; }
 .sd-ask-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 14px/1.4 var(--ngo-font-text); color: var(--ngo-ink); }
@@ -379,20 +407,48 @@ body.offline #board { filter: grayscale(.6); }
 .sd-order:hover { background: var(--ngo-panel); }
 .sd-order .px-ico { flex: none; }
 .sd-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 14px/1 var(--ngo-font-pixel); }
+.sd-order:focus-visible { outline: var(--ngo-bw) dotted var(--ngo-ink-purple); outline-offset: 2px; }
+.sd-order.flash { animation: ngo-pop .2s steps(8, end) both; }
+/* a check cell: passed green, failed red, ran out of time amber, still to run empty (blinking while the board runs it) */
 .sd-checks i.done { background: var(--ngo-ok); }
 .sd-checks i.bad { background: var(--ngo-danger); }
+.sd-checks i.unk { background: var(--ngo-amber); }
 .sd-returns { border-style: dashed; }
 .sd-returns i { background: var(--ngo-amber); }
 .sd-cost { flex: none; font: 12px/1 var(--hb-mono); color: var(--ngo-muted); }
+.sd-keys { display: inline-flex; flex: none; gap: 4px; }
+/* whose move it is: the person's (yellow), a handed-back order that needs a look (red edge), finished ones greyed */
 .sd-order.sd-yours { background: var(--ngo-mark); }
-.sd-order.sd-stuck { border-color: var(--ngo-danger); border-left-color: var(--ngo-danger); }
-.sd-order.sd-paused, .sd-order.sd-closed { background: var(--ngo-inactive); }
-.sd-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; min-height: 24px; }
-.sd-alarm { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 6px 0 4px; background: var(--ngo-body); border: var(--ngo-bw) solid var(--ngo-ink-purple);
-  border-bottom: 4px solid var(--seat, var(--ngo-ink-purple)); font: 400 12px/1 var(--ngo-font-pixel); color: var(--ngo-ink-purple); }
-.sd-decided { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 6px; background: var(--ngo-ice); border: var(--ngo-bw) solid var(--ngo-ink-purple);
-  font: 400 12px/1 var(--ngo-font-pixel); color: var(--ngo-ink-purple); cursor: pointer; }
-.sd-quotas { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px 10px; margin-left: auto; }
+.sd-order.sd-look { border-color: var(--ngo-danger); border-left-color: var(--ngo-danger); }
+.sd-order.sd-merged, .sd-order.sd-dropped { background: var(--ngo-inactive); }
+.sd-order.sd-dropped .sd-name { text-decoration: line-through; }
+/* an opened ticket (the second level) hangs under it like a drawer in its seat's colour */
+.sd-order.opened { border-bottom-style: dashed; }
+.od { display: flex; flex-direction: column; gap: 6px; margin: -7px 0 2px 6px; padding: 8px 10px; background: var(--ngo-body); border: var(--ngo-bw) solid var(--ngo-ink-purple);
+  border-top: 0; border-left: 6px solid var(--seat, var(--ngo-ink-purple)); font-size: 12px; line-height: 17px; color: var(--ngo-ink); }
+.od-why { display: flex; gap: 8px; align-items: baseline; }
+.od-why b { flex: none; font: 400 12px/16px var(--ngo-font-pixel); padding: 0 4px; background: var(--ngo-ink-purple); color: var(--ngo-on-dark); }
+.od-goal { overflow-wrap: anywhere; }
+.od-checks { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
+.od-checks li { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.od-checks li i { flex: none; width: 8px; height: 12px; border: 1px solid var(--ngo-ink-purple); background: var(--ngo-line-soft); }
+.od-checks li.od-passed i { background: var(--ngo-ok); }
+.od-checks li.od-failed i { background: var(--ngo-danger); }
+.od-checks li.od-undecided i { background: var(--ngo-amber); }
+.od-checks code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px/16px var(--hb-mono); }
+.od-word { flex: none; color: var(--ngo-muted); }
+.od-keys { display: flex; flex-wrap: wrap; gap: 4px; }
+.sd-back { display: flex; gap: 6px; }
+/* a seat the person stopped, in 等你: grey face, how many orders wait on it, the key that lets it go on */
+.av.still { filter: grayscale(1); opacity: .7; }
+.sd-held { cursor: default; }
+.sd-held-n { flex: none; display: inline-flex; align-items: center; gap: 2px; font: 400 12px/1 var(--ngo-font-pixel); }
+.sd-pin { cursor: default; background: var(--ngo-body); border-style: dashed; }
+/* 闹钟 · 额度 */
+.sd-alarm-row { display: flex; align-items: center; gap: 6px; min-height: 28px; padding: 2px 6px; background: var(--ngo-body); border: var(--ngo-bw) solid var(--ngo-ink-purple);
+  border-left: 6px solid var(--seat, var(--ngo-ink-purple)); }
+.sd-alarm-at { flex: none; font: 400 12px/1 var(--ngo-font-pixel); color: var(--ngo-ink-purple); }
+.sd-quotas { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; padding: 2px 0; }
 .sd-quota { display: inline-flex; align-items: center; gap: 4px; font: 400 12px/1 var(--ngo-font-pixel); color: var(--ngo-ink-purple); }
 .node-wrap { position: relative; margin-bottom: 10px; }
 .node-wrap.forked { margin-top: 26px; }
@@ -409,13 +465,18 @@ body.offline #board { filter: grayscale(.6); }
 .n-top { display: flex; align-items: center; gap: 6px; min-width: 0; height: 22px; }
 .n-top .meters { margin-left: 2px; }
 .n-name { min-width: 0; font: 600 13px/18px var(--ngo-font-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.n-tag { flex: none; padding: 0 4px; border: 1px solid var(--ngo-ink-purple); background: var(--ngo-ice); color: var(--ngo-ink-purple); font-size: 12px; line-height: 14px; }
 .n-sub { min-width: 0; height: 14px; font: 12px/14px var(--hb-mono); color: var(--ngo-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .n-sub.slot-bad { color: var(--ngo-danger); font-weight: 600; }
 .n-sub.slot-warn { color: var(--ngo-amber); font-weight: 600; }
 .node.blocked { border-color: var(--ngo-danger); }
 .node.talking { outline: 3px solid var(--seat); outline-offset: 1px; }
 .n-glyphs { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+/* a seat the person stopped: its face greys and a play key waits beside its name */
+.node.held .n-av .av { filter: grayscale(1); opacity: .7; }
+.n-carry { display: grid; place-items: center; width: 22px; height: 22px; padding: 0; cursor: pointer; background: var(--ngo-mark); border: var(--ngo-bw) solid var(--ngo-ink-purple); box-shadow: 2px 2px 0 var(--ngo-ink-purple); }
+.n-carry:hover { outline: var(--ngo-bw) dotted var(--ngo-ink-purple); outline-offset: 2px; }
+.n-carry:active { box-shadow: none; transform: translate(2px, 2px); }
+.n-carry:disabled { cursor: default; opacity: .5; }
 .lease-stack { position: absolute; left: 0; top: 0; right: var(--gutter); height: 52px; pointer-events: auto; }
 .old-card { position: absolute; left: calc(var(--k) * 6px); top: calc(var(--k) * 5px); right: calc(var(--k) * -6px); height: 52px; background: var(--ngo-inactive); border: var(--ngo-bw) solid var(--ngo-ink-purple); }
 .node-wrap:has(.lease-stack) { margin-bottom: 20px; }
@@ -442,6 +503,7 @@ body.offline #board { filter: grayscale(.6); }
 .bk:hover { outline: var(--ngo-bw) dotted var(--ngo-ink-purple); outline-offset: -5px; }
 .bk:active { border-color: var(--ngo-bevel-lo) var(--ngo-bevel-hi) var(--ngo-bevel-hi) var(--ngo-bevel-lo); }
 .bk:disabled { opacity: .5; }
+.bk.armed { background: var(--ngo-danger); color: var(--ngo-on-dark); }
 .x { position: relative; display: block; width: 12px; height: 12px; }
 .x::before, .x::after { content: ''; position: absolute; left: 5px; top: -1px; width: 2px; height: 14px; background: var(--ngo-ink-purple); transform: rotate(45deg); }
 .x::after { transform: rotate(-45deg); }
@@ -454,11 +516,14 @@ body.offline #board { filter: grayscale(.6); }
 .veto-go { min-height: 26px; padding: 0 8px; gap: 4px; }
 /* more undecided decisions of this seat: one miniature card each, drawn like the big one (seat bar + white body);
    hover = its sentence, click = open them all */
-.b-dots { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 0 0 8px; margin-top: -2px; }
-.b-dot { width: 18px; height: 11px; padding: 0; background: var(--ngo-body); border: var(--ngo-bw) solid var(--ngo-ink-purple); border-left: 5px solid var(--seat); box-shadow: 1px 1px 0 var(--ngo-bevel-lo); cursor: pointer; }
-.b-dot:hover { outline: var(--ngo-bw) dotted var(--ngo-ink-purple); outline-offset: 1px; }
-.b-fold { align-self: flex-start; width: 22px; height: 14px; margin-left: 8px; padding: 0; display: grid; place-items: center; border: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-rail); cursor: pointer; }
-.up { width: 0; height: 0; border-style: solid; border-width: 0 5px 5px 5px; border-color: transparent transparent var(--ngo-ink-purple) transparent; }
+/* what a seat decided by itself, folded into a count on its card (the root's sits above the tree): pressed, the
+   decisions unfold under the card */
+.n-dec { display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 5px 0 3px; background: var(--ngo-ice); border: var(--ngo-bw) solid var(--ngo-ink-purple);
+  box-shadow: 2px 2px 0 var(--ngo-ink-purple); font: 400 12px/1 var(--ngo-font-pixel); color: var(--ngo-ink-purple); cursor: pointer; }
+.n-dec.on { box-shadow: none; transform: translate(2px, 2px); background: var(--ngo-panel); }
+.n-dec .av { box-shadow: none; }
+.root-decisions { display: flex; padding: 6px var(--gutter) 0 var(--gutter); }
+.root-decisions:empty { display: none; }
 .topo-add-mini { flex: none; width: 28px; height: 28px; min-height: 0; padding: 0; display: grid; place-items: center; }
 .plus { position: relative; width: 12px; height: 12px; }
 .plus::before, .plus::after { content: ''; position: absolute; left: 5px; top: 0; width: 2px; height: 12px; background: var(--ngo-ink-purple); }
@@ -876,24 +941,12 @@ body.offline #board { filter: grayscale(.6); }
 .radio-card:has(input:focus-visible) { outline: var(--ngo-bw) dotted var(--ngo-ink-purple); outline-offset: 2px; }
 .rc-body { display: flex; flex-direction: column; gap: 2px; }
 .rc-body b { font-weight: 400; font-size: 14px; }
-.check-row { display: flex; align-items: flex-start; gap: 6px; padding: 6px 8px; border: var(--ngo-bw) dashed var(--ngo-ink-purple); cursor: pointer; font-size: 12px; }
-.check-row b { font-weight: 400; font-size: 14px; }
-.check-row input { margin: 2px 0 0; }
 .acc-note { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; font-size: 12px; }
 .acc-note b { font-weight: 400; }
 .adv-sec { border: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-body); }
 .adv-sec > summary { padding: 6px 10px; cursor: pointer; font-size: 12px; color: var(--ngo-ink-purple); user-select: none; }
 .adv-sec[open] > summary { border-bottom: 1px solid var(--ngo-line-soft); }
 .adv-sec > .form-grid { padding: 8px 10px 4px; }
-.dlg-text { max-width: 440px; font: 13px/1.6 var(--ngo-font-text); color: var(--ngo-ink); text-align: center; }
-/* worktree panel in the seat window */
-.wt-box { display: flex; flex-direction: column; gap: 6px; }
-.wt-line { font-size: 12px; }
-.wt-line.bad { color: var(--ngo-danger); }
-.wt-state { display: flex; align-items: center; gap: 6px; font-size: 14px; }
-.wt-dot { width: 10px; height: 10px; border: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-ok); }
-.wt-dot.pending { background: var(--ngo-amber); }
-.wt-stat { margin: 0; max-height: 140px; overflow: auto; padding: 6px 8px; border: 1px solid var(--ngo-line-soft); background: var(--ngo-body); font: 12px/1.45 var(--hb-mono); color: var(--ngo-ink); white-space: pre; }
 .kit-win { display: flex; flex-direction: column; gap: 8px; height: 100%; }
 .seat-form textarea, .kit-ta { font: 12px/1.5 var(--hb-mono); color: var(--ngo-ink); }
 .kit-ta { flex: 1; resize: none; }
@@ -988,7 +1041,7 @@ body.offline #board { filter: grayscale(.6); }
 .ns-title { font-size: 20px; }
 .ns-text { font: 13px/1.6 var(--ngo-font-text); color: var(--ngo-ink); }
 .empty-arrow.up { transform: none; }
-body.archived .composer, body.archived .bk, body.archived .held-key { pointer-events: none; }
+body.archived .composer, body.archived .bk { pointer-events: none; }
 body.archived #board::after { content: ''; position: absolute; left: 10px; bottom: 10px; z-index: 7; width: 64px; height: 64px; background: url('/ui/img/installer.png') 0 0 / 64px 64px; image-rendering: pixelated; opacity: .9; pointer-events: none; }
 
 /* small screens: keep everything inside, no horizontal scrollbars */
@@ -1029,18 +1082,6 @@ html.still .bb-row.ngo-shake, html.still .ngo-open, html.still .ngo-pop, html.st
 .task-title { font-size: 12px; line-height: 15px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .task-files { display: flex; flex-direction: column; border: var(--ngo-bw) solid var(--ngo-ink-purple); border-top: 0; background: var(--ngo-body); }
 .task-files.loose { border-top: var(--ngo-bw) solid var(--ngo-ink-purple); }
-/* a worker's receipt as a card (ui/receipt.js): one line folded, the lists unfolded */
-.rc { font-size: 12px; line-height: 17px; }
-.rc-head { cursor: pointer; font-weight: 700; color: var(--ngo-ink-purple); }
-.rc[data-status="blocked"] > .rc-head, .rc[data-status="failed"] > .rc-head { color: var(--ngo-danger); }
-.rc-done { margin: 4px 0; padding-left: 18px; }
-.rc-done li { margin: 2px 0; overflow-wrap: anywhere; }
-.rc-block { margin: 4px 0; padding: 2px 6px; border-left: 3px solid var(--ngo-danger); overflow-wrap: anywhere; }
-.rc-note { margin: 4px 0; opacity: .75; }
-.rc-mades { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
-.rc-made { border: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-body); font: inherit; font-size: 12px; padding: 0 6px; cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rc-made:hover { background: var(--ngo-panel); }
-.rc-foot { display: flex; justify-content: flex-end; }
 /* "right now": one line per turn in flight, above the conversation (ui/nowbar.js) */
 .now-bar { flex: none; display: flex; flex-direction: column; border-bottom: var(--ngo-bw) solid var(--ngo-ink-purple); background: var(--ngo-panel); }
 .now-row { display: flex; align-items: center; gap: 6px; min-height: 22px; padding: 2px 8px; border: 0; background: none; font: inherit; font-size: 12px; color: var(--ngo-ink-purple); text-align: left; white-space: nowrap; cursor: pointer; overflow: hidden; }

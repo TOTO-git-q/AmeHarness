@@ -38,9 +38,8 @@ export function fill(el, ...kids) { el.replaceChildren(); add(el, kids); return 
 // A fixed palette of the kit's candy colours. Which seat gets which is a hash of its id, never its name or role.
 const SEAT_PALETTE = ['--ngo-pink-d', '--ngo-stat-blue', '--ngo-ok', '--ngo-amber', '--ngo-link-blue', '--ngo-rust', '--ngo-cyan-d', '--ngo-rose', '--ngo-ink-purple-d', '--ngo-orchid'];
 export const HUMAN = 'you';
-/** The statuses of a turn that is still going (the kernel's INFLIGHT): queued, starting, running, settling, or
- *  waiting for the workspace. The one list every view asks. */
-export const IN_FLIGHT = new Set(['queued', 'starting', 'running', 'settling', 'waiting_workspace']);
+/** The statuses of a turn that is still going (the kernel's INFLIGHT). */
+export const IN_FLIGHT = new Set(['queued', 'starting', 'running', 'settling']);
 export function hashStr(s) {
   let x = 2166136261;
   for (const c of String(s)) { x ^= c.codePointAt(0); x = Math.imul(x, 16777619); }
@@ -145,46 +144,6 @@ export function stripFenceIndent(line, indent) {
   let n = 0;
   while (n < indent && s[n] === ' ') n++;
   return n ? s.slice(n) : s;
-}
-
-/** Split a seat's reply into what is shown and the marker lines the kernel turned into entries of their own:
- *  {body, markers:[{tag,text}]}. It mirrors the kernel's extraction exactly — only the marker `names` the kernel
- *  itself is configured with (state.markers) count, case-insensitively; lines inside fenced or indented code are
- *  left alone; a marker with nothing after it is not one. Any other bracketed word (`[INFO] started`) is ordinary
- *  text. With no names nothing is stripped. A person's own message never goes through this (see Store.shown). */
-export function splitMarkers(text, names = []) {
-  const src = String(text || '');
-  const list = [...new Set((names || []).map((n) => String(n).toLowerCase()).filter(Boolean))].sort((a, b) => b.length - a.length);
-  if (!list.length) return { body: src.trim(), markers: [] };
-  const rx = new RegExp('^\\s{0,3}(?:[-*+>]\\s+)?\\[(' + list.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')\\]\\s*(.*)$', 'i');
-  const isCodeIndent = (l) => /^(?: {4}|\t)/.test(l);
-  const lines = src.split(/\r?\n/);
-  const body = [], markers = [];
-  let fence = null;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (fence === null) {
-      const f = openFence(line);
-      if (f) { fence = f; body.push(line); continue; }
-    } else {
-      if (isCloseFence(line, fence)) fence = null;
-      body.push(line);
-      continue;
-    }
-    if (isCodeIndent(line)) { body.push(line); continue; }
-    const m = rx.exec(line);
-    if (m && m[2].trim()) { markers.push({ tag: m[1], text: m[2].trim() }); continue; }
-    if (line === '' && body.length && body[body.length - 1] === '') {
-      let prev = body.length - 1;
-      while (prev >= 0 && body[prev] === '') prev--;
-      let next = i + 1;
-      while (next < lines.length && lines[next] === '') next++;
-      if (!(prev >= 0 && isCodeIndent(body[prev]) && next < lines.length && isCodeIndent(lines[next]))) continue;
-    }
-    body.push(line);
-  }
-  const joined = body.join('\n');
-  return { body: fence ? joined.replace(/^\s+/, '') : joined.trim(), markers };
 }
 
 /* ---------------------------------------------------------------- tiny event bus */

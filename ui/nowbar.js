@@ -1,6 +1,6 @@
 // "What is going on right now", answered without asking anyone: one line for every turn in flight, whoever it
 // answers to. Who is doing which piece of work, for how long (and how long that seat's turns usually take), what it
-// did last; or whom it is waiting for. Everything comes from what the workbench already holds (live turns, the
+// did last. Everything comes from what the workbench already holds (live turns, the
 // session's turns, the rail's task titles); nothing here calls a model. Clicking a line opens that seat.
 import { h, fill, seatColor, tsMs, IN_FLIGHT } from './util.js';
 import { inline } from './md.js';
@@ -40,10 +40,7 @@ export function initNowBar(host, store, ui) {
     const since = tsMs(turn?.started);
     const elapsed = since == null ? null : (Date.now() - since) / 1000;
     let state, detail = '';
-    if (L.status === 'waiting_workspace') {
-      state = store.waitingPhrase(L.waiting_on || turn?.waiting_on);
-      detail = elapsed == null ? '' : `已等 ${span(elapsed)}`;
-    } else if (L.status === 'running') {
+    if (L.status === 'running') {
       const norm = usual(L.seat, L.id);
       state = [elapsed == null ? '进行中' : `已 ${span(elapsed)}`, norm == null ? null : `它通常 ${span(norm)}`].filter(Boolean).join(' · ');
       detail = store.doing(L);
@@ -65,7 +62,7 @@ export function initNowBar(host, store, ui) {
       return el;
     }));
   }
-  for (const topic of ['live', 'state', 'topology', 'entry', 'session-switched']) store.on(topic, paint);
+  for (const topic of ['live', 'state', 'entry', 'session-switched']) store.on(topic, paint);
   setInterval(paint, REPAINT_MS);
   paint();
 }

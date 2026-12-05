@@ -10,8 +10,8 @@ import { h, fill, HUMAN, seatColor, fmtTime, fmtNum, icon, rafThrottle, basename
 import { avatar, meters, typing, envelopes, seatTip, kv, asksForYou, toolCells, planCells } from './seatviz.js';
 import { modelDisplay, modelName, effortPlan, effortOfModel, seatSwitch, openModelPickerPopover, labelFollowsModel } from './modelpicker.js';
 import { initNowBar } from './nowbar.js';
-import { receiptOf, receiptCard } from './receipt.js';
 import { renderMarkdown, folded } from './md.js';
+import { handBackOf, handBackCard } from './handback.js';
 import { stateWord, opsFor, opKey } from './words.js';
 import { tip } from './tip.js';
 import { toast } from './toast.js';
@@ -20,13 +20,13 @@ import { seatNickname, toggleWindow } from './windows.js';
 const STATEFUL = new Set(['mark', 'worklog', 'pin', 'ask']); // §2's four kernel kinds; every other kind is a message
 const STATUS_WORD = {
   failed: '执行失败', timeout: '已超时', stopped: '已手动停止', no_reply: '这一轮没有输出',
-  blocked: '受阻', in_progress: '尚未完成', invalid_receipt: '回执无效', no_receipt: '没有回执',
+  blocked: '受阻',
 };
 
 function replyStatus(entry) {
   const data = entry.data || {};
   if (data.status && data.status !== 'done') return data.status;
-  return data.delivery_status || (data.signals?.includes('no_reply') ? 'no_reply' : data.receipt?.status);
+  return data.delivery_status || (data.signals?.includes('no_reply') ? 'no_reply' : undefined);
 }
 
 export function initChat(root, store, ui) {
@@ -235,17 +235,7 @@ export function initChat(root, store, ui) {
   }
   const failedOf = (e) => !!e.data?.error || Object.hasOwn(STATUS_WORD, replyStatus(e));
   const looksMd = (s) => /```|^\s{0,3}(#{1,3}\s|[-*+]\s|\d+[.)]\s|>|\|)|\*\*|`[^`]+`/m.test(s);
-  // an entry's text never changes once written: strip its marker lines once (per set of marker names), not per paint
-  const shownCache = new WeakMap();
-  const shown = (e) => {
-    if (!(e.data?.turn || store.seat(e.from))) return String(e.text ?? '');
-    const names = store.markerNames.join(',');
-    const c = shownCache.get(e);
-    if (c && c.names === names) return c.text;
-    const text = store.shown(e.text, e.from);
-    shownCache.set(e, { names, text });
-    return text;
-  };
+  const shown = (e) => store.shown(e.text, e.from);
   const replyToYou = (e) => e.kind === 'msg' && e.from !== HUMAN && e.data?.turn && !e.data.live && (e.to || []).includes(HUMAN);
   const emptyReply = (e, text = shown(e)) => replyToYou(e) && !text.trim() && !(e.refs || []).some(Boolean) &&
     !failedOf(e) && !markerCount(e) && !proposalsFor(e.seq).length;
@@ -258,7 +248,7 @@ export function initChat(root, store, ui) {
     const d = e.data || {};
     const status = replyStatus(e);
     const label = (STATUS_WORD[status] || '执行出错') + (times > 1 ? ` ×${times}` : '');
-    const detail = d.error || d.receipt?.blocker;
+    const detail = d.error;
     const more = d.turn ? h('button.be-more', { type: 'button', onclick: (ev) => { ev.stopPropagation(); ui.inspectTurn?.(d.turn, 'stderr'); } }, '查看 stderr / 详情 ›') : null;
     // What a failed turn offers follows from what ran it (the adapter that turn used), never from the error's wording:
     // a seat that drives a browser gets the browser, a seat that talks to an API with a key gets the key settings.
@@ -288,7 +278,7 @@ export function initChat(root, store, ui) {
     const kids = [];
     if (!me && e.kind === 'ask') kids.push(h('span.q-mark', '?'));
     if (me) kids.push(text);
-    else if (receiptOf(e)) kids.push(receiptCard(e, ui, { open: true }));
+    else if (handBackOf(e)) kids.push(handBackCard(e, store, ui, { open: true }));
     else if (text) kids.push(folded(renderMarkdown(text), store.state?.words?.reading));
     let b = null;
     if (text || refs.length || (!me && e.kind === 'ask')) {
@@ -409,8 +399,8 @@ export function initChat(root, store, ui) {
     const av = avatar(e.from, who, { size: 18 });
     if (store.seat(e.from)) { seatTip(av, store, e.from); av.onclick = () => toggleSeat(e.from, av); }
     const liveNow = e.data?.live && store.turnById(e.data.turn)?.status === 'running';
-    const textEl = receiptCard(e, ui) || h(`div.bb-text${S.open.has(e.seq) ? '.full' : ''}`, text);
-    if (!receiptOf(e)) textEl.onclick = () => { if (String(getSelection?.() || '')) return; if (S.open.has(e.seq)) S.open.delete(e.seq); else S.open.add(e.seq); textEl.classList.toggle('full'); };
+    const textEl = handBackCard(e, store, ui) || h(`div.bb-text${S.open.has(e.seq) ? '.full' : ''}`, text);
+    if (!handBackOf(e)) textEl.onclick = () => { if (String(getSelection?.() || '')) return; if (S.open.has(e.seq)) S.open.delete(e.seq); else S.open.add(e.seq); textEl.classList.toggle('full'); };
     // a proposal's state is its own (open / done / dismissed); everything else is named by its kind (words.js)
     const wk = e.data?.propose ? 'propose' : kind;
     const keys = opsFor(store, wk, st).map((o) => opKey(o, async (op, b) => {
@@ -588,7 +578,6 @@ export function initChat(root, store, ui) {
       const R = liveRow(L);
       const body = store.shown(L.text, L.seat);
       const queued = L.status === 'queued';
-      const waitWs = L.status === 'waiting_workspace';
       if (R.body !== body) {
         R.body = body;
         patchMarkdown(R.textHost, body);
@@ -619,22 +608,20 @@ export function initChat(root, store, ui) {
         const cr = Number(u.cache_read ?? u.cache_read_tokens ?? 0);
         R.usage = ctx > 0 ? { ctx, hit: cr > 0 ? Math.round((cr / ctx) * 100) : null } : null;
       }
-      const doing = queued || waitWs ? '' : store.doing(L);
+      const doing = queued ? '' : store.doing(L);
       // the name follows the seat while the turn runs: a seat renamed mid-turn is not left under its old name
       const who = whoOf(L.seat, L.id);
       if (R.who !== who) { R.who = who; R.whoEl.textContent = who; }
-      const avKey = (queued || waitWs ? 'q' : 'r') + '|' + who;
-      if (R.av !== avKey) { R.av = avKey; fill(R.avHost, avatar(L.seat, who, { size: 28, running: !queued && !waitWs })); }
+      const avKey = (queued ? 'q' : 'r') + '|' + who;
+      if (R.av !== avKey) { R.av = avKey; fill(R.avHost, avatar(L.seat, who, { size: 28, running: !queued })); }
       R.strip.style.setProperty('--seat', seatColor(L.seat));
-      const waitText = waitWs ? store.waitingPhrase(L.waiting_on) : '';
-      const stripSig = `${L.status}|${L.tools.length}|${L.tools.length && L.tools[L.tools.length - 1].done}|${L.tools.some((x) => x.subagent)}|${doing}|${metaText}|${waitText}`;
+      const stripSig = `${L.status}|${L.tools.length}|${L.tools.length && L.tools[L.tools.length - 1].done}|${L.tools.some((x) => x.subagent)}|${doing}|${metaText}`;
       if (R.stripSig !== stripSig) {
         R.stripSig = stripSig;
         fill(R.strip,
-          queued || waitWs ? null : toolCells(L.tools, { ahead: Math.max(2, 6 - L.tools.length), tipFor: (t) => kv([['tool', t.name || '—'], ['', t.text || '']]) }),
+          queued ? null : toolCells(L.tools, { ahead: Math.max(2, 6 - L.tools.length), tipFor: (t) => kv([['tool', t.name || '—'], ['', t.text || '']]) }),
           queued ? [icon('hourglass', 16), h('span.ws-wait', '排队等待中')]
-            : waitWs ? [icon('hourglass', 16), h('span.ws-wait', waitText)]
-              : [typing(), doing ? h('span.ws-wait', doing) : null, planned ? planCells(planned) : metaText ? h('span.ws-meta', metaText) : null]);
+            : [typing(), doing ? h('span.ws-wait', doing) : null, planned ? planCells(planned) : metaText ? h('span.ws-meta', metaText) : null]);
       }
       R.stop.disabled = store.archived;
       want.push(R.el);

@@ -1,73 +1,78 @@
-// 现状: what the person would otherwise have to go and ask for, drawn from one answer of the kernel
-// (/api/sessions/<sid>/standing): what waits for their word, every work order that is not closed and who holds it
-// now, the alarms that are set, what the seats settled by themselves, how much of each vendor's quota is used.
-// A work order reads left to right as "who has it, what it is, how its checks went, how often it came back";
-// nothing here calls a model, and nothing is explained in words that a picture can carry.
+// 现状, three of the coordination column's folding sections (fold.js), all drawn from one answer of the kernel
+// (/api/sessions/<sid>/standing): 等你 (what waits for the person's word: a seat's question, a proposed pin, a seat they
+// stopped), 工单 (every work order that is not finished, one ticket each; a ticket opens in place to its second level)
+// and 闹钟 · 额度. The fourth section, 席位, is the seat tree (topo.js). Nothing here calls a model, and nothing is
+// explained in words that a picture can carry.
 import { h, fill, seatColor, icon, HUMAN } from './util.js';
-import { avatar, cells, kv, typing } from './seatviz.js';
+import { avatar, cells, kv } from './seatviz.js';
 import { inline } from './md.js';
 import { tip } from './tip.js';
-import { toggleWindow } from './windows.js';
+import { toast } from './toast.js';
+import { fold } from './fold.js';
+import { opsFor, opKey } from './words.js';
+import { orderRow, orderDetail, orderKeys, backLine, stateCells, FINAL } from './orders.js';
 
-const CHECK_CELLS = 12; // a row's check strip never outgrows its line: past this each cell stands for several checks
 const firstLine = (text) => String(text || '').split('\n').map((x) => x.trim()).find(Boolean) || '';
 const clock = (iso) => String(iso || '').slice(11, 16);
-const money = (usd) => (usd ? `$${Number(usd).toFixed(2)}` : null);
 
-// A work order's state as a picture: who holds it now and the mark beside them. `who` reads the row.
-const HOLDS = {
-  working: { who: (row) => row.waiting_on, mark: () => typing(), busy: true },
-  returned: { who: (row) => row.waiting_on, mark: () => icon('refresh', 16) },
-  handed_back: { who: (row) => row.waiting_on, mark: () => icon('mail', 16) },
-  stuck: { who: (row) => row.seat, mark: () => icon('warning', 16) },
-  paused: { who: (row) => row.seat, mark: () => icon('pause', 16) },
-  closed: { who: (row) => row.owner, mark: () => icon('check', 16) },
-};
-
-export function initStanding(host, store, ui) {
+export function initStanding(store, ui) {
+  const wait = fold('wait', { title: '等你', open: true });
+  const work = fold('work', { title: '工单', open: true });
+  const other = fold('other', { title: '闹钟 · 额度', open: false });
+  const opened = new Set(); // tickets opened to their second level, by order name
+  const backs = new Map(); // order name -> the send-back being written
   let painted = '';
   const label = (id) => (id === HUMAN ? '你' : store.label(id));
-  const face = (id, opts) => avatar(id, label(id), { size: 24, ...opts });
+  const repaint = () => { painted = ''; paint(); };
 
-  /** The checks the board ran on the last hand-back, one cell each: passed filled, failed red. */
-  function checks(row) {
-    if (!row.checks) return null;
-    const [passed, total] = row.checks;
-    const per = Math.max(1, Math.ceil(total / CHECK_CELLS));
-    const strip = [];
-    for (let i = 0; i < total; i += per) strip.push(h(i + per <= passed ? 'i.done' : 'i.bad'));
-    return h('span.ws-cells.sd-checks', strip);
-  }
-  function order(row) {
-    const hold = HOLDS[row.state] || HOLDS.stuck;
-    const who = hold.who(row);
-    const el = h(`button.sd-order.sd-${row.state}${who === HUMAN ? '.sd-yours' : ''}`,
-      { type: 'button', style: { '--seat': seatColor(row.seat || row.owner) } },
-      who ? face(who, { running: !!hold.busy }) : null,
-      h('span.sd-name', inline(row.name || firstLine(row.goal))),
-      checks(row),
-      row.returns ? h('span.ws-cells.sd-returns', Array.from({ length: Math.min(row.returns, 5) }, () => h('i'))) : null,
-      h('span.grow'), hold.mark(),
-      money(row.cost_usd) ? h('span.sd-cost', money(row.cost_usd)) : null);
-    tip(el, () => kv([
-      ['工单', row.name || '—'], ['要做成', firstLine(row.goal)], ['在谁手上', who ? label(who) : '—'],
-      row.checks ? ['黑板检查', `${row.checks[0]} / ${row.checks[1]}`] : null,
-      row.returns ? ['退回', `${row.returns} 次`] : null, ['回合', row.turns],
-      row.reason ? ['卡在', row.reason] : null, ['开单', String(row.since || '').slice(0, 16).replace('T', ' ')],
-    ]));
-    el.onclick = () => row.seat && ui.openSeat?.(row.seat, el);
-    return el;
-  }
-  /** Something held for the person's word: a seat's question, a proposed pin, an approval. */
-  function pending(item) {
+  /** A seat's question to the person: it is answered in the conversation, so a click goes there. */
+  function ask(item) {
     const el = h('button.sd-ask', { type: 'button' }, h('span.bang.sm', '!'),
-      item.from ? face(item.from) : null, h('span.sd-ask-text', inline(firstLine(item.text))));
-    el.onclick = () => (item.seq != null ? ui.flashEntry(item.seq)
-      : toggleWindow('approvals', () => ui.openWindow('approvals', el)));
+      item.from ? avatar(item.from, label(item.from), { size: 24 }) : null, h('span.sd-ask-text', inline(firstLine(item.text))));
+    el.onclick = () => ui.flashEntry(item.seq);
     return el;
+  }
+  /** A pin a seat proposed: the person adopts it or not, here. */
+  function pin(item) {
+    const keys = opsFor(store, 'pin', 'proposed').map((op) => opKey(op, async (o, b) => {
+      b.disabled = true;
+      try { await store.api.mark({ re: item.seq, op: o.op }); await store.refreshState(); }
+      catch (err) { toast(err.message, 'bad'); b.disabled = false; }
+    }, { disabled: store.archived }));
+    const el = h('div.sd-ask.sd-pin', h('span.mini-sticky.k'), item.from ? avatar(item.from, label(item.from), { size: 24 }) : null,
+      h('span.sd-ask-text', inline(firstLine(item.text))), h('span.sd-keys', keys));
+    tip(el.querySelector('.sd-ask-text'), () => h('div.tip-text', item.text), { delay: 600 });
+    return el;
+  }
+  /** A seat the person stopped: it takes nothing new (and its orders wait) until they let it go on. */
+  function held(seat, waiting) {
+    const go = h('button.bk', { type: 'button', disabled: !!store.archived }, icon('play', 16), '继续');
+    go.onclick = async () => {
+      go.disabled = true;
+      try { await store.api.carryOn(seat.id); await store.refreshState(); }
+      catch (err) { toast(err.message, 'bad'); go.disabled = false; }
+    };
+    return h('div.sd-ask.sd-held', avatar(seat.id, label(seat.id), { size: 24, cls: 'still' }), h('span.sd-ask-text', label(seat.id)),
+      waiting ? h('span.sd-held-n', icon('pause', 16), String(waiting)) : null, h('span.sd-keys', go));
+  }
+  /** A ticket, and under it its second level while it is opened. */
+  function ticket(o) {
+    const open = opened.has(o.name);
+    const row = orderRow(store, o, { opened: open, onOpen: () => { if (open) opened.delete(o.name); else opened.add(o.name); repaint(); } });
+    if (!open) return [row];
+    const draft = backs.get(o.name);
+    const back = draft == null ? null : backLine(store, o, draft, {
+      onDraft: (value) => backs.set(o.name, value),
+      onClose: () => { backs.delete(o.name); repaint(); },
+      onBlur: () => setTimeout(repaint), // what arrived while it was being written is drawn now
+    });
+    const keys = orderKeys(store, o, { onBack: () => { backs.set(o.name, backs.get(o.name) || ''); repaint(); } });
+    if (back && !draft) setTimeout(() => back.input.isConnected && back.input.focus());
+    return [row, orderDetail(store, o, ui, { keys, back: back?.el })];
   }
   function alarm(a) {
-    const el = h('span.sd-alarm', { style: { '--seat': seatColor(a.seat) } }, icon(a.when ? 'eye' : 'clock', 16), h('span', clock(a.at)));
+    const el = h('div.sd-alarm-row', { style: { '--seat': seatColor(a.seat) } }, icon(a.when ? 'eye' : 'clock', 16),
+      h('span.sd-alarm-at', clock(a.at)), avatar(a.seat, label(a.seat), { size: 18 }), h('span.sd-ask-text', inline(firstLine(a.text))));
     tip(el, () => kv([
       ['叫谁', label(a.seat)], [a.when ? '最晚' : '到点', clock(a.at)], ['做什么', firstLine(a.text)],
       a.when ? ['在等', a.when.command] : null,
@@ -77,28 +82,44 @@ export function initStanding(host, store, ui) {
   }
   function quota(q) {
     if (q.used == null) return null;
-    const el = h('span.sd-quota', h('span.sd-vendor', q.vendor), cells(q.used));
+    const el = h('div.sd-quota', h('span.sd-vendor', q.vendor), cells(q.used));
     tip(el, () => kv([[q.vendor, `${Math.round(q.used * 100)}%`]], '额度'));
     return el;
   }
+
   function paint() {
+    // never redraw under the person's typing: the field would lose its text in progress and its focus
+    const active = document.activeElement;
+    if (active?.matches?.('input') && [wait.el, work.el].some((el) => el.contains(active))) return;
     const S = store.standing;
-    const sig = JSON.stringify(S ? [S.asks, S.to_decide, S.work, S.alarms, (S.decided_for_you || []).length, S.quota] : null);
+    const stopped = store.seats.filter((seat) => seat.held);
+    const sig = JSON.stringify(S ? [S.asks, S.to_decide, S.work, S.alarms, S.quota, store.identity, stopped.map((s) => s.id),
+      [...opened], [...backs.keys()], store.archived] : null);
     if (sig === painted) return;
     painted = sig;
-    if (!S) { host.hidden = true; return; }
-    const asks = [...(S.asks || []), ...(S.to_decide || [])].map(pending);
-    const orders = (S.work || []).map(order);
-    const decided = (S.decided_for_you || []).length;
-    const settled = decided ? h('button.sd-decided', { type: 'button' }, icon('bookmark', 16), h('span', String(decided))) : null;
-    if (settled) {
-      settled.onclick = () => toggleWindow('pins', () => ui.openWindow('pins', settled));
-      tip(settled, () => kv((S.decided_for_you || []).slice(-8).map((d) => [label(d.from), firstLine(d.text).slice(0, 60)]), '席位自己定了的'));
-    }
-    const foot = [...(S.alarms || []).map(alarm), settled, h('span.sd-quotas', (S.quota || []).map(quota))].filter(Boolean);
-    host.hidden = false;
-    fill(host, asks.length ? h('div.sd-asks', asks) : null, orders.length ? h('div.sd-orders', orders) : null, h('div.sd-foot', foot));
+    for (const section of [wait, work, other]) section.show(!!S);
+    if (!S) return;
+
+    const asks = S.asks || [], pins = S.to_decide || [], list = S.work || [];
+    const waitingOn = (seat) => list.filter((o) => o.cause === 'held' && o.assignee === seat.id).length;
+    const items = [...asks.map(ask), ...pins.map(pin), ...stopped.map((seat) => held(seat, waitingOn(seat)))];
+    wait.show(items.length > 0);
+    wait.count(items.length || null);
+    fill(wait.body, items);
+
+    const live = list.filter((o) => !FINAL.has(o.state));
+    for (const name of [...opened]) if (!list.some((o) => o.name === name)) opened.delete(name);
+    work.count(live.length);
+    work.glance(stateCells(live));
+    fill(work.body, list.length ? list.flatMap(ticket) : h('div.fold-empty'));
+
+    const alarms = S.alarms || [];
+    const next = [...alarms].sort((a, b) => String(a.at).localeCompare(String(b.at)))[0];
+    other.count(alarms.length || null);
+    other.glance(next ? h('span.gl-alarm', icon(next.when ? 'eye' : 'clock', 16), clock(next.at)) : null);
+    fill(other.body, alarms.map(alarm), h('div.sd-quotas', (S.quota || []).map(quota)));
   }
   for (const topic of ['state', 'quotas', 'session-switched']) store.on(topic, paint);
   paint();
+  return { wait: wait.el, work: work.el, other: other.el, paint: repaint };
 }

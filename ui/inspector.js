@@ -60,7 +60,6 @@ export function initInspector(el, ui) {
         h('tr', h('td', 'started'), h('td', fmtTime(t.started))), h('tr', h('td', 'ended'), h('td', fmtTime(t.ended))),
         h('tr', h('td', 'status'), h('td', t.status)),
         h('tr', h('td', 'delivery'), h('td', outcome.effective_delivery_status || t.delivery_status || '—')),
-        outcome.claimed_receipt_status ? h('tr', h('td', 'claimed_receipt'), h('td', String(outcome.claimed_receipt_status))) : null,
         h('tr', h('td', 'exit_code'), h('td', String(t.exit_code ?? '—'))),
         outcome.host_verified != null ? h('tr', h('td', 'host_verified'), h('td', String(outcome.host_verified))) : null);
     };

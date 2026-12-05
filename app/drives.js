@@ -372,60 +372,141 @@ async function liveFoot(c) {
 /** The person's one-answer view, staged in the page (the kernel is not asked): every state a work order can be in,
  *  something held for the person's word, both kinds of alarm, quota. Each order has to stay one line, the one that
  *  waits on the person has to stand out, and a check strip has to show what passed and what failed. */
+/** Work orders in every state a person meets them in (the shape of /orders and standing.work), for the drives below. */
+const STAGE_ORDERS = `(() => {
+  const { store } = window.__HB;
+  const [lead, a, b] = [store.root || store.seats[0].id, ...store.seats.map((s) => s.id).filter((id) => id !== store.root)];
+  const first = a || lead, second = b || first;
+  const order = (name, state, extra) => ({ name, goal: name, body: '', state, reason: 'dispatched', cause: null, assignee: first, like_seat: null,
+    owner_seat: lead, returns_left: 3, returns_used: 0, verdicts: {}, hand_back: null, turns: 1, cost_usd: 0, ...extra });
+  const work = [
+    order('修巡游', 'working', { assignee: second, verdicts: { 'node tests/patrol.mjs': 'missing' } }),
+    order('地基 3+4', 'queued', { reason: 'check_failed', cause: 'seat_busy', returns_left: 2, returns_used: 1, cost_usd: 6.42, turns: 3,
+      verdicts: { 'npm test': 'passed', 'node tools/check-all.mjs': 'failed', 'python tools/ratchet.py': 'passed' } }),
+    order('第 1 天重挂', 'queued', { assignee: second, cause: 'held', reason: 'sent_back', returns_left: 2, returns_used: 1, cost_usd: 3.1, turns: 2 }),
+    order('第 2 天重挂', 'review', { reason: 'checks_passed', cost_usd: 2.74, turns: 2,
+      verdicts: { 'npm test': 'passed', 'node tests/patrol.mjs --day 2': 'passed', 'python tools/ratchet.py': 'passed' } }),
+    order('录像审查', 'review', { assignee: second, reason: 'timeout' }),
+    order('第 3 天手账页', 'checking', { reason: 'done', cost_usd: 0.8, turns: 2, verdicts: { 'npm test': 'passed', 'node tests/patrol.mjs --day 3': 'missing' } }),
+    order('旧目录删除', 'closing', { assignee: second, reason: 'closing', returns_left: 2, returns_used: 1, cost_usd: 12.6, turns: 5, verdicts: { 'npm test': 'passed' } }),
+  ];
+  return { lead, first, second, work, ended: [order('地基 1+2', 'merged', { reason: 'merged', cost_usd: 9.8, turns: 4, verdicts: { 'npm test': 'passed' } })] };
+})()`;
+
+/** Stage the column's answer (orders in every state, a question, a proposed pin, a stopped seat, alarms, quota) and
+ *  set each section open or folded as asked, whatever an earlier run left in localStorage. */
+const STAGE_COLUMN = (open) => `(async () => {
+  const { store } = window.__HB;
+  const { lead, first, second, work } = ${STAGE_ORDERS};
+  const at = (min) => new Date(Date.now() + min * 60000).toISOString();
+  for (const seat of store.state.seats) seat.held = seat.id === second ? 1 : 0;
+  store.standing = { since: 0, seq: 1,
+    asks: [{ seq: 9001, from: lead, kind: 'ask', text: '第 15 天要不要保留“阿P不在家”那一段？两种做法的截图在预览里。' }],
+    to_decide: [{ seq: 9005, from: first, kind: 'pin', text: '每天的巡游都从同一个存档点开局' }],
+    work,
+    alarms: [
+      { id: 31, seat: lead, at: at(40).replace('Z', '+00:00'), text: '看第 1 天的录像审查回来没有', when: null },
+      { id: 32, seat: lead, at: at(180).replace('Z', '+00:00'), text: '普查跑完了：读 summary，派修巡游', when: { command: 'node -e "…summary.txt 里有 DONE…"', looked_at: 1, exit_code: 1 } },
+    ],
+    decided_for_you: [], quota: [{ vendor: 'anthropic', used: 0.52 }, { vendor: 'openai', used: 0.18 }, { vendor: 'google', used: 0.07 }],
+  };
+  store.emit('state');
+  await new Promise((r) => setTimeout(r, 120));
+  for (const [name, want] of Object.entries(${JSON.stringify(open)})) {
+    const section = document.querySelector('.fold[data-fold="' + name + '"]');
+    if (section && section.classList.contains('open') !== want) section.querySelector(':scope > .fold-head').click();
+  }
+  return work.length;
+})()`;
+
+/** The coordination column, folded into its four sections: what each holds, and that folding keeps a picture. */
 async function standing(c) {
   // what the window holds before anything is staged came from the kernel at load: that path has to work by itself
   c.check("the kernel's answer is there after the first load", await c.js(`Array.isArray(window.__HB.store.standing?.work)`));
-  const staged = await c.js(`(() => {
-    const { store } = window.__HB;
-    const [lead, a, b] = [store.root || store.seats[0].id, ...store.seats.map((s) => s.id).filter((id) => id !== store.root)];
-    const first = a || lead, second = b || first;
-    const at = (min) => new Date(Date.now() + min * 60000).toISOString();
-    const order = (name, state, extra) => ({ id: name, name, goal: name, state, seat: first, owner: lead, since: at(-90), turns: 2, returns: 0, checks: null, cost_usd: 0, waiting_on: null, ...extra });
-    store.standing = { since: 0, seq: 1,
-      asks: [{ seq: 9001, from: lead, kind: 'ask', text: '第 15 天要不要保留“阿P不在家”那一段？两种做法的截图在预览里。' }],
-      to_decide: [],
-      work: [
-        order('修巡游', 'working', { seat: second, waiting_on: second, turns: 1 }),
-        order('地基 3+4', 'returned', { waiting_on: first, checks: [5, 7], returns: 1, cost_usd: 6.42, turns: 3 }),
-        order('第 1 天重挂', 'handed_back', { waiting_on: 'you', checks: [8, 8], cost_usd: 3.1 }),
-        order('第 2 天重挂', 'handed_back', { waiting_on: lead, checks: [6, 6], cost_usd: 2.74 }),
-        order('录像审查', 'stuck', { seat: second, reason: 'timeout', turns: 1 }),
-        order('旧目录删除', 'closed', { seat: second, checks: [8, 8], returns: 1, cost_usd: 12.6, turns: 5 }),
-        { id: 'p-0f3a', name: null, goal: '把第 3 天的手账页接到公共流程上，验收是第 3 天的巡游全过，而且改第 2 天的台词以后不用再手改任何脚本', state: 'working', seat: first, owner: lead, since: at(-12), turns: 1, returns: 0, checks: null, cost_usd: 0.8, waiting_on: first },
-      ],
-      alarms: [
-        { id: 31, seat: lead, at: at(40).replace('Z', '+00:00'), text: '看第 1 天的录像审查回来没有', when: null },
-        { id: 32, seat: lead, at: at(180).replace('Z', '+00:00'), text: '普查跑完了：读 summary，派修巡游', when: { command: 'node -e "…summary.txt 里有 DONE…"', looked_at: 1, exit_code: 1 } },
-      ],
-      decided_for_you: [{ seq: 9002, from: first, text: '巡游脚本的开局一律用预设名字' }, { seq: 9003, from: second, text: '旧脚本里的手抄存档整段删掉' }, { seq: 9004, from: first, text: '登记表按文件夹分节' }],
-      quota: [{ vendor: 'anthropic', used: 0.52 }, { vendor: 'openai', used: 0.18 }, { vendor: 'google', used: 0.07 }],
-    };
-    store.emit('state');
-    return store.standing.work.length;
-  })()`);
+  const staged = await c.js(STAGE_COLUMN({ wait: true, work: true, seats: true, other: true }));
   const seen = await c.waitFor(`(() => {
-    const rows = [...document.querySelectorAll('.standing .sd-order')];
+    const section = (name) => document.querySelector('.fold[data-fold="' + name + '"]');
+    const rows = [...section('work').querySelectorAll('.sd-order')];
     if (!rows.length) return null;
-    document.querySelector('.standing').scrollIntoView({ block: 'end' });
     const yours = rows.filter((r) => r.classList.contains('sd-yours'));
     const strip = rows[1].querySelectorAll('.sd-checks i');
-    return { rows: rows.length, heights: rows.map((r) => Math.round(r.getBoundingClientRect().height)), yours: yours.map((r) => r.querySelector('.sd-name').textContent),
+    return { sections: [...document.querySelectorAll('.topo-scroll > .fold')].map((f) => f.dataset.fold), rows: rows.length,
+      heights: rows.map((r) => Math.round(r.getBoundingClientRect().height)), yours: yours.map((r) => r.querySelector('.sd-name').textContent),
+      look: rows.filter((r) => r.classList.contains('sd-look')).map((r) => r.querySelector('.sd-name').textContent),
       passed: [...strip].filter((i) => i.classList.contains('done')).length, failed: [...strip].filter((i) => i.classList.contains('bad')).length,
-      overflow: rows.filter((r) => r.scrollWidth > r.clientWidth + 1).length, asks: document.querySelectorAll('.standing .sd-ask').length,
-      alarms: document.querySelectorAll('.standing .sd-alarm').length, quota: document.querySelectorAll('.standing .sd-quota').length };
+      overflow: rows.filter((r) => r.scrollWidth > r.clientWidth + 1).length, waiting: section('wait').querySelectorAll('.sd-ask').length,
+      alarms: section('other').querySelectorAll('.sd-alarm-row').length, quota: section('other').querySelectorAll('.sd-quota').length,
+      carry: document.querySelectorAll('.node.held .n-carry').length };
   })()`);
   c.check('every staged work order is drawn', seen && seen.rows === staged, seen);
   if (seen) {
+    c.check('the column is four sections in order', JSON.stringify(seen.sections) === JSON.stringify(['wait', 'work', 'seats', 'other']), seen.sections);
     c.check('each order stays one line', seen.heights.every((x) => x === seen.heights[0]) && seen.overflow === 0, seen);
     c.check('only the order that waits on the person stands out', seen.yours.length === 1 && seen.yours[0] === '第 1 天重挂', seen.yours);
-    c.check('the check strip shows what passed and what failed', seen.passed === 5 && seen.failed === 2, seen);
-    c.check('what waits for the person, alarms and quota are there', seen.asks === 1 && seen.alarms === 2 && seen.quota === 3, seen);
+    c.check('a handed-back order that did not end well asks for a look', seen.look.length === 1 && seen.look[0] === '录像审查', seen.look);
+    c.check('the check strip shows what passed and what failed', seen.passed === 2 && seen.failed === 1, seen);
+    c.check('a question, a proposed pin and a stopped seat wait for the person', seen.waiting === 3, seen);
+    c.check('alarms and quota have their section', seen.alarms === 2 && seen.quota === 3, seen);
+    c.check('the stopped seat offers carry-on on its card', seen.carry === 1, seen);
   }
+  // fold 工单 and 席位: their bars keep a picture, the wires let go of the folded seats
+  await c.clickSel('.fold[data-fold="work"] > .fold-head');
+  await c.clickSel('.fold[data-fold="seats"] > .fold-head');
+  const folded = await c.waitFor(`(() => {
+    const section = (name) => document.querySelector('.fold[data-fold="' + name + '"]');
+    if (section('work').classList.contains('open') || section('seats').classList.contains('open')) return null;
+    return { orders: section('work').querySelectorAll('.fold-head .gl-cells i').length, seats: section('seats').querySelectorAll('.fold-head .gl-cells i').length,
+      body: section('work').querySelector('.fold-body').hidden };
+  })()`);
+  c.check('a folded section keeps one cell per item on its bar', folded && folded.orders === staged && folded.seats > 0 && folded.body, folded);
+  await c.clickSel('.fold[data-fold="work"] > .fold-head');
+  await c.clickSel('.fold[data-fold="seats"] > .fold-head');
   await sleep(300);
   return c.done();
 }
 
-module.exports = { ctx, standing, 'live-foot': liveFoot, 'hover-node': hoverNode, 'hover-badge': hoverBadge, 'seat-window': seatWindow, 'seat-shifts': seatShifts, 'seat-actions': seatActions, 'seat-resize': seatResize,
+/** A ticket opened in place (the second level): why it stands there, its checks, the moves its state allows; a
+ *  send-back asks what to change. Then a hand-back drawn as a card in the conversation. */
+async function orders(c) {
+  await c.js(STAGE_COLUMN({ wait: false, work: true, seats: false, other: false }));
+  await c.js(`(() => {
+    const { store } = window.__HB;
+    const first = store.seats.map((s) => s.id).find((id) => id !== store.root) || store.root;
+    const e = { seq: 99001, ts: new Date().toISOString(), kind: 'msg', from: first, to: ['you'], text: '第 3 天的手账页接好了，但巡游里第 3 天傍晚那一段我没法在沙盒里跑。',
+      data: { turn: 't-99', hand_back: { status: 'blocked', summary: '手账页已经接到公共流程；**傍晚那段**的巡游跑不了（沙盒里没有窗口）。',
+        decisions: ['手账页的翻页音效沿用第 2 天的', '登记表里新加了 3 个键'], unverified: ['第 3 天傍晚的巡游'], question: '傍晚那段要不要换成静态截图验收？', artifacts: [] } } };
+    store.entries.push(e);
+    store.emit('entry', e);
+    return true;
+  })()`);
+  const keysOf = (name) => `[...(document.querySelector('.sd-order[data-order="${name}"]')?.nextElementSibling?.querySelectorAll('.od-keys .bk') || [])].map((b) => b.textContent.trim())`;
+  await c.clickSel('.fold[data-fold="work"] .sd-order[data-order="第 2 天重挂"]');
+  await c.clickSel('.fold[data-fold="work"] .sd-order[data-order="第 1 天重挂"]');
+  await c.clickSel('.fold[data-fold="work"] .sd-order[data-order="旧目录删除"]');
+  const seen = await c.waitFor(`(() => {
+    const details = document.querySelectorAll('.fold[data-fold="work"] .od');
+    if (details.length < 3) return null;
+    const review = document.querySelector('.sd-order[data-order="第 2 天重挂"]').nextElementSibling;
+    return { details: details.length, checks: review.querySelectorAll('.od-checks li').length, why: review.querySelector('.od-why')?.textContent || '',
+      review: ${keysOf('第 2 天重挂')}, held: ${keysOf('第 1 天重挂')}, closing: ${keysOf('旧目录删除')} };
+  })()`);
+  c.check('a ticket opens in place, under itself', !!seen, seen);
+  if (seen) {
+    c.check('opened, it lists each required check', seen.checks === 3, seen);
+    c.check('a handed-back order can be merged, sent back or dropped', JSON.stringify(seen.review) === JSON.stringify(['合并', '退回', '作废']), seen.review);
+    c.check('an order held by the person can carry on or be dropped', JSON.stringify(seen.held) === JSON.stringify(['继续', '作废']), seen.held);
+    c.check('an order being merged offers nothing', seen.closing.length === 0, seen.closing);
+  }
+  await c.clickSel('.sd-order[data-order="旧目录删除"]');
+  await c.clickSel('.sd-order[data-order="第 1 天重挂"]');
+  await c.clickSel('.sd-order[data-order="第 2 天重挂"] + .od .od-keys .bk:nth-child(2)');
+  c.check('send-back asks what to change', !!(await c.waitFor(`document.querySelector('.fold[data-fold="work"] .sd-back input') || null`)));
+  c.check('the hand-back is drawn as a card', !!(await c.waitFor(`document.querySelector('.hb-card .hb-ask') || null`)));
+  await sleep(300);
+  return c.done();
+}
+
+module.exports = { ctx, standing, orders, 'live-foot': liveFoot, 'hover-node': hoverNode, 'hover-badge': hoverBadge, 'seat-window': seatWindow, 'seat-shifts': seatShifts, 'seat-actions': seatActions, 'seat-resize': seatResize,
   relay, inspector, sessions, 'delete-confirm': deleteConfirm, 'anchor-to-chat': anchorToChat, compare, settle, blackboard, 'blackboard-act': (c) => blackboard(c, true),
   workbench, workbenchChecks };
 module.exports.probe = async (c) => {
@@ -435,7 +516,7 @@ module.exports.probe = async (c) => {
     anim: document.querySelectorAll('#wires animateMotion').length,
     live: s.topology.edges.filter((e) => e.live).map((e) => e.kind + ':' + e.from + '>' + e.to),
     arts: s.topology.artifacts.map((a) => a.name + '@' + a.live_turn),
-    seats: s.topology.seats.map((x) => x.id + ':' + x.status + ':' + (x.queue||[]).length + ':' + !!x.waiting_on),
+    seats: s.topology.seats.map((x) => x.id + ':' + x.status + ':' + (x.queue||[]).length),
     firstPulse: (() => { const r = document.querySelector('#wires rect.pulse'); if (!r) return null; const b = r.getBoundingClientRect(); return [b.left, b.top, b.width, r.getAttribute('fill')]; })(),
   }; })()`);
   const pos = () => c.js(`[...document.querySelectorAll('#wires rect.pulse')].map((r) => { const b = r.getBoundingClientRect(); return Math.round(b.left) + ',' + Math.round(b.top); })`);

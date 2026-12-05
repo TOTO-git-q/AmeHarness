@@ -1,7 +1,7 @@
 // Client-side mirror of one session. Holds no business state of its own: everything is re-read from the kernel
 // (state, log, steps, targets, lenses, topology) and SSE only tells us *when* to re-read or appends to what we have.
 import { Api } from './api.js';
-import { Bus, debounce, HUMAN, assignSeatColors, splitMarkers, openFence, isCloseFence, IN_FLIGHT } from './util.js';
+import { Bus, debounce, HUMAN, assignSeatColors, IN_FLIGHT } from './util.js';
 
 
 function inFlight(state) {
@@ -33,8 +33,6 @@ export class Store extends Bus {
     this.topology = { root: null, seats: [], edges: [], artifacts: [] };
     this.live = new Map(); // tid -> {id, seat, events[], text, thinking, tools[], status, currentAction, lastEventAt, stall, protocolError, trigger_from}
     this.sessions = [];
-    this.approvals = [];
-    this.projects = [];
     this.standing = null; // the kernel's one-answer view for the person, plus `since`: the seq this window started at
     this.quotas = [];
     this.heartbeat = null;
@@ -71,45 +69,7 @@ export class Store extends Bus {
   get identity() { return this.seats.map((s) => [s.id, s.label, s.harness, s.model, s.effort].join('\u0001')).join('\u0002'); }
   turnById(tid) { return (this.state?.turns || []).find((t) => t.id === tid) || null; }
   topoSeat(id) { return this.topology.seats.find((s) => s.id === id) || null; }
-  /** The reply markers this kernel extracts into entries of their own (data: defaults / session), for display. */
-  get markerNames() { return [...(this.state?.markers || []), ...(this.state?.act_markers || [])]; }
-  /** What a bubble shows: a person's words exactly as written; a seat's text without the marker lines that became
-   *  separate entries. */
-  shown(text, from) {
-    const source = String(text ?? '');
-    if (from === HUMAN) return source;
-    const names = this.markerNames, acts = this.state?.act_markers || [];
-    if (!acts.length) return splitMarkers(source, names).body;
-    const body = [];
-    let fence = null, actStart = -1;
-    for (const line of source.split(/\r?\n/)) {
-      if (!fence) {
-        const f = openFence(line);
-        if (f) {
-          fence = f;
-          if (acts.includes(f.info)) actStart = body.length;
-          body.push(line);
-          continue;
-        }
-      } else {
-        if (isCloseFence(line, fence)) {
-          fence = null;
-          if (actStart >= 0) {
-            body.length = actStart;
-            actStart = -1;
-            continue;
-          }
-        }
-        body.push(line);
-        continue;
-      }
-      if (/^[ \t]{0,3}(?:[-*+>]\s+)?\[/.test(line) && splitMarkers(line, names).markers.length) continue;
-      if (line === '' && body.length && body[body.length - 1] === '') continue;
-      body.push(line);
-    }
-    const joined = body.join('\n');
-    return fence ? joined.replace(/^\s+/, '') : joined.trim();
-  }
+  shown(text, from) { return String(text ?? ''); }
 
   /* ------------------------------------------------------------ boot */
   async boot() {
@@ -119,12 +79,10 @@ export class Store extends Bus {
     const sid = this.sid;
     await api.health().catch(() => null);
     const cachedAdapters = this.adapters;
-    const [st, entries, steps, lenses, adapters, targets, topo, approvals, projects, quotas, subtasks, subConflicts, hb, browser, standing] = await Promise.all([
+    const [st, entries, steps, lenses, adapters, targets, topo, quotas, subtasks, subConflicts, hb, browser, standing] = await Promise.all([
       api.state(), api.logAll(0), api.steps(), api.lenses(), Object.keys(cachedAdapters).length ? cachedAdapters : api.adapters(),
       api.targets().catch(() => []),
       api.caps.topology === false ? Promise.resolve(null) : api.topology(sid).catch(() => null),
-      api.approvals('pending').catch(() => []),
-      api.projects().catch(() => []),
       api.quotas(false).catch(() => null),
       api.subtasks().catch(() => []),
       api.subtaskConflicts().catch(() => []),
@@ -142,8 +100,6 @@ export class Store extends Bus {
     this.targets = targets || [];
     this.topology = topo || await api.topology(sid, { state: st, steps }).catch(() => this.topology);
     if (gen !== this._bootGen || sw !== this._switchGen || this.sid !== sid || this.api !== api) return;
-    this.approvals = approvals || [];
-    this.projects = projects || [];
     if (Array.isArray(quotas)) this.quotas = quotas;
     this.subtasks = { ...this.subtasks, tasks: subtasks || [], conflicts: subConflicts || [] };
     this.heartbeat = hb || null;
@@ -196,8 +152,6 @@ export class Store extends Bus {
     this.targets = [];
     this.state = null;
     this.standing = null;
-    this.approvals = [];
-    this.projects = [];
     this.heartbeat = null;
     this.browser = null;
     this.subtasks = { tasks: [], events: [], lastSeq: 0, conflicts: [] };
@@ -339,24 +293,7 @@ export class Store extends Bus {
         break;
       case 'wait':
         L.status = d.status || 'queued';
-        L.waiting_on = d.waiting_on || d;
         L.currentAction = '排队中';
-        break;
-      case 'waiting_workspace':
-        L.status = 'waiting_workspace';
-        L.waiting_on = d.waiting_on || d;
-        L.currentAction = '等待工作区锁';
-        break;
-      case 'workspace_ready':
-        L.status = 'starting';
-        L.waiting_on = null;
-        L.currentAction = '启动中';
-        break;
-      case 'look_only': // it stopped waiting for the workspace and runs read-only, because the person is waiting on it
-        L.status = 'starting';
-        L.waiting_on = null;
-        L.lookOnly = { ...d };
-        L.currentAction = '先只读回答';
         break;
       case 'stall_warning':
         L.stall = { ...d, text: ev.text || d.reason || '长时间无新事件', ts: ev.ts };
@@ -420,7 +357,6 @@ export class Store extends Bus {
     return inQueue ? 'queued' : null;
   }
 
-  /** Whom a turn waiting for the workspace is waiting for (its waiting_on record), as a phrase for the person. */
   /** What a turn in flight is doing right now, in the person's words (kit words.live): the call it is inside,
    *  with the file that call names when it names one. Nothing between calls: the typing dots already say so. */
   doing(L) {
@@ -433,14 +369,8 @@ export class Store extends Bus {
     return target || !row.bare ? row.say.replace('{target}', target || '') : row.bare;
   }
 
-  waitingPhrase(waitingOn) {
-    const seat = waitingOn?.seat_id;
-    return seat ? `在等「${this.label(seat)}」用完工作区` : '在等工作区空出来';
-  }
-
   seatSlotStatus(seatId) {
     const candidates = [];
-    const t = this.topoSeat(seatId);
     const lives = [...(this.live?.values?.() || [])].filter((L) => L.seat === seatId && IN_FLIGHT.has(L.status));
     const bindings = (this.browser?.bindings || []).filter((b) => b.seat_id === seatId && (!b.session_id || b.session_id === this.sid));
     for (const b of bindings) {
@@ -454,12 +384,8 @@ export class Store extends Bus {
       if (L.authNeeded) candidates.push({ rank: 10, kind: 'auth_or_captcha_needed', tone: 'bad', text: '待验证', detail: L.authNeeded.text || '需要人工验证' });
       if (L.tabNavigated?.needs_reconciliation) candidates.push({ rank: 10, kind: 'needs_reconciliation', tone: 'bad', text: '待核对', detail: L.tabNavigated.url || '标签页已跳转' });
       if (L.protocolError) candidates.push({ rank: 20, kind: 'protocol_error', tone: 'bad', text: '协议错误', detail: L.protocolError });
-      if (L.status === 'waiting_workspace') candidates.push({ rank: 30, kind: 'waiting_workspace', tone: 'warn', text: '等待工作区锁', detail: this.waitingPhrase(L.waiting_on) });
       if (L.stall) candidates.push({ rank: 40, kind: 'stall_warning', tone: 'warn', text: L.stall.reason === 'repeated_tool_error' ? '工具反复失败' : '长时间静默', detail: L.stall.text });
       if (L.rateLimit) candidates.push({ rank: 50, kind: 'rate_limit_backoff', tone: 'warn', text: L.rateLimit.retry_after_sec != null ? `限流退避 ${Math.round(L.rateLimit.retry_after_sec)}s` : '限流退避', detail: L.rateLimit.text });
-    }
-    if (t?.status === 'waiting_workspace' || t?.waiting_on) {
-      candidates.push({ rank: 30, kind: 'waiting_workspace', tone: 'warn', text: '等待工作区锁', detail: this.waitingPhrase(t.waiting_on) });
     }
     if (!candidates.length) return null;
     candidates.sort((a, b) => a.rank - b.rank);
@@ -471,11 +397,6 @@ export class Store extends Bus {
     for (const s of this.seats || []) {
       const slot = this.seatSlotStatus(s.id);
       if (slot && slot.rank <= 40) items.push({ kind: 'seat', seat: s.id, label: this.label(s.id), text: slot.text, detail: slot.detail, tone: slot.tone });
-    }
-    for (const p of this.projects || []) {
-      if (p.status === 'active' && (p.paused || p.blocked_reason)) {
-        items.push({ kind: 'project', project: p.id, label: p.id, text: p.paused ? '已暂停' : p.blocked_reason, detail: p.goal || p.blocked_reason || '', tone: 'warn' });
-      }
     }
     for (const b of this.browser?.bindings || []) {
       if (b.session_id && b.session_id !== this.sid) continue;
@@ -501,7 +422,7 @@ export class Store extends Bus {
         if (!data || !data.turn) break;
         const L = this.liveFor(data.turn, data.seat);
         if (this.applyLive(L, data)) this.emit('live', L, data);
-        if (['start', 'end', 'wait', 'waiting_workspace', 'stall_warning', 'protocol_error',
+        if (['start', 'end', 'wait', 'stall_warning', 'protocol_error',
           'auth_or_captcha_needed', 'rate_limit_backoff', 'tab_navigated', 'inject_requeued', 'inject_acked'].includes(data.ev)) this._refreshState();
         if (data.ev === 'end') this.endLive(L);
         break;
@@ -512,8 +433,7 @@ export class Store extends Bus {
         this._refreshTargets();
         this._refreshState();
         break;
-      case 'seats': case 'session': case 'topology': case 'project': this._refreshState(); break;
-      case 'approval': this.refreshApprovals(); break;
+      case 'seats': case 'session': case 'order': this._refreshState(); break;
       case 'subtask': this.refreshSubtasks(); break;
       case 'browser': this.refreshBrowser(); break;
       case 'lenses': this.refreshLenses(); break; // re-read with ?session= so session-private lenses merge in
@@ -555,18 +475,14 @@ export class Store extends Bus {
       const catchUp = !!this._catchUp;
       this._catchUp = false;
       const canTopo = api.caps.topology !== false;
-      const [st, topoPre, approvals, projects, standing] = await Promise.all([
+      const [st, topoPre, standing] = await Promise.all([
         api.state(),
         canTopo ? api.topology(sid).catch(() => null) : Promise.resolve(null),
-        api.approvals('pending').catch(() => null),
-        api.projects().catch(() => null),
         api.standing(this.standing?.since).catch(() => null),
       ]);
       if (gen !== this._stateGen || sw !== this._switchGen || this.sid !== sid || this.api !== api) return;
       this.state = st;
       this.keepStanding(standing);
-      if (Array.isArray(approvals)) this.approvals = approvals;
-      if (Array.isArray(projects)) this.projects = projects;
       assignSeatColors((st.seats || []).map((x) => x.id));
       const byId = new Map((st.turns || []).map((t) => [t.id, t]));
       const inflight = inFlight(st);
@@ -594,14 +510,6 @@ export class Store extends Bus {
       this.topology = topo;
       this.emit('state');
     } catch (e) { console.warn('[store] state', e); }
-  }
-  async refreshApprovals() {
-    const sw = this._switchGen, sid = this.sid, api = this.api;
-    const rows = await api.approvals('pending').catch(() => null);
-    if (sw !== this._switchGen || sid !== this.sid || api !== this.api || !Array.isArray(rows)) return;
-    this.approvals = rows;
-    this.emit('approvals');
-    this.emit('v2');
   }
   async refreshSubtasks() {
     const sw = this._switchGen, sid = this.sid, api = this.api;

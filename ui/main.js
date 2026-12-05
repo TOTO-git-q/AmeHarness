@@ -166,7 +166,6 @@ async function boot() {
     });
     store.on('targets', () => { ui.layout.sync(); titlebar.paint(store); });
     store.on('sessions', () => titlebar.paint(store));
-    store.on('approvals', () => titlebar.paint(store));
     store.on('browser', () => titlebar.paint(store));
     store.on('v2', () => titlebar.paint(store));
     store.on('session-switched', () => {
@@ -280,16 +279,12 @@ function initLayout(board, splitters, ui, store) {
 /* ---------------------------------------------------------------- the one title bar */
 function buildTitlebar(ui) {
   const sessBtn = h('button.tb-session', icon('folder', 16), h('span.tb-title'), h('span.tb-caret', '▾'));
-  // auto relay: a picture, the words, and a real on/off switch (on = the knob sits right on purple)
-  const relaySw = h('input.ngo-switch', { type: 'checkbox' });
-  const relayBtn = h('label.tb-btn.tb-relay', icon('refresh', 16), h('span.tb-l', '自动'), relaySw);
   const openN = h('i.tb-open.tb-open-n', { hidden: true });
   const pinsN = h('span.tb-count', { hidden: true });
   const ledgerBtn = h('button.tb-btn.tb-ledger', icon('bookmark', 16), h('span.tb-l', '共识'), pinsN, openN);
   const apprLabel = h('span.tb-l', '总览');
-  const apprN = h('span.tb-count.has-prop', { hidden: true });
   const blkN = h('span.tb-count.blocked', { hidden: true });
-  const apprBtn = h('button.tb-btn.tb-approvals', { hidden: true }, icon('bell', 16), apprLabel, apprN, blkN);
+  const apprBtn = h('button.tb-btn.tb-approvals', { hidden: true }, icon('bell', 16), apprLabel, blkN);
   const stopAll = h('button.tb-btn.tb-stop-all', { hidden: true }, h('i.sq'), h('span.tb-l', '全部停止'));
   const topoBtn = h('button.tb-btn.topo-toggle-btn', { hidden: true }, h('span.tb-l', '协作'));
   const apiBtn = h('button.tb-btn.api-keys-btn', icon('lock', 16), h('span.tb-l', 'API'));
@@ -297,7 +292,7 @@ function buildTitlebar(ui) {
   const browserBtn = h('button.tb-btn.browser-toggle-btn', { hidden: true }, browserDot, h('span.tb-l', '浏览器'));
   const stageCount = h('span.tb-count', { hidden: true });
   const stageBtn = h('button.tb-btn.stage-toggle-btn', { hidden: true }, h('span.tb-l', '预览'), stageCount);
-  const right = h('div.tb-right', relayBtn, apprBtn, ledgerBtn, stopAll, topoBtn, apiBtn, browserBtn, stageBtn);
+  const right = h('div.tb-right', apprBtn, ledgerBtn, stopAll, topoBtn, apiBtn, browserBtn, stageBtn);
   const el = h('header#titlebar', sessBtn, h('div.tb-drag'), right);
   sessBtn.onclick = () => toggleWindow('sessions', () => ui.openWindow('sessions', sessBtn));
   ledgerBtn.onclick = () => toggleWindow('pins', () => ui.openWindow('pins', ledgerBtn));
@@ -324,11 +319,8 @@ function buildTitlebar(ui) {
   });
   tip(stopAll, () => h('div.tip-text', '停止本会话里所有正在运行的回合'));
   tip(apprBtn, () => {
-    const s = ui.store;
-    const pending = (s?.approvals || []).filter((a) => !a.status || a.status === 'pending').length;
-    const blocked = s?.blockedCount?.() ?? 0;
-    const activeProj = (s?.projects || []).filter((p) => p.status === 'active').length;
-    return kv([['待审批', pending], ['受阻项', blocked], ['长任务项目', activeProj]], '调度与运行总览');
+    const blocked = ui.store?.blockedCount?.() ?? 0;
+    return kv([['受阻项', blocked]], '调度与运行总览');
   });
   stopAll.onclick = async () => {
     const store = ui.store;
@@ -345,13 +337,6 @@ function buildTitlebar(ui) {
   };
   tip(browserBtn, () => h('div.tip-text', '打开右侧内嵌浏览器（登录、切换标签页与实时观看）'));
   stageBtn.onclick = () => ui.layout?.toggle();
-  relaySw.onchange = async () => {
-    const store = ui.store;
-    const auto = store?.topology?.auto || store?.session?.auto;
-    if (!auto || store.archived) { relaySw.checked = !!auto?.relay; return; }
-    try { await store.api.patchSession({ auto: { ...auto, relay: relaySw.checked } }); await store.refreshState(); } catch (e) { toast(e.message, 'bad'); relaySw.checked = !!auto.relay; }
-  };
-  tip(relayBtn, () => { const a = ui.store?.topology?.auto || ui.store?.session?.auto; return a ? kv([['状态', a.relay ? '开：Agent 之间的回复自动接力' : '停：回复停在连线上等你放行'], ['最多跳数', a.max_hops ?? '—']], '自动') : null; });
   const busy = (store) => (store?.state?.turns || []).some((t) => IN_FLIGHT.has(t.status)) || [...(store?.live?.values?.() || [])].some((L) => IN_FLIGHT.has(L.status));
   function paintStop(store) { stopAll.hidden = !store?.state || !!store.archived || !busy(store); }
   function paint(store) {
@@ -359,37 +344,15 @@ function buildTitlebar(ui) {
     document.title = `${s ? s.title || s.id : 'AmeHarness'} · AmeHarness`;
     sessBtn.querySelector('.tb-title').textContent = s ? s.title || s.id : '未打开会话';
     sessBtn.classList.toggle('archived', !!store?.archived);
-    const auto = store?.topology?.auto || s?.auto;
-    relayBtn.hidden = !auto;
-    relaySw.checked = !!auto?.relay;
-    relaySw.disabled = !!store?.archived;
-    relayBtn.classList.toggle('off', !!auto && !auto.relay);
-    const pendingAppr = (store?.approvals || []).filter((a) => !a.status || a.status === 'pending').length;
     const blocked = store?.blockedCount?.() ?? 0;
     apprBtn.hidden = !store?.state;
-    if (pendingAppr > 0 && blocked > 0) {
-      apprLabel.textContent = '待批';
-      apprN.hidden = false; apprN.textContent = String(pendingAppr);
-      blkN.hidden = false; blkN.textContent = `阻 ${blocked}`;
-    } else if (pendingAppr > 0) {
-      apprLabel.textContent = '待批';
-      apprN.hidden = false; apprN.textContent = String(pendingAppr);
-      blkN.hidden = true;
-    } else if (blocked > 0) {
-      apprLabel.textContent = '受阻';
-      apprN.hidden = true;
-      blkN.hidden = false; blkN.textContent = String(blocked);
-    } else {
-      apprLabel.textContent = '总览';
-      apprN.hidden = true;
-      blkN.hidden = true;
-    }
+    blkN.hidden = blocked === 0;
+    if (blocked > 0) blkN.textContent = String(blocked);
     const pins = store?.state?.pins || [];
     const n = pins.filter((p) => p.state === 'active').length;
     ledgerBtn.hidden = !store?.state;
     pinsN.hidden = !n;
     pinsN.textContent = String(n);
-    pinsN.classList.toggle('has-prop', false);
     openN.hidden = true;
     ledgerBtn.classList.toggle('has-open', false);
     paintStop(store);

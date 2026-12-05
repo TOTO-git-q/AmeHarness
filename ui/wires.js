@@ -5,14 +5,10 @@
 //     answer back (◀ into the parent's trunk); 1–3 small dots before the arrow say how often; only a live lane pulses;
 //   · a fork leaves its source's trunk on a stepped diagonal with a big diamond at the branch point;
 //   · you talking straight to a worker = a green lane from the chat edge (green = your own bubbles);
-//   · a parked relay = a stopped block on the return lane, and that block is the "continue" key;
-//   · waiting on a workspace lock = amber dashed line to the holder; a node at work = a line into the card of that work
+//   · a node at work = a line into the card of that work
 //     on the file rail (the files it made hang under the card).
 // Everything comes from DOM rects + store.topology; nothing knows what a seat "is".
 import { h, fill, HUMAN, seatHex, cssVar, pathKey } from './util.js';
-import { tip } from './tip.js';
-import { kv } from './seatviz.js';
-import { toast } from './toast.js';
 
 const LW = 2;      // line width
 const LANE = 6;    // lane offset from a node's centre line
@@ -20,9 +16,7 @@ const s = (tag, attrs, ...kids) => h(tag, attrs, ...kids);
 
 export function initWires(board, store, ui) {
   const svg = s('svg', { id: 'wires', 'shape-rendering': 'crispEdges' });
-  const layer = h('div#wire-ui');
   board.prepend(svg);
-  board.append(layer);
 
   function rel(el) {
     const B = board.getBoundingClientRect();
@@ -80,24 +74,17 @@ export function initWires(board, store, ui) {
       s('polygon', { points: `${x},${y - k + 1} ${x + k - 1},${y} ${x},${y + k - 1} ${x - k + 1},${y}`, fill: color, opacity: op }));
   }
 
-  const heldNodes = new Map();
-  const seenHeld = new Set();
-  function clearHeld() {
-    for (const [hk, node] of heldNodes) { node.k.remove(); heldNodes.delete(hk); }
-  }
   function draw() {
     const B = board.getBoundingClientRect();
     svg.setAttribute('width', B.width); svg.setAttribute('height', B.height);
     svg.setAttribute('viewBox', `0 0 ${B.width} ${B.height}`);
-    seenHeld.clear();
     const ink = cssVar('--ngo-ink-purple');
-    const amber = cssVar('--ngo-amber');
     const green = cssVar('--ngo-ok');
     const T = store.topology;
     const topoCol = document.getElementById('topo');
     const headEl = document.getElementById('root-node');
     const tv = ui.topo?.scroll;
-    if (!topoCol || !headEl || !tv || board.classList.contains('solo-chat') || board.classList.contains('topo-hidden') || !topoCol.offsetWidth) { fill(svg); clearHeld(); return; }
+    if (!topoCol || !headEl || !tv || board.classList.contains('solo-chat') || board.classList.contains('topo-hidden') || !topoCol.offsetWidth) { fill(svg); return; }
     const topo = rel(topoCol), head = rel(headEl), view = rel(tv);
     // a folded stage has no artefact rail on show: no lines run into it
     const folded = board.classList.contains('stage-collapsed');
@@ -118,6 +105,7 @@ export function initWires(board, store, ui) {
     // node rects
     const nodes = new Map();
     for (const el of ui.topo.tree.querySelectorAll('.node')) {
+      if (!el.offsetParent) continue; // its section is folded: nothing to draw to
       const r = rel(el);
       nodes.set(el.dataset.seat, { ...r, depth: Number(el.dataset.depth || 0), via: el.dataset.via, el });
     }
@@ -139,7 +127,7 @@ export function initWires(board, store, ui) {
     const verticals = []; // [x, y0, y1] of every trunk, for bridges
     const laneJobs = [];  // horizontal lanes drawn after all trunks (so their jumps sit on top)
 
-    if (kidsOf.get(rootId)?.length) line(gTree, [[head.r, head.cy], [trunkX(rootId), head.cy]], { color: ink, op: focus && focus !== rootId && !kidsOf.get(rootId).some((k) => k.id === focus) ? 0.22 : 1 });
+    if (kidsOf.get(rootId)?.some((k) => nodes.has(k.id))) line(gTree, [[head.r, head.cy], [trunkX(rootId), head.cy]], { color: ink, op: focus && focus !== rootId && !kidsOf.get(rootId).some((k) => k.id === focus) ? 0.22 : 1 });
     for (const [pid, kids] of kidsOf) {
       if (!nodes.get(pid) && pid !== rootId) continue;
       const tx = trunkX(pid), ty = trunkTop(pid);
@@ -168,6 +156,7 @@ export function initWires(board, store, ui) {
         if (dsp || rep) laneJobs.push(() => lanes(pid, k.id, tx, ty, n, dsp, rep, op, false));
       }
       const fk = kids.find((k) => k.id === focus);
+      if (bottom <= ty) continue; // none of its children is on show (their section is folded)
       verticals.push([tx, ty, bottom]);
       line(gTree, [[tx, ty], [tx, bottom]], { color: ink, op: focus && focus !== pid && !fk ? 0.22 : 1, w: focus === pid ? 3 : LW });
       if (fk && nodes.get(fk.id)) line(gTree, [[tx, ty], [tx, nodes.get(fk.id).cy]], { color: ink, w: 3 });
@@ -190,7 +179,6 @@ export function initWires(board, store, ui) {
         arrow(gLane, tx + 1, yR, 'l', ink, { op });
         dots(gLane, tx + 1, yR, rep.count, seatHex(to), 'l', op);
         if (rep.live) pulse(gLane, [[n.x - 1, yR], [tx, yR], [tx, ty + 2]], seatHex(to), { offset: 0.5 });
-        if (rep.held && inView(yR)) heldKey(rep, Math.round((tx + n.x) / 2), yR);
       }
       void far;
     }
@@ -248,32 +236,15 @@ export function initWires(board, store, ui) {
       if (e.live) pulse(gLane, pts, seatHex(e.from));
     }
     for (const e of edges) {
-      if (e.kind !== 'reply' || kin(e.from, e.to) || !(e.held || e.live)) continue;
+      if (e.kind !== 'reply' || kin(e.from, e.to) || !e.live) continue;
       const a = nodes.get(e.from), b = nodes.get(e.to);
       if (!a || !b) continue;
       const x = gutterX(lane++);
       const pts = bracket(a, b, x, LANE, LANE);
       line(gLane, pts, { color: ink, op: dimOp(e.from, e.to) });
       arrow(gLane, b.r + 1, b.cy + LANE, 'l', ink);
-      if (e.live) pulse(gLane, pts, seatHex(e.from), { offset: 0.5 });
-      if (e.held) heldKey(e, x, Math.round((a.cy + b.cy) / 2));
+      pulse(gLane, pts, seatHex(e.from), { offset: 0.5 });
     }
-    for (const sd of T.seats || []) {
-      if (!sd.waiting_on) continue;
-      const a = nodes.get(sd.id);
-      if (!a) continue;
-      const holder = sd.waiting_on.session && sd.waiting_on.session !== store.sid ? null : nodes.get(sd.waiting_on.seat);
-      const x = gutterX(lane++);
-      const op = focus && focus !== sd.id && focus !== sd.waiting_on.seat ? 0.3 : 1;
-      if (holder) {
-        line(gLane, bracket(a, holder, x, 0, 0), { color: amber, dash: '4 3', op, w: wOf(sd.id, sd.waiting_on.seat) });
-        arrow(gLane, holder.r + 1, holder.cy, 'l', amber, { op });
-      } else {
-        line(gLane, [[a.r, a.cy], [x, a.cy], [x, view.y + 8]], { color: amber, dash: '4 3', op });
-        arrow(gLane, x, view.y + 4, 'u', amber, { op });
-      }
-    }
-
     // ---------------------------------------------------------------- node -> the work card its files hang under (live always; the focused seat: all of its own)
     if (rail) {
       const bySeat = new Map();
@@ -317,34 +288,6 @@ export function initWires(board, store, ui) {
         arrow(gArt, c.x - 1, c.cy, 'r', pink, { size: 6 });
       }
     }
-    for (const [hk, node] of heldNodes) {
-      if (!seenHeld.has(hk)) { node.k.remove(); heldNodes.delete(hk); }
-    }
-  }
-
-  /** A relay parked on this line: the stopped block itself is the "continue" key. */
-  function heldKey(e, x, y) {
-    const key = `${e.from}|${e.to}|${e.seq ?? ''}`;
-    seenHeld.add(key);
-    let rec = heldNodes.get(key);
-    if (!rec) {
-      const k = h('button.held-key', { dataset: { from: e.from, to: e.to } }, h('span.tri'));
-      rec = { k, edge: e };
-      tip(k, () => kv([['run', rec.edge.to], ['reply', rec.edge.seq != null ? '#' + rec.edge.seq : '—'], ['turn', rec.edge.turn || '—']], '继续'));
-      k.onclick = async (ev) => {
-        ev.stopPropagation();
-        if (store.archived || k.disabled) return;
-        k.disabled = true;
-        try { await store.api.run(rec.edge.to, { trigger: rec.edge.seq }); await store.refreshState(); }
-        catch (err) { toast(err.message, 'bad'); k.disabled = false; }
-      };
-      layer.append(k);
-      heldNodes.set(key, rec);
-    }
-    rec.edge = e;
-    rec.k.style.left = x - 9 + 'px';
-    rec.k.style.top = y - 9 + 'px';
-    rec.k.style.setProperty('--seat', seatHex(e.from));
   }
 
   new ResizeObserver(() => ui.wires()).observe(board);

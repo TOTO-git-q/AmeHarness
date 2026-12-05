@@ -88,23 +88,6 @@ async function run(c) {
   fs.rmSync(pdir, { recursive: true, force: true });
   await c.waitFor(`(() => { const f = window.__HB.ui.stage.frames()[0]; return f && f.lensId !== 'zz-private' ? true : null; })()`, 15000);
 
-  /* 4c ----------------------------------------------------------------- relay over max_hops parks on its line; "continue" */
-  await c.js(`window.__HB.store.api.patchSession({ auto: { relay: true, max_hops: 1 } })`);
-  await typeInto(c, '.comp-input', 'selftest relay');
-  await c.key('Enter');
-  const parked = await c.waitFor(`(() => { const s = window.__HB.store; const e = s.topology.edges.find((x) => x.kind === 'reply' && x.held); const k = document.querySelector('.held-key'); return e && k ? { edge: e.from + '>' + e.to, key: k.dataset.from + '>' + k.dataset.to } : null; })()`, 25000);
-  c.check('4c relay_paused:max_hops -> a stopped block on that line', parked && parked.edge === parked.key, parked);
-  const sig = await S(`return (s.state.turns || []).flatMap((t) => t.signals || []).filter((x) => String(x).startsWith('relay_paused')).join(',');`);
-  c.check('4c the kernel signalled relay_paused', /relay_paused/.test(sig || ''), sig);
-  if (parked) {
-    const before = await S(`return (s.state.turns || []).filter((t) => t.seat === s.root).length;`);
-    await c.clickSel('.held-key');
-    const resumed = await c.waitFor(`(() => { const s = window.__HB.store; return (s.state.turns || []).filter((t) => t.seat === s.root).length > ${before} && !document.querySelector('.held-key') ? true : null; })()`, 15000);
-    c.check('4c continue runs the receiver and the block leaves the line', resumed);
-  }
-  await c.js(`window.__HB.store.api.patchSession({ auto: { relay: true, max_hops: 8 } })`);
-  await c.waitFor(`!(window.__HB.store.state.turns || []).some((t) => t.status === 'running' || t.status === 'queued') || null`, 20000);
-
   /* 4d ----------------------------------------------------------------- a step whose bytes were never kept */
   const c0 = await c.rect('.tl-cell[data-n="0"]');
   if (c0) {
@@ -172,7 +155,6 @@ async function run(c) {
   const mdRes = await c.js(`(async () => {
     const D = ${JSON.stringify(mdCases)};
     const { renderMarkdown } = await import('/ui/md.js');
-    const { splitMarkers } = await import('/ui/util.js');
     const s = window.__HB.store;
 
     const shownA = s.shown(D.srcA, s.root || 'lead');
@@ -204,15 +186,14 @@ async function run(c) {
       && elC.querySelector('blockquote.md-quote .md-lang')?.textContent === 'js'
       && elC.querySelector('blockquote.md-quote .md-pre code')?.textContent === D.rawC;
 
-    const spD = splitMarkers(D.srcD, ['pin', 'worklog', 'ask', 'propose']);
     const shownD = s.shown(D.srcD, s.root || 'lead');
-    const d = spD.markers.length === 0 && spD.body.includes('[pin] 这是示例') && shownD.includes('[pin] 这是示例');
+    const d = shownD.includes('[pin] 这是示例');
 
     const elE = renderMarkdown(D.srcE);
     const icsE = [...elE.querySelectorAll('code.md-ic')].map((x) => x.textContent);
     const e = icsE.length === 2 && icsE[0] === 'a\x60b' && icsE[1] === '\x60c\x60';
 
-    return { a, b, c: cOk, d, e, detail: { langA, textA, copiedA, icsE, markersD: spD.markers.length } };
+    return { a, b, c: cOk, d, e, detail: { langA, textA, copiedA, icsE } };
   })()`);
   c.check('7a markdown 4-backtick fence wrapping 3-backtick python & copy', mdRes && mdRes.a, mdRes?.detail);
   c.check('7b markdown code block inside list item preserves blank/- x/# y/[pin] z', mdRes && mdRes.b);
@@ -290,11 +271,9 @@ async function run(c) {
     const r50 = s.seatSlotStatus(testSeat)?.rank;
     s.applyLive(L, { i: 2, ev: 'stall_warning', text: 'stalled', data: {} });
     const r40 = s.seatSlotStatus(testSeat)?.rank;
-    s.applyLive(L, { i: 3, ev: 'waiting_workspace', data: {} });
-    const r30 = s.seatSlotStatus(testSeat)?.rank;
-    s.applyLive(L, { i: 4, ev: 'protocol_error', text: 'bad frame', data: {} });
+    s.applyLive(L, { i: 3, ev: 'protocol_error', text: 'bad frame', data: {} });
     const r20 = s.seatSlotStatus(testSeat)?.rank;
-    s.applyLive(L, { i: 5, ev: 'auth_or_captcha_needed', text: 'captcha', data: {} });
+    s.applyLive(L, { i: 4, ev: 'auth_or_captcha_needed', text: 'captcha', data: {} });
     s.emit('live', L, null);
     await new Promise((r) => setTimeout(r, 40));
     const r10 = s.seatSlotStatus(testSeat)?.rank;
@@ -320,13 +299,13 @@ async function run(c) {
 
     return {
       a: aBtnVis && ovWin,
-      b: r50 === 50 && r40 === 40 && r30 === 30 && r20 === 20 && r10 === 10 && (!document.querySelector('.node[data-seat="' + testSeat + '"]') || nSubTxt.includes('待验证')),
+      b: r50 === 50 && r40 === 40 && r20 === 20 && r10 === 10 && (!document.querySelector('.node[data-seat="' + testSeat + '"]') || nSubTxt.includes('待验证')),
       c: dWritten === 'written' && dInjected === 'injected' && dRequeued === 'requeued',
       d: ct.bucket === 'unknown' && th === null,
     };
   })()`);
   const shellJson = JSON.parse(fs.readFileSync(path.join(__dirname, 'shell.json'), 'utf8'));
-  c.check('9a topbar approvals/overview always reachable when pending == 0', e2Res && e2Res.a);
+  c.check('9a topbar overview always reachable', e2Res && e2Res.a);
   c.check('9b seatSlotStatus 4-layer priority arbitration and topo .n-sub slot', e2Res && e2Res.b);
   c.check('9c deliveryState handles written / injected / requeued 3-state transitions', e2Res && e2Res.c);
   c.check('9d unknown cache TTL avoids cold snowflake rendering', e2Res && e2Res.d);

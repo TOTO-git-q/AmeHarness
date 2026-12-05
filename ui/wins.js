@@ -7,8 +7,8 @@ import { tip } from './tip.js';
 import { toast } from './toast.js';
 import { turnNum, reduceTopology, Api } from './api.js';
 import { createModelPicker, catalogOf, modelOf, effortsOf, modelName, modelDisplay, accessOf, labelFollowsModel } from './modelpicker.js';
-import { receiptCard } from './receipt.js';
 import { stateWord, plainWord, stateGroups, opsFor, opKey } from './words.js';
+import { handBackCard } from './handback.js';
 
 export function open(name, store, ui, origin, opts = {}) {
   if (name === 'pins' || name === 'ledger') return openPinsAndLedgerWin(store, ui, origin, opts, name);
@@ -54,7 +54,7 @@ export function openSeatWin(store, ui, id, origin, tab = 'track') {
     w.setTitle(s.label || id);
     fill(headEl,
       avatar(id, s.label, { size: 40, running: t.status === 'running' }),
-      h('div.sw-id', h('div.nick-row', seatNickname(h('div.sw-name', s.label || id), store, s, paintHead, w.setTitle)), h('div.sw-param', [modelDisplay(store.adapters, s.harness, s.model, s.effort), accessOf(store.adapters?.[s.harness]).find((a) => a.key === s.access)?.label || s.access, s.worktree ? '独立分支' : null].filter(Boolean).join(' · '))),
+      h('div.sw-id', h('div.nick-row', seatNickname(h('div.sw-name', s.label || id), store, s, paintHead, w.setTitle)), h('div.sw-param', [modelDisplay(store.adapters, s.harness, s.model, s.effort), accessOf(store.adapters?.[s.harness]).find((a) => a.key === s.access)?.label || s.access].filter(Boolean).join(' · '))),
       h('span.grow'),
       h('div.sw-acts', h('button.ngo-btn.sw-talk', { onclick: () => { ui.setRecipient(id); w.close(); } }, icon('send', 16), '在左栏和它对话'), rawBtn));
   };
@@ -181,7 +181,7 @@ function trackTab(page, store, ui, id, scrollToBottom = false) {
         diamonds(steps, id, ui),
         h('span.grow'),
         h('button.ngo-btn.text.tt-id', { onclick: () => ui.inspectTurn(t.id, 'prompt') }, t.id)),
-      rep ? (receiptCard(rep, ui) || h('div.tt-reply.reading', repBody)) : L ? h('div.tt-reply.live', liveBody || h('span.typing', h('i'), h('i'), h('i'))) : null,
+      rep ? (handBackCard(rep, store, ui) || h('div.tt-reply.reading', repBody)) : L ? h('div.tt-reply.live', liveBody || h('span.typing', h('i'), h('i'), h('i'))) : null,
       L?.cmdTail?.length ? h('pre.tt-cmd-tail', L.cmdTail.slice(-3).join('\n')) : null);
     tip(card.querySelector('.tt-id'), () => kv([['status', t.status], ['model', t.model], ['effort', t.effort], ['mode', t.mode], ['trigger', t.trigger != null ? '#' + t.trigger : '—'], ['trigger_from', t.trigger_from], t.parent_turn ? ['parent_turn', t.parent_turn] : null, t.hop != null ? ['hop', t.hop] : null, ['signals', (t.signals || []).join(' ') || '—'], ['started', fmtTime(t.started)], ['ended', fmtTime(t.ended)]]));
     if (!tools && !L) loadTools(store, t, card);
@@ -230,7 +230,7 @@ function shiftsTab(page, store, ui, id) {
   if (!leases.length && !pending.length) { fill(page, h('div.w-empty')); return; }
   const cell = (tt, cls = '') => {
     const c = h(`button.sh-cell${cls}${tt.status === 'running' ? '.running' : ''}${tt.status === 'queued' ? '.queued' : ''}`, { style: { '--seat': seatColor(id) } });
-    tip(c, () => kv([['turn', tt.id], ['status', tt.status], ['mode', tt.mode], ['started', fmtTime(tt.started)], tt.waiting_on ? ['waiting_on', JSON.stringify(tt.waiting_on)] : null]));
+    tip(c, () => kv([['turn', tt.id], ['status', tt.status], ['mode', tt.mode], ['started', fmtTime(tt.started)]]));
     c.onclick = () => ui.inspectTurn(tt.id, 'prompt');
     return c;
   };
@@ -286,7 +286,6 @@ function opsTab(page, store, ui, id, win) {
     },
   });
   const textIn = h('textarea.ngo-textarea', { rows: 2, spellcheck: false, placeholder: '补充指令' });
-  const reasonIn = h('input.ngo-input', { spellcheck: false, placeholder: '换班原因' });
   const forkId = h('input.ngo-input', { value: `${id}-b`, spellcheck: false });
   const forkLabel = h('input.ngo-input', { value: `${s.label || id}′`, spellcheck: false });
   const mySteps = store.steps.filter((x) => x.seat === id);
@@ -296,7 +295,8 @@ function opsTab(page, store, ui, id, win) {
     return guard(store.api.run(id, { text: textIn.value.trim() || undefined, model: v.model || undefined, effort: v.effort }), `▶ 已让 ${store.label(id)} 跑一回合`);
   } }, icon('play', 16), '跑一回合');
   const stopBtn = h('button.ngo-btn.danger', { onclick: () => guard(store.api.stop(id, (store.topoSeat(id) || {}).running_turn || null), '■ 已请求停止') }, h('i.sq'), '暂停 / 停止');
-  const contBtn = h('button.ngo-btn', { onclick: () => guard(store.api.run(id, {}), '▶ 已接续排队') }, icon('mail', 16), '接续排队');
+  // a seat the person stopped takes nothing new until they let it go on (or say something to it)
+  const contBtn = h('button.ngo-btn', { onclick: () => guard(store.api.carryOn(id).then(() => store.refreshState()), '▶ 继续') }, icon('play', 16), '继续');
   const clearBtn = h('button.ngo-btn', { onclick: () => guard(store.api.clearQueue(id), '✓ 队列已清空') }, '清空队列');
   const forkBtn = h('button.ngo-btn', { disabled: ro, onclick: () => guard(store.api.fork(id, { id: forkId.value.trim(), label: forkLabel.value.trim() }), '⑂ 已分叉') }, icon('share', 16), '分叉');
   const setLeadBtn = h('button.ngo-btn', { onclick: () => guard(store.api.patchSession({ lead: id }), '✓ 已设为主控') }, icon('home', 16), '设为主控');
@@ -307,14 +307,13 @@ function opsTab(page, store, ui, id, win) {
     const archived = store.archived;
     runBtn.disabled = archived;
     stopBtn.disabled = archived || !busy;
-    contBtn.disabled = archived || !qLen;
+    contBtn.disabled = archived || !store.seat(id)?.held;
     clearBtn.disabled = archived || !qLen;
     forkBtn.disabled = archived;
     setLeadBtn.disabled = archived || store.session.lead === id;
   };
   syncControls();
   win?.own(store.on('adapters', () => { if (page.isConnected && store.adapters) picker.setAdapters(store.adapters); }));
-  const wt = s.worktree || s.worktree_dir ? h('div.wt-box', h('div.wt-line', '正在读取分支状态…')) : null;
   const hasBrowser = !!store.adapters?.[s.harness]?.capabilities?.browser || (store.browser?.bindings || []).some((b) => b.seat_id === id);
   const browserBox = hasBrowser ? h('div.browser-view') : null;
   fill(page, h('div.ops',
@@ -322,9 +321,7 @@ function opsTab(page, store, ui, id, win) {
       h('div.form-grid.fg-top', h('label.ngo-label', '补一句'), textIn),
       h('div.ops-row', runBtn)),
     sec('运行', h('div.ops-row', stopBtn, contBtn, clearBtn)),
-    wt ? sec('独立分支', wt) : null,
     browserBox ? sec('浏览器预览与接管', browserBox) : null,
-    sec('换班', h('div.form-grid', h('label.ngo-label', '原因'), reasonIn), h('div.ops-row', confirmBtn('换班', '', () => store.api.release(id, reasonIn.value.trim() || undefined), '确认换班'))),
     sec('分叉', h('div.form-grid', h('label.ngo-label', '新席位 ID'), forkId, h('label.ngo-label', '昵称'), forkLabel),
       h('div.ops-row', forkBtn)),
     mySteps.length ? sec('回退到某一步前', h('div.ops-row', stepSel, confirmBtn('回退', 'danger', async () => {
@@ -342,9 +339,8 @@ function opsTab(page, store, ui, id, win) {
       h('div.ops-row',
         setLeadBtn,
         h('button.ngo-btn', { onclick: () => toggleWindow('seatform', () => ui.openWindow('seatform', null, { id }), (w) => w._editId === id) }, icon('edit', 16), '编辑配置'),
-        confirmBtn('删除席位', 'danger', () => deleteSeatFlow(store, ui, id, win), '确认删除'))),
+        confirmBtn('删除席位', 'danger', () => deleteSeatFlow(store, id, win), '确认删除'))),
   ));
-  if (wt) worktreePanel(wt, store, ui, id);
   if (browserBox) browserPanel(browserBox, store, id);
   return syncControls;
 }
@@ -389,68 +385,15 @@ async function browserPanel(box, store, seatId) {
     frameImg);
 }
 
-/** The seat's own branch: what it holds, its diff, and a merge back into the main workspace. */
-async function worktreePanel(box, store, ui, id) {
-  let st;
-  try { st = await store.api.worktreeStatus(id); }
-  catch (e) { fill(box, h('div.wt-line.bad', `读取分支状态失败：${e.message}`), h('div.ops-row', h('button.ngo-btn', { onclick: () => worktreePanel(box, store, ui, id) }, '重试'))); return; }
-  if (!box.isConnected) return;
-  const hasAhead = Number(st.ahead || 0) > 0;
-  const hasUncommitted = (st.uncommitted || []).length > 0;
-  const pending = (!!st.patch || hasAhead || hasUncommitted) && !st.merged;
-  const state = !st.dir ? '分支尚未创建（第一回合开始时创建）'
-    : st.merged ? '已全部合并回主工作区'
-      : hasAhead && !hasUncommitted && !st.patch ? '有待合并的提交'
-        : pending ? '有待合并的改动'
-          : '与主线一致，没有改动';
-  const merge = async () => {
-    try {
-      const r = await store.api.worktreeMerge(id);
-      toast(r?.merged ? `✓ 已合并 ${r.files_changed ?? 0} 个文件回主工作区` : '没有需要合并的改动', r?.merged ? 'ok' : 'warn', 4000);
-    } catch (e) {
-      toast(e.status === 409 ? (/busy/.test(e.message) ? '正在运行或主工作区被占用：等回合结束后再合并' : `暂时不能合并：${e.message}`) : `合并失败：${e.message}`, 'bad', 7000);
-    }
-    worktreePanel(box, store, ui, id);
-  };
-  fill(box,
-    h('div.wt-state', h(`span.wt-dot${pending ? '.pending' : ''}`), h('span', state)),
-    kv([['分支', st.branch || '—'], ['目录', st.dir || '—'], ['未提交改动', (st.uncommitted || []).length ? `${st.uncommitted.length} 个文件` : '无'], ['领先主线', `${st.ahead || 0} 个提交`]]),
-    st.diff_stat ? h('pre.wt-stat', st.diff_stat) : null,
-    h('div.ops-row',
-      h('button.ngo-btn', { disabled: !st.patch, onclick: () => ui.inspectDiff?.(`${store.label(id)} › 独立分支 › diff`, st.patch) }, icon('search', 16), '查看分支 Diff'),
-      h('button.ngo-btn.primary', { disabled: store.archived || !pending, onclick: merge }, icon('download', 16), '合并回主工作区'),
-      h('button.ngo-btn', { onclick: () => worktreePanel(box, store, ui, id) }, icon('refresh', 16), '刷新')));
-}
-
-/** Delete safely: a seat whose branch still holds unmerged work asks once more before that work is dropped. */
-async function deleteSeatFlow(store, ui, id, win) {
+async function deleteSeatFlow(store, id, win) {
   try {
-    await store.api.deleteSeat(id, { safe: true });
+    await store.api.deleteSeat(id);
     win?.close();
     toast(`✓ 已删除席位 ${id}`, 'ok');
   } catch (e) {
-    if (e.status === 409 && /worktree|unmerged/i.test(e.message)) { forceDeleteDialog(store, ui, id, win); return; }
     if (e.status === 409) throw new Error('席位正在运行：先停止它的回合再删除');
     throw e;
   }
-}
-function forceDeleteDialog(store, ui, id, win) {
-  const body = h('div.dlg',
-    h('div.dlg-ico', icon('warning', 16), h('span.dlg-q', `「${store.label(id)}」的独立分支里还有没合并的改动`)),
-    h('div.dlg-text', '直接删除会连同这个分支一起丢弃这些改动。可以先合并回主工作区，或确认丢弃。'),
-    h('div.dlg-btns',
-      h('button.ngo-btn', { onclick: () => dw.close() }, '取消'),
-      h('button.ngo-btn', { onclick: async () => {
-        dw.close();
-        try { const r = await store.api.worktreeMerge(id); toast(r?.merged ? `✓ 已合并 ${r.files_changed ?? 0} 个文件，可以放心删除了` : '没有需要合并的改动', 'ok', 4000); }
-        catch (e) { toast(`合并失败：${e.message}`, 'bad', 7000); }
-      } }, icon('download', 16), '先合并回主工作区'),
-      h('button.ngo-btn.danger-solid', { onclick: async () => {
-        dw.close();
-        try { await store.api.deleteSeat(id, { safe: true, force: true }); win?.close(); toast(`✓ 已删除席位 ${id}，并丢弃了它的分支`, 'ok'); }
-        catch (e) { toast(`删除失败：${e.message}`, 'bad'); }
-      } }, '仍要强制删除并丢弃分支')));
-  const dw = openWindow({ id: 'seat-force-delete', title: '删除席位', icon: 'warning', body, fit: true, minW: 420, maxW: 560, maxH: 320, at: 'center', dialog: true });
 }
 
 /* ================================================================ 接力时间线（泳道） */
@@ -515,13 +458,12 @@ function relaySvg(store, ui) {
     bars.set(t.id, bar);
   }
   // a right-angle link with an arrowhead, lighting up the two turns it joins on hover
-  const link = (pts, col, ends, { dash = null, held = false } = {}) => {
+  const link = (pts, col, ends) => {
     const grp = h('g', { class: 'rl-link' });
     grp.append(h('path', { d: P(pts), fill: 'none', stroke: 'transparent', 'stroke-width': 10, class: 'rl-hit' }),
-      h('path', { d: P(pts), fill: 'none', stroke: col, 'stroke-width': 2, 'stroke-linecap': 'square', ...(dash ? { 'stroke-dasharray': dash } : {}) }));
+      h('path', { d: P(pts), fill: 'none', stroke: col, 'stroke-width': 2, 'stroke-linecap': 'square' }));
     const [ax, ay] = pts[pts.length - 1], [bx] = pts[pts.length - 2];
     grp.append(head(ax, ay, ax > bx ? 1 : -1, col));
-    if (held) { const [mx, my] = pts[1]; grp.append(h('rect', { x: mx - 5, y: my - 5, width: 10, height: 10, fill: col, stroke: ink, 'stroke-width': 2 })); }
     grp.addEventListener('mouseenter', () => { grp.classList.add('hl'); for (const id of ends) bars.get(id)?.classList.add('hl'); });
     grp.addEventListener('mouseleave', () => { grp.classList.remove('hl'); for (const id of ends) bars.get(id)?.classList.remove('hl'); });
     return grp;
@@ -533,7 +475,7 @@ function relaySvg(store, ui) {
     const y1 = yOf((e) => e.k === 's' && e.t === t), y2 = yOf((e) => e.k === 'e' && e.t === t);
     if (y1 == null) continue;
     const from = t.trigger_from || HUMAN;
-    if (from !== t.seat && order.includes(from) && !t.relay) {
+    if (from !== t.seat && order.includes(from)) {
       const fx = laneX(from);
       const fy = yOf((e) => e.k === 'q' && e.t === t) ?? y1;
       const dir = x > fx ? 1 : -1;
@@ -541,13 +483,12 @@ function relaySvg(store, ui) {
       gl.append(link(route(fx + dir * 7, fy, x - dir * 8, y1 + 4), seatHex(from), [t.id, parent].filter(Boolean)));
     }
     if (y2 != null && t.reply_seq != null) {
-      const held = (t.signals || []).some((x2) => /relay_held|relay_paused/.test(String(x2)));
       for (const to of t.reply_to || [from]) {
         if (to === t.seat || !order.includes(to)) continue;
         const relayTurn = turns.find((r) => r.seat === to && r.trigger === t.reply_seq);
         const ty = relayTurn ? yOf((e) => e.k === 's' && e.t === relayTurn) ?? y2 + 10 : y2 + 10;
         const tx = laneX(to), dir = tx > x ? 1 : -1;
-        gl2.append(link(route(x + dir * 7, y2, tx - dir * 8, ty), seatHex(t.seat), [t.id, relayTurn?.id].filter(Boolean), { dash: held ? '4 3' : null, held }));
+        gl2.append(link(route(x + dir * 7, y2, tx - dir * 8, ty), seatHex(t.seat), [t.id, relayTurn?.id].filter(Boolean)));
       }
     }
   }
@@ -901,7 +842,6 @@ function openSeatForm(store, ui, origin, opts = {}) {
   const scope0 = s?.scope || 'addressed';
   const scopeIns = [['addressed', '仅发给我的'], ['all', '全部消息']].map(([k, l]) =>
     h('label.radio-card', h('input', { type: 'radio', name: 'sf-scope', value: k, checked: k === scope0 }), h('span.rc-body', h('b', l))));
-  const wtCk = h('input', { type: 'checkbox', checked: !!s?.worktree });
   const cwdIn = h('input.ngo-input.grow', { value: s?.cwd || '', spellcheck: false, placeholder: `默认：会话工作区 ${store.session?.cwd || ''}` });
   const canPick = typeof window.hbShell?.pickDirectory === 'function';
   const pickBtn = canPick ? h('button.ngo-btn', { type: 'button', onclick: async () => {
@@ -931,7 +871,6 @@ function openSeatForm(store, ui, origin, opts = {}) {
     h('div.sf-sec', h('div.ngo-h', '权限与隔离'),
       h('div.sf-k', '权限模式'), accBox,
       h('div.sf-k', '可见范围'), h('div.radio-cards', scopeIns),
-      h('label.check-row', wtCk, h('span', h('b', '独立 Git 分支'))),
       h('div.sf-k', '工作目录'), h('div.ops-row', cwdIn, pickBtn)),
     h('div.sf-sec', adv),
     h('div.dlg-btns', h('button.ngo-btn', { onclick: () => w.close() }, '取消'), saveBtn));
@@ -940,7 +879,7 @@ function openSeatForm(store, ui, origin, opts = {}) {
     const v = picker.value;
     const b = {
       label: labelIn.value.trim() || undefined, custom_label: !!labelTouched, harness: v.harness, model: v.model || null, effort: v.effort || null,
-      scope: body.querySelector('input[name="sf-scope"]:checked')?.value || 'addressed', worktree: !!wtCk.checked,
+      scope: body.querySelector('input[name="sf-scope"]:checked')?.value || 'addressed',
       mounts: linesOf(mountsIn.value), extra_args: linesOf(argsIn.value), add_dirs: linesOf(dirsIn.value),
     };
     // an untouched name that only mirrored the old model follows the new one (same rule as the chat-head picker)
@@ -1286,10 +1225,8 @@ function openOpsOverviewWin(store, ui, origin) {
   const w = openWindow({ id: 'approvals', title: '调度与运行总览', icon: 'bell', body, origin, fit: true, minW: 520, maxW: 720, maxH: window.innerHeight - 80, at: 'work' });
   const paint = () => {
     if (!body.isConnected) return;
-    const approvals = store.approvals || [];
     const blocked = store.blockedItems?.() || [];
     const quietNotices = (store.entries || []).filter((e) => e.data?.kind === 'heartbeat_notice' && e.data?.quiet_suppressed).slice(-8);
-    const projects = store.projects || [];
     const quotas = store.quotas || [];
     const tasks = store.subtasks?.tasks || [];
     const conflicts = store.subtasks?.conflicts || [];
@@ -1306,35 +1243,6 @@ function openOpsOverviewWin(store, ui, origin) {
           h('span', String(n.text || '').slice(0, 96)),
           h('span.grow'),
           h('button.ngo-btn', { onclick: () => ui.flashEntry?.(n.seq) }, '#' + n.seq)))) : null,
-      sec(`待审批 (${approvals.length})`, approvals.length ? approvals.map((a) => {
-        const approveBtn = h('button.ngo-btn.primary', { onclick: async () => {
-          approveBtn.disabled = true; rejectBtn.disabled = true;
-          try { await guard(store.api.decideApproval(a.id, 'approve'), '已批准'); await store.refreshApprovals(); await store.refreshState(); }
-          finally { if (approveBtn.isConnected) { approveBtn.disabled = false; rejectBtn.disabled = false; } }
-        } }, '批准');
-        const rejectBtn = h('button.ngo-btn.danger', { onclick: async () => {
-          approveBtn.disabled = true; rejectBtn.disabled = true;
-          try { await guard(store.api.decideApproval(a.id, 'reject'), '已拒绝'); await store.refreshApprovals(); await store.refreshState(); }
-          finally { if (rejectBtn.isConnected) { approveBtn.disabled = false; rejectBtn.disabled = false; } }
-        } }, '拒绝');
-        return h('div.v2-row',
-          h('span.v2-badge.warn', a.requester_seat || '—'),
-          h('span', `${a.action || 'dispatch'} · ${a.payload?.seat_id || ''} ${(a.payload?.text || '').slice(0, 80)}`),
-          a.payload?.effect_tier ? h('span.v2-badge', a.payload.effect_tier) : null,
-          h('span.grow'), approveBtn, rejectBtn);
-      }) : h('div.v2-row', '无待批项')),
-      sec(`长任务项目 (${projects.length})`, projects.length ? projects.map((p) => {
-        const paused = !!p.paused;
-        return h('div.v2-row',
-          h('span.v2-badge', p.id),
-          h(`span.v2-badge${paused ? '.warn' : ''}`, paused ? '已暂停' : (p.status || 'active')),
-          h('span', String(p.goal || '').slice(0, 60)),
-          h('span.grow'),
-          paused
-            ? h('button.ngo-btn', { onclick: () => guard(store.api.resumeProject(p.id).then(() => store.refreshState()), '已恢复') }, '恢复')
-            : h('button.ngo-btn', { onclick: () => guard(store.api.pauseProject(p.id).then(() => store.refreshState()), '已暂停') }, '暂停'),
-          p.status !== 'completed' ? h('button.ngo-btn.primary', { onclick: () => guard(store.api.closeProject(p.id, false).then(() => store.refreshState()), '已校验关闭') }, '关闭') : null);
-      }) : h('div.v2-row', '无')),
       sec('三方配额与巡检',
         h('div.ops-row',
           h('button.ngo-btn', { onclick: () => guard(store.refreshQuotas(true), '已刷新配额') }, icon('refresh', 16), '刷新配额'),
@@ -1357,7 +1265,6 @@ function openOpsOverviewWin(store, ui, origin) {
   paint();
   w.own(store.on('state', paint));
   w.own(store.on('v2', paint));
-  w.own(store.on('approvals', paint));
   w.own(store.on('quotas', paint));
   w.own(store.on('subtasks', paint));
   w.own(store.on('browser', paint));

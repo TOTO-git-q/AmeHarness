@@ -549,7 +549,7 @@ export function initStage(root, store, ui) {
     row.onclick = () => open(t, { step: null });
     return row;
   }
-  /** What a turn pointed its reader at (task.declared: its [show] lines, its receipt's artifacts), in its own order:
+  /** What a turn pointed its reader at (task.declared), in its own order:
    *  a file is one item; a folder is {dir, inside} holding every listed file below it. */
   function pointedAt(k, byKey) {
     return (k.declared || []).map((d) => {
@@ -1304,7 +1304,7 @@ export function initStage(root, store, ui) {
   // looking back at an earlier step. A folder's files reach the rail a moment after the reply, so the request waits
   // until the rail has them.
   store.on('entry', (e) => {
-    const pointed = [...(e.refs || []).map((r) => r.path || r.url), ...(e.data?.receipt?.artifact_paths || [])].filter(Boolean);
+    const pointed = (e.refs || []).map((r) => r.path || r.url).filter(Boolean);
     if (pointed.length && e.data?.turn) { S.pointed = pointed; showPointed(); }
   });
   store.on('lenses', () => {

@@ -155,11 +155,7 @@ export class Api {
   mark(body) { return this._s('POST', '/mark', body); }
   addSeat(seat) { return this._s('POST', '/seats', seat); }
   patchSeat(id, patch) { return this._s('PATCH', `/seats/${encodeURIComponent(id)}`, patch); }
-  /** safe: refuse (409) while the seat's worktree holds unmerged work; force (with safe): drop it anyway. */
-  deleteSeat(id, { safe = false, force = false } = {}) {
-    const q = safe ? (force ? '?safe=1&force=1' : '?safe=1') : '';
-    return this._s('DELETE', `/seats/${encodeURIComponent(id)}${q}`);
-  }
+  deleteSeat(id) { return this._s('DELETE', `/seats/${encodeURIComponent(id)}`); }
   patchSession(patch, sid = this.sid) {
     return this._req('PATCH', `/api/sessions/${encodeURIComponent(sid)}/session`, patch);
   }
@@ -167,9 +163,8 @@ export class Api {
   stop(id, turn = null) { return this._s('POST', `/seats/${encodeURIComponent(id)}/stop`, turn ? { turn } : {}); }
   /** Stop every turn in flight in this session (optionally emptying every queue too). */
   stopAll(clearQueues = false) { return this._s('POST', '/stop', { clear_queues: !!clearQueues }); }
-  worktreeStatus(id) { return this._s('GET', `/seats/${encodeURIComponent(id)}/worktree`); }
-  worktreeMerge(id) { return this._s('POST', `/seats/${encodeURIComponent(id)}/worktree/merge`, {}); }
-  release(id, reason) { return this._s('POST', `/seats/${encodeURIComponent(id)}/release`, reason ? { reason } : {}); }
+  orderAction(name, action, body = {}) { return this._s('POST', `/orders/${encodeURIComponent(name)}/${action}`, body).then((r) => r.order); }
+  carryOn(id) { return this._s('POST', `/seats/${encodeURIComponent(id)}/carry-on`, {}).then((r) => r.seat); }
   fork(src, body) { return this._s('POST', `/seats/${encodeURIComponent(src)}/fork`, body); }
   clearQueue(id) { return this._s('DELETE', `/seats/${encodeURIComponent(id)}/queue`); }
   snapshot(label) { return this._s('POST', '/steps', label ? { label } : {}); }
@@ -183,28 +178,6 @@ export class Api {
     const r = await this._opt('quota', 'GET', `/api/quota${refresh ? '?refresh=1' : ''}`);
     return r ? list(r, 'quotas') : null;
   }
-  async approvals(status = 'pending') {
-    const q = status ? `?status=${encodeURIComponent(status)}` : '';
-    const r = await this._s('GET', `/approvals${q}`, undefined, { quiet404: true });
-    return r ? list(r, 'approvals') : [];
-  }
-  decideApproval(id, decision) { return this._s('POST', `/approvals/${encodeURIComponent(id)}/decide`, { decision }); }
-  async projects() {
-    const r = await this._s('GET', '/projects', undefined, { quiet404: true });
-    return r ? list(r, 'projects') : [];
-  }
-  project(pid) { return this._s('GET', `/projects/${encodeURIComponent(pid)}`).then((r) => r.project || r); }
-  createProject(body) { return this._s('POST', '/projects', body); }
-  pauseProject(pid) { return this._s('POST', `/projects/${encodeURIComponent(pid)}/pause`, {}); }
-  resumeProject(pid) { return this._s('POST', `/projects/${encodeURIComponent(pid)}/resume`, {}); }
-  runProjectGate(pid, body) { return this._s('POST', `/projects/${encodeURIComponent(pid)}/gate/run`, body); }
-  closeProject(pid, force = false) { return this._s('POST', `/projects/${encodeURIComponent(pid)}/close`, { force: !!force }); }
-  async projectContinuations(pid, status = null) {
-    const q = status ? `?status=${encodeURIComponent(status)}` : '';
-    const r = await this._s('GET', `/projects/${encodeURIComponent(pid)}/continuations${q}`);
-    return list(r, 'continuations');
-  }
-  cancelContinuation(cid) { return this._s('POST', `/continuations/${encodeURIComponent(cid)}/cancel`, {}); }
   heartbeat(once = false) {
     return once ? this._s('POST', '/heartbeat/once', {})
       : this._s('GET', '/heartbeat', undefined, { quiet404: true }).then((r) => (r && typeof r === 'object' && 'heartbeat' in r ? r.heartbeat : r));
@@ -304,7 +277,7 @@ export class Api {
       this._retry = 0; this._status(true);
       this._emit(type, data, ev.lastEventId ? Number(ev.lastEventId) : null);
     };
-    for (const t of ['entry', 'turn', 'step', 'seats', 'lenses', 'session', 'topology', 'approval', 'subtask', 'project', 'browser', 'ping']) es.addEventListener(t, handle(t));
+    for (const t of ['entry', 'turn', 'step', 'seats', 'lenses', 'session', 'order', 'subtask', 'browser', 'ping']) es.addEventListener(t, handle(t));
     es.onopen = () => { this._retry = 0; this._status(true); };
     es.onerror = () => {
       // We own reconnection so the resume point is always our own `after=<seq>`.
@@ -358,7 +331,7 @@ export function reduceTopology(st, steps = []) {
     return {
       id: s.id, label: s.label || s.id, parent_seat: parent, created_by: s.created_by ?? null, spawned_by_seq: s.spawned_by_seq ?? null,
       forked_from: s.forked_from || null, created: s.created ?? null,
-      status, turn_status: rt ? rt.status : null, running_turn: rt ? rt.id : null, waiting_on: rt && rt.waiting_on ? rt.waiting_on : null, queue, leases,
+      status, turn_status: rt ? rt.status : null, running_turn: rt ? rt.id : null, queue, leases,
       open_asks: asks.filter((a) => a.from === s.id && a.state === 'open').map((a) => a.seq),
       worklog_open: work.filter((w) => w.from === s.id && w.state === 'open').map((w) => w.seq),
     };
@@ -368,12 +341,11 @@ export function reduceTopology(st, steps = []) {
   const edge = (kind, from, to, t, extra = {}) => {
     if (from == null || to == null || from === to) return;
     const k = `${kind}|${from}|${to}`;
-    const e = agg.get(k) || { kind, from, to, count: 0, seq: null, turn: null, last_ts: null, live: false, held: false, seqs: [] };
+    const e = agg.get(k) || { kind, from, to, count: 0, seq: null, turn: null, last_ts: null, live: false, seqs: [] };
     e.count++;
     if (t) { e.turn = t.id; e.last_ts = t.ended || t.started || e.last_ts; }
     if (extra.seq != null) { e.seq = extra.seq; e.seqs.push(extra.seq); }
     if (extra.live) e.live = true;
-    if (extra.held) e.held = true;
     agg.set(k, e);
   };
   for (const s of outSeats) {
@@ -384,16 +356,8 @@ export function reduceTopology(st, steps = []) {
     const from = t.trigger_from || HUMAN;
     edge('dispatch', from, t.seat, t, { seq: t.trigger, live: IN_FLIGHT.has(t.status) });
     if (!IN_FLIGHT.has(t.status) && t.reply_seq != null) {
-      const sig = (t.signals || []).map(String);
-      const held = sig.some((x) => x === 'relay_held' || x.startsWith('relay_paused'));
-      edge('reply', t.seat, from, t, { seq: t.reply_seq, held });
+      edge('reply', t.seat, from, t, { seq: t.reply_seq });
     }
-  }
-  // a reply that later triggered the receiver un-holds the edge
-  for (const e of agg.values()) {
-    if (e.kind !== 'reply' || !e.held) continue;
-    const resumed = turns.some((t) => t.seat === e.to && (t.trigger_from === e.from || t.trigger_from == null) && num(t.id) > num(e.turn));
-    if (resumed) e.held = false;
   }
   // artifacts: every file a step touched, newest first
   const arts = new Map();
